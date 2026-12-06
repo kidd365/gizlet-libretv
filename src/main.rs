@@ -459,6 +459,7 @@ pub(crate) struct CompanionState {
 enum MediaIntent {
     Connect,
     LoadManifest,
+    TestCustomSources,
     Search(String),
     Details(Film, Option<(usize, u64)>),
 }
@@ -466,6 +467,10 @@ enum MediaIntent {
 enum MediaData {
     Connected(usize),
     ManifestLoaded(Vec<Source>),
+    CustomSourcesTested {
+        passed: usize,
+        total: usize,
+    },
     Results {
         search: api::Search,
         sources: Option<Vec<Source>>,
@@ -542,6 +547,7 @@ pub(crate) enum Notice {
     SignedOut,
     NoMediaSource,
     ManifestUpdated,
+    CustomSourcesCleared,
     CloudSignedOut(Provider),
 }
 
@@ -735,6 +741,7 @@ pub(crate) enum Msg {
     Candidates(i8),
     CancelEdit,
     TestConnection,
+    ClearCustomSources,
     SignOut,
     ToggleProxy,
     Retry,
@@ -854,12 +861,16 @@ impl App {
     }
 
     pub(crate) fn has_media_source(&self) -> bool {
-        !self.library.server.is_empty() || !self.library.source_manifest.is_empty()
+        !self.library.server.is_empty()
+            || !self.library.source_manifest.is_empty()
+            || !self.library.custom_sources.is_empty()
     }
 
     pub(crate) fn active_server_key(&self) -> String {
         if !self.library.server.is_empty() {
             self.library.server.clone()
+        } else if !self.library.custom_sources.is_empty() {
+            "custom-sources".to_owned()
         } else if !self.library.source_manifest.is_empty() {
             format!("manifest:{}", self.library.source_manifest)
         } else {
@@ -1510,6 +1521,7 @@ impl App {
         if let Some(server) = Companion::start(
             self.library.server.clone(),
             self.library.source_manifest.clone(),
+            self.library.custom_sources.clone(),
             has_baidu,
             has_quark,
             self.english,
@@ -1601,6 +1613,26 @@ impl App {
                 ));
             }
         }
+        if let Some(custom_sources) = update.custom_sources {
+            let count = custom_sources.len();
+            self.library.custom_sources = custom_sources;
+            self.connected_sources = None;
+            self.save();
+            notes.push((
+                false,
+                if count > 0 {
+                    if self.english {
+                        format!("Saved {count} custom VOD sources")
+                    } else {
+                        format!("已保存 {count} 个自定义点播源")
+                    }
+                } else if self.english {
+                    "Custom VOD sources cleared".to_owned()
+                } else {
+                    "已清空自定义点播源".to_owned()
+                },
+            ));
+        }
         if let Some(cookie) = update.baidu_cookie {
             self.spawn_cookie_verify(Provider::Baidu, cookie);
             notes.push((
@@ -1661,8 +1693,10 @@ impl App {
         let generation = self.media_gen;
         let server = self.library.server.clone();
         let manifest = self.library.source_manifest.clone();
+        let custom_sources = self.library.custom_sources.clone();
         let cached_sources = self.direct_sources.clone();
         let session = self.session.clone();
+        let english = self.english;
         let intent_for_thread = intent.clone();
 
         if matches!(intent, MediaIntent::Connect) {
@@ -1685,9 +1719,11 @@ impl App {
                 let remote = run_media_intent(
                     &server,
                     &manifest,
+                    custom_sources,
                     cached_sources,
                     session,
                     password,
+                    english,
                     intent_for_thread,
                 );
                 let _ = sender.send(remote);
@@ -1721,6 +1757,19 @@ impl App {
                 self.direct_sources = sources;
                 self.connected_sources = Some(count);
                 self.notice = Some((Notice::ManifestUpdated, None));
+            }
+            Ok(MediaData::CustomSourcesTested { passed, total }) => {
+                if passed > 0 {
+                    self.connected_sources = Some(passed);
+                    self.show_toast(if self.english {
+                        format!("Tested: {passed}/{total} sources OK")
+                    } else {
+                        format!("测源完成：{passed} / {total} 个点播源可用")
+                    });
+                } else {
+                    self.connected_sources = None;
+                    self.notice = Some((Notice::AllSourcesFailed, None));
+                }
             }
             Ok(MediaData::Results { search, sources }) => {
                 if let Some(sources) = sources {
@@ -1864,7 +1913,7 @@ impl App {
                                 }
                                 MediaIntent::Search(_) => self.route = Route::Results,
                                 MediaIntent::Details(_, _) => self.route = Route::Details,
-                                MediaIntent::LoadManifest => {}
+                                MediaIntent::LoadManifest | MediaIntent::TestCustomSources => {}
                             }
                             self.start_media(intent, None);
                         }
@@ -2586,8 +2635,17 @@ impl rayui::App for App {
             Msg::TestConnection => {
                 if !self.library.server.is_empty() {
                     self.start_media(MediaIntent::Connect, None);
+                } else if !self.library.custom_sources.is_empty() {
+                    self.start_media(MediaIntent::TestCustomSources, None);
                 } else if !self.library.source_manifest.is_empty() {
                     self.start_media(MediaIntent::LoadManifest, None);
+                }
+            }
+            Msg::ClearCustomSources => {
+                self.library.custom_sources.clear();
+                self.connected_sources = None;
+                if self.save() {
+                    self.notice = Some((Notice::CustomSourcesCleared, None));
                 }
             }
             Msg::SignOut => {
@@ -2924,15 +2982,32 @@ impl rayui::App for App {
 fn run_media_intent(
     server: &str,
     manifest: &str,
+    custom_sources: Vec<Source>,
     mut cached_sources: Vec<Source>,
     mut session: Option<Session>,
     password: Option<String>,
+    english: bool,
     intent: MediaIntent,
 ) -> MediaRemote {
     if matches!(intent, MediaIntent::LoadManifest) {
         return MediaRemote {
             session,
             data: catalog::fetch_direct_sources(manifest).map(MediaData::ManifestLoaded),
+        };
+    }
+    if matches!(intent, MediaIntent::TestCustomSources) {
+        if custom_sources.is_empty() {
+            return MediaRemote {
+                session,
+                data: Err(api::Error::EmptySources),
+            };
+        }
+        let results = catalog::probe_direct_sources(&custom_sources, english);
+        let total = results.len();
+        let passed = results.iter().filter(|item| item.ok).count();
+        return MediaRemote {
+            session,
+            data: Ok(MediaData::CustomSourcesTested { passed, total }),
         };
     }
 
@@ -3011,36 +3086,45 @@ fn run_media_intent(
                     None => Err(api::Error::NoEpisodes),
                 }
             }
-            MediaIntent::LoadManifest => unreachable!(),
+            MediaIntent::LoadManifest | MediaIntent::TestCustomSources => unreachable!(),
         };
         return MediaRemote { session, data };
     }
 
-    if !manifest.is_empty() {
+    if !custom_sources.is_empty() || !manifest.is_empty() {
         let mut updated_sources = None;
-        if cached_sources.is_empty() {
+        if !manifest.is_empty() && cached_sources.is_empty() {
             match catalog::fetch_direct_sources(manifest) {
                 Ok(sources) => {
                     cached_sources = sources.clone();
                     updated_sources = Some(sources);
                 }
                 Err(error) => {
-                    return MediaRemote {
-                        session,
-                        data: Err(error),
-                    };
+                    if custom_sources.is_empty() {
+                        return MediaRemote {
+                            session,
+                            data: Err(error),
+                        };
+                    }
                 }
             }
         }
+        let combined = catalog::merge_direct_sources(&custom_sources, &cached_sources);
+        if combined.is_empty() {
+            return MediaRemote {
+                session,
+                data: Err(api::Error::EmptySources),
+            };
+        }
         let data = match intent {
-            MediaIntent::Connect => Ok(MediaData::Connected(cached_sources.len())),
-            MediaIntent::Search(query) => catalog::search_direct_sources(&cached_sources, &query)
+            MediaIntent::Connect => Ok(MediaData::Connected(combined.len())),
+            MediaIntent::Search(query) => catalog::search_direct_sources(&combined, &query)
                 .map(|search| MediaData::Results {
                     search,
                     sources: updated_sources,
                 }),
             MediaIntent::Details(film, _) => {
-                let source = cached_sources
+                let source = combined
                     .iter()
                     .find(|src| src.key == film.source_key);
                 match source {
@@ -3053,7 +3137,7 @@ fn run_media_intent(
                     None => Err(api::Error::NoEpisodes),
                 }
             }
-            MediaIntent::LoadManifest => unreachable!(),
+            MediaIntent::LoadManifest | MediaIntent::TestCustomSources => unreachable!(),
         };
         return MediaRemote { session, data };
     }

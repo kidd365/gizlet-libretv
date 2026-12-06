@@ -7,8 +7,8 @@ LibreTV turns your Gizlet handheld into a ready-to-watch pocket theater. Launch 
 - **Instant Discover Poster Wall**: Browse *Hot Movies*, *Chinese Dramas*, *Overseas Series*, *Variety Shows*, and *Trending TV* with cached cover art and ratings right from launch. Open any poster to inspect its synopsis, search across online sources, or jump straight into your personal cloud drives.
 - **Baidu Netdisk & Quark Drive**: Scan the on-screen QR code with the Baidu Netdisk or Quark phone app to browse your folders in poster-grid or list view, search files with built-in Chinese Pinyin input, auto-play the next episode in natural order, and resume from where you left off.
 - **Handheld-Friendly Streaming**: Defaults to smooth 480p transcoded streams suited for the 640×480 screen and handheld Wi-Fi, with instant `X` switching to 720p or original-quality direct playback.
-- **Phone LAN Companion**: Press `START` (or open Settings) to display a local-network QR code and paste cloud cookies, a self-hosted LibreTV server URL, or a direct MacCMS/LibreTV JSON manifest from your phone browser.
-- **Self-Hosted LibreTV & Direct Sources**: Works seamlessly with self-hosted LibreTV v2 instances (including proxy playback) as well as direct JSON video feeds.
+- **Phone LAN Companion & One-Click Source Tester**: Press `START` (or open Settings) to display a local-network QR code, batch-paste your own VOD sources (lines, domains, LibreTV JSON, or TVBox JSON), run concurrent reachability & HLS/MP4 stream checks locally on the handheld, and save only working sources alongside cloud cookies or a self-hosted LibreTV server.
+- **Self-Hosted LibreTV & Parallel Direct Sources**: Works seamlessly with self-hosted LibreTV v2 instances (including proxy playback) as well as parallel multi-source search across local custom sources and JSON manifests.
 
 ## Tips
 

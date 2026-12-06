@@ -1,14 +1,21 @@
 use crate::api::{self, Detail, Episode, Film, Search, Session, Source};
+use crate::store::CUSTOM_SOURCE_LIMIT;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
-use std::time::Duration;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 use url::Url;
 
 const FEED_LIMIT: u64 = 2 * 1024 * 1024;
 const SIXTY_PRIMARY: &str = "https://60s.crystelf.top";
 const SIXTY_FALLBACK: &str = "https://60s.viki.moe";
 const DOUBAN_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
+const PROBE_WORKERS: usize = 6;
+const SEARCH_SOURCE_LIMIT: usize = 12;
+const SEARCH_WORKERS: usize = 6;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Category {
@@ -407,7 +414,318 @@ pub fn fetch_direct_sources(manifest_url: &str) -> Result<Vec<Source>, api::Erro
 
 pub fn parse_source_manifest(bytes: &[u8]) -> Result<Vec<Source>, api::Error> {
     let root: serde_json::Value =
-        serde_json::from_slice(bytes).map_err(|_| api::Error::InvalidResponse)?;
+        parse_json_slice(bytes).map_err(|_| api::Error::InvalidResponse)?;
+    let sources = collect_sources_from_json(&root);
+    if sources.is_empty() {
+        return Err(api::Error::EmptySources);
+    }
+    Ok(sources)
+}
+
+pub fn parse_custom_sources_input(raw: &str) -> Vec<Source> {
+    let trimmed = raw.trim().trim_start_matches('\u{feff}');
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        if let Ok(root) = serde_json::from_str::<serde_json::Value>(trimmed) {
+            let parsed = collect_sources_from_json(&root);
+            if !parsed.is_empty() {
+                return parsed;
+            }
+        }
+    }
+    let mut raw_sources = Vec::new();
+    for line in trimmed.lines() {
+        if let Some(source) = parse_custom_source_line(line) {
+            raw_sources.push(source);
+        }
+    }
+    finalize_sources(raw_sources)
+}
+
+pub fn format_custom_sources_text(sources: &[Source]) -> String {
+    sources
+        .iter()
+        .map(|source| {
+            let clean_name = source
+                .name
+                .replace([',', '\r', '\n'], " ")
+                .trim()
+                .to_owned();
+            if clean_name.is_empty() {
+                source.url.clone()
+            } else {
+                format!("{clean_name},{}", source.url)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+pub fn merge_direct_sources(custom: &[Source], manifest: &[Source]) -> Vec<Source> {
+    let mut combined = Vec::with_capacity(custom.len() + manifest.len());
+    combined.extend(custom.iter().cloned());
+    combined.extend(manifest.iter().cloned());
+    finalize_sources(combined)
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SourceProbeResult {
+    pub source: Source,
+    pub ok: bool,
+    pub latency_ms: u64,
+    pub sample_count: usize,
+    pub stream_kind: String,
+    pub message: String,
+}
+
+pub fn probe_direct_sources(sources: &[Source], english: bool) -> Vec<SourceProbeResult> {
+    let limited: Vec<Source> = sources.iter().take(CUSTOM_SOURCE_LIMIT).cloned().collect();
+    if limited.is_empty() {
+        return Vec::new();
+    }
+    let next_index = AtomicUsize::new(0);
+    let results = Mutex::new(Vec::with_capacity(limited.len()));
+    let worker_count = limited.len().min(PROBE_WORKERS);
+    std::thread::scope(|scope| {
+        for _ in 0..worker_count {
+            scope.spawn(|| loop {
+                let index = next_index.fetch_add(1, Ordering::Relaxed);
+                let Some(source) = limited.get(index) else {
+                    break;
+                };
+                let probe = probe_single_source(source, english);
+                if let Ok(mut guard) = results.lock() {
+                    guard.push((index, probe));
+                }
+            });
+        }
+    });
+    let mut ordered = results.into_inner().unwrap_or_default();
+    ordered.sort_by(|(left_index, left), (right_index, right)| {
+        right
+            .ok
+            .cmp(&left.ok)
+            .then_with(|| {
+                if left.ok && right.ok {
+                    left.latency_ms.cmp(&right.latency_ms)
+                } else {
+                    std::cmp::Ordering::Equal
+                }
+            })
+            .then_with(|| left_index.cmp(right_index))
+    });
+    ordered.into_iter().map(|(_, result)| result).collect()
+}
+
+fn probe_single_source(source: &Source, english: bool) -> SourceProbeResult {
+    let started = Instant::now();
+    let Ok(list_url) = build_maccms_url(&source.url, &[("ac", "videolist"), ("pg", "1")]) else {
+        return failed_probe(
+            source,
+            0,
+            0,
+            if english {
+                "Invalid URL".to_owned()
+            } else {
+                "链接格式无效".to_owned()
+            },
+        );
+    };
+    let http = api::redirect_agent(Duration::from_secs(6), 5);
+    let response = match http
+        .get(list_url.as_str())
+        .header("User-Agent", DOUBAN_UA)
+        .header("Accept", "application/json")
+        .header("Accept-Encoding", "identity")
+        .call()
+    {
+        Ok(response) => response,
+        Err(error) => {
+            let latency_ms = started.elapsed().as_millis() as u64;
+            let message = if matches!(error, ureq::Error::Timeout(_)) {
+                if english {
+                    "Connection timed out"
+                } else {
+                    "连接超时"
+                }
+            } else if english {
+                "Unreachable or connection failed"
+            } else {
+                "连接超时或不可达"
+            };
+            return failed_probe(source, latency_ms, 0, message.to_owned());
+        }
+    };
+    let latency_ms = started.elapsed().as_millis() as u64;
+    let status = response.status().as_u16();
+    if !(200..=299).contains(&status) {
+        return failed_probe(source, latency_ms, 0, format!("HTTP {status}"));
+    }
+    let Ok(body) = read_limited(response, FEED_LIMIT) else {
+        return failed_probe(
+            source,
+            latency_ms,
+            0,
+            if english {
+                "Failed to read response".to_owned()
+            } else {
+                "读取响应失败".to_owned()
+            },
+        );
+    };
+    let Ok(parsed) = parse_json_slice::<MacCmsList>(&body) else {
+        return failed_probe(
+            source,
+            latency_ms,
+            0,
+            if english {
+                "Non-JSON response".to_owned()
+            } else {
+                "返回非 JSON 格式".to_owned()
+            },
+        );
+    };
+    let sample_count = parsed.list.len();
+    if sample_count == 0 {
+        return failed_probe(
+            source,
+            latency_ms,
+            0,
+            if english {
+                "Empty video list".to_owned()
+            } else {
+                "接口返回空列表".to_owned()
+            },
+        );
+    }
+
+    let mut best_episodes = pick_best_episodes(&parsed.list);
+    if best_episodes.is_empty() {
+        if let Some(vod_id) = parsed.list.iter().find_map(extract_vod_id) {
+            if let Ok(detail_url) =
+                build_maccms_url(&source.url, &[("ac", "detail"), ("ids", &vod_id)])
+            {
+                let detail_http = api::redirect_agent(Duration::from_secs(5), 5);
+                if let Ok(detail_resp) = detail_http
+                    .get(detail_url.as_str())
+                    .header("User-Agent", DOUBAN_UA)
+                    .header("Accept", "application/json")
+                    .header("Accept-Encoding", "identity")
+                    .call()
+                {
+                    if detail_resp.status().is_success() {
+                        if let Ok(detail_body) = read_limited(detail_resp, FEED_LIMIT) {
+                            if let Ok(detail_parsed) = parse_json_slice::<MacCmsList>(&detail_body)
+                            {
+                                best_episodes = pick_best_episodes(&detail_parsed.list);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if best_episodes.is_empty() {
+        return failed_probe(
+            source,
+            latency_ms,
+            sample_count,
+            if english {
+                "No playable video URLs found".to_owned()
+            } else {
+                "未解析到可播视频链接".to_owned()
+            },
+        );
+    }
+
+    let stream_kind = classify_stream_kind(&best_episodes);
+    let message = match (stream_kind.as_str(), english) {
+        ("HLS" | "MP4", true) => format!("OK ({sample_count} items, {stream_kind})"),
+        ("HLS" | "MP4", false) => format!("可用（{sample_count} 条样本，{stream_kind}）"),
+        (_, true) => format!("Reachable ({sample_count} items, non-HLS/MP4)"),
+        (_, false) => format!("可达（{sample_count} 条样本，非 m3u8/mp4 直链）"),
+    };
+    SourceProbeResult {
+        source: source.clone(),
+        ok: true,
+        latency_ms,
+        sample_count,
+        stream_kind,
+        message,
+    }
+}
+
+fn failed_probe(
+    source: &Source,
+    latency_ms: u64,
+    sample_count: usize,
+    message: String,
+) -> SourceProbeResult {
+    SourceProbeResult {
+        source: source.clone(),
+        ok: false,
+        latency_ms,
+        sample_count,
+        stream_kind: String::new(),
+        message,
+    }
+}
+
+fn pick_best_episodes(items: &[MacCmsItem]) -> Vec<Episode> {
+    let mut fallback = Vec::new();
+    for item in items.iter().take(10) {
+        let episodes = parse_vod_play_url(item.vod_play_url.as_deref().unwrap_or_default());
+        if episodes.is_empty() {
+            continue;
+        }
+        let kind = classify_stream_kind(&episodes);
+        if kind == "HLS" || kind == "MP4" {
+            return episodes;
+        }
+        if fallback.is_empty() {
+            fallback = episodes;
+        }
+    }
+    fallback
+}
+
+fn classify_stream_kind(episodes: &[Episode]) -> String {
+    if episodes.is_empty() {
+        return String::new();
+    }
+    if episodes
+        .iter()
+        .any(|episode| episode.url.as_str().to_ascii_lowercase().contains(".m3u8"))
+    {
+        return "HLS".to_owned();
+    }
+    if episodes.iter().any(|episode| is_direct_video_url(&episode.url)) {
+        return "MP4".to_owned();
+    }
+    "HTTP".to_owned()
+}
+
+fn is_direct_video_url(url: &Url) -> bool {
+    let lower = url.as_str().to_ascii_lowercase();
+    lower.contains(".mp4")
+        || lower.contains(".mkv")
+        || lower.contains(".webm")
+        || lower.contains(".flv")
+        || lower.contains(".ts")
+}
+
+fn extract_vod_id(item: &MacCmsItem) -> Option<String> {
+    match &item.vod_id {
+        serde_json::Value::Number(number) => Some(number.to_string()),
+        serde_json::Value::String(text) if !text.trim().is_empty() => Some(text.trim().to_owned()),
+        _ => None,
+    }
+}
+
+fn collect_sources_from_json(root: &serde_json::Value) -> Vec<Source> {
     let mut sources = Vec::new();
     if let Some(array) = root.get("sources").and_then(serde_json::Value::as_array) {
         collect_source_array(array, &mut sources);
@@ -417,15 +735,12 @@ pub fn parse_source_manifest(bytes: &[u8]) -> Result<Vec<Source>, api::Error> {
                 sources.push(source);
             }
         }
+    } else if let Some(array) = root.get("sites").and_then(serde_json::Value::as_array) {
+        collect_source_array(array, &mut sources);
     } else if let Some(array) = root.as_array() {
         collect_source_array(array, &mut sources);
     }
-    sources.retain(|source| !source.is_adult && api::http_url(&source.url).is_some());
-    sources.truncate(16);
-    if sources.is_empty() {
-        return Err(api::Error::EmptySources);
-    }
-    Ok(sources)
+    finalize_sources(sources)
 }
 
 fn collect_source_array(array: &[serde_json::Value], out: &mut Vec<Source>) {
@@ -439,13 +754,15 @@ fn collect_source_array(array: &[serde_json::Value], out: &mut Vec<Source>) {
 
 fn parse_source_object(default_key: Option<&str>, value: &serde_json::Value) -> Option<Source> {
     let object = value.as_object()?;
-    let url = object
+    let raw_api = object
         .get("api")
         .or_else(|| object.get("url"))
         .and_then(serde_json::Value::as_str)?
-        .trim()
-        .to_owned();
-    api::http_url(&url)?;
+        .trim();
+    if raw_api.is_empty() || raw_api.starts_with("csp_") {
+        return None;
+    }
+    let url = normalize_source_url(raw_api)?;
     let key = object
         .get("key")
         .or_else(|| object.get("id"))
@@ -479,73 +796,406 @@ fn parse_source_object(default_key: Option<&str>, value: &serde_json::Value) -> 
     })
 }
 
+fn parse_custom_source_line(line: &str) -> Option<Source> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("//") {
+        return None;
+    }
+    if let Some((url_start, url_end, normalized_url)) = extract_http_url_span(trimmed) {
+        let before = &trimmed[..url_start];
+        let after = &trimmed[url_end..];
+        let name = extract_json_name_hint(before)
+            .or_else(|| clean_name_segment(before))
+            .or_else(|| clean_name_segment(after))
+            .unwrap_or_else(|| host_label(&normalized_url));
+        return Some(Source {
+            key: String::new(),
+            name: api::display_text(&name, 40),
+            url: normalized_url,
+            detail: None,
+            is_adult: false,
+        });
+    }
+
+    let tokens: Vec<&str> = trimmed
+        .split(|ch: char| ch.is_whitespace() || matches!(ch, ',' | '，' | '|' | '｜' | ';' | '；'))
+        .filter(|token| !token.is_empty())
+        .collect();
+    for (token_index, token) in tokens.iter().enumerate().rev() {
+        if let Some(normalized_url) = normalize_bare_domain_url(token) {
+            let name_parts: Vec<&str> = tokens
+                .iter()
+                .enumerate()
+                .filter(|(idx, _)| *idx != token_index)
+                .map(|(_, part)| *part)
+                .collect();
+            let candidate_name = name_parts.join(" ");
+            let name = clean_name_segment(&candidate_name)
+                .unwrap_or_else(|| host_label(&normalized_url));
+            return Some(Source {
+                key: String::new(),
+                name: api::display_text(&name, 40),
+                url: normalized_url,
+                detail: None,
+                is_adult: false,
+            });
+        }
+    }
+    None
+}
+
+fn extract_http_url_span(line: &str) -> Option<(usize, usize, String)> {
+    let lower = line.to_ascii_lowercase();
+    let start = lower
+        .find("https://")
+        .into_iter()
+        .chain(lower.find("http://"))
+        .min()?;
+    let tail = &line[start..];
+    let relative_end = tail
+        .find(|ch: char| {
+            ch.is_whitespace()
+                || matches!(ch, ',' | '，' | '|' | '｜' | '"' | '\'' | '`' | ')' | ']' | '>' | ';' | '；')
+        })
+        .unwrap_or(tail.len());
+    let candidate = &tail[..relative_end];
+    let normalized = normalize_source_url(candidate)?;
+    Some((start, start + relative_end, normalized))
+}
+
+fn extract_json_name_hint(prefix: &str) -> Option<String> {
+    let marker_index = prefix.find("\"name\"")?;
+    let after_key = &prefix[marker_index + "\"name\"".len()..];
+    let colon_index = after_key.find(':')?;
+    let after_colon = after_key[colon_index + 1..].trim_start();
+    let quoted = after_colon.strip_prefix('"')?;
+    let closing = quoted.find('"')?;
+    let extracted = quoted[..closing].trim();
+    (!extracted.is_empty()).then(|| extracted.to_owned())
+}
+
+fn clean_name_segment(segment: &str) -> Option<String> {
+    let mut text = segment.trim();
+    let trim_chars: &[char] = &[
+        ',', '，', '|', '｜', ':', '：', '=', '-', '—', '–', ';', '；', '"', '\'', '`', '(', ')',
+        '[', ']', '{', '}', '•', '*', ' ', '\t',
+    ];
+    text = text.trim_matches(trim_chars);
+    if let Some(rest) = strip_list_number_prefix(text) {
+        text = rest.trim_matches(trim_chars);
+    }
+    if text.is_empty()
+        || text.to_ascii_lowercase().starts_with("http://")
+        || text.to_ascii_lowercase().starts_with("https://")
+    {
+        return None;
+    }
+    Some(text.to_owned())
+}
+
+fn strip_list_number_prefix(text: &str) -> Option<&str> {
+    let digit_end = text
+        .bytes()
+        .take_while(|byte| byte.is_ascii_digit())
+        .count();
+    if digit_end == 0 || digit_end > 3 {
+        return None;
+    }
+    let rest = &text[digit_end..];
+    rest.strip_prefix('.')
+        .or_else(|| rest.strip_prefix('、'))
+        .or_else(|| rest.strip_prefix(')'))
+}
+
+fn normalize_source_url(candidate: &str) -> Option<String> {
+    let cleaned = candidate.trim().trim_matches(|ch: char| {
+        matches!(
+            ch,
+            '"' | '\'' | '`' | '(' | ')' | '[' | ']' | '<' | '>' | ',' | ';' | '，' | '；' | '。'
+        )
+    });
+    if cleaned.is_empty() || cleaned.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let lower = cleaned.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        let mut parsed = api::http_url(cleaned)?;
+        normalize_maccms_path(&mut parsed);
+        return Some(parsed.to_string());
+    }
+    normalize_bare_domain_url(cleaned)
+}
+
+fn normalize_bare_domain_url(candidate: &str) -> Option<String> {
+    let cleaned = candidate.trim().trim_matches(|ch: char| {
+        matches!(
+            ch,
+            '"' | '\'' | '`' | '(' | ')' | '[' | ']' | '<' | '>' | ',' | ';' | '，' | '；' | '。'
+        )
+    });
+    if cleaned.is_empty()
+        || cleaned.contains("://")
+        || cleaned.starts_with("csp_")
+        || !cleaned.is_ascii()
+    {
+        return None;
+    }
+    let host_and_port = cleaned.split('/').next().unwrap_or_default();
+    let host = host_and_port.split(':').next().unwrap_or_default();
+    if host.is_empty()
+        || !host.contains('.')
+        || host.starts_with('.')
+        || host.ends_with('.')
+        || host.contains("..")
+    {
+        return None;
+    }
+    if !host
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'.')
+    {
+        return None;
+    }
+    let has_path_or_port = cleaned.contains('/') || host_and_port.contains(':');
+    let tld = host.rsplit('.').next().unwrap_or_default();
+    let valid_tld = tld.len() >= 2 && tld.bytes().all(|byte| byte.is_ascii_alphabetic());
+    if !valid_tld && !has_path_or_port {
+        return None;
+    }
+    let with_scheme = format!("https://{cleaned}");
+    let mut parsed = api::http_url(&with_scheme)?;
+    normalize_maccms_path(&mut parsed);
+    Some(parsed.to_string())
+}
+
+fn normalize_maccms_path(parsed: &mut Url) {
+    if (parsed.path().is_empty() || parsed.path() == "/") && parsed.query().is_none() {
+        parsed.set_path("/api.php/provide/vod");
+    }
+    let kept_pairs: Vec<(String, String)> = parsed
+        .query_pairs()
+        .filter(|(key, _)| !matches!(key.to_ascii_lowercase().as_str(), "ac" | "wd" | "pg" | "ids"))
+        .map(|(key, value)| (key.into_owned(), value.into_owned()))
+        .collect();
+    if kept_pairs.is_empty() {
+        parsed.set_query(None);
+    } else {
+        let mut serializer = parsed.query_pairs_mut();
+        serializer.clear();
+        for (key, value) in kept_pairs {
+            serializer.append_pair(&key, &value);
+        }
+    }
+    parsed.set_fragment(None);
+}
+
+fn host_label(url_text: &str) -> String {
+    Url::parse(url_text)
+        .ok()
+        .and_then(|parsed| parsed.host_str().map(str::to_owned))
+        .unwrap_or_else(|| "Custom Source".to_owned())
+}
+
+fn canonical_source_url_key(url_text: &str) -> String {
+    let Ok(parsed) = Url::parse(url_text) else {
+        return url_text.trim().to_ascii_lowercase();
+    };
+    let scheme = parsed.scheme().to_ascii_lowercase();
+    let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
+    let port = parsed
+        .port()
+        .map(|number| format!(":{number}"))
+        .unwrap_or_default();
+    let path = parsed.path().trim_end_matches('/');
+    let query = parsed
+        .query()
+        .map(|text| format!("?{text}"))
+        .unwrap_or_default();
+    format!("{scheme}://{host}{port}{path}{query}")
+}
+
+fn unique_source_key(used_keys: &mut HashSet<String>, preferred: &str, url_text: &str) -> String {
+    let base_raw = if preferred.trim().is_empty() {
+        host_label(url_text)
+    } else {
+        preferred.trim().to_owned()
+    };
+    let mut slug = String::with_capacity(base_raw.len());
+    let mut last_sep = false;
+    for character in base_raw.chars() {
+        if character.is_ascii_alphanumeric() {
+            slug.push(character.to_ascii_lowercase());
+            last_sep = false;
+        } else if !slug.is_empty() && !last_sep {
+            slug.push('_');
+            last_sep = true;
+        }
+        if slug.len() >= 48 {
+            break;
+        }
+    }
+    let base = slug.trim_matches('_').to_owned();
+    let base = if base.is_empty() {
+        "custom_source".to_owned()
+    } else {
+        base
+    };
+    if used_keys.insert(base.clone()) {
+        return base;
+    }
+    for suffix in 2..=999 {
+        let candidate = format!("{base}_{suffix}");
+        if used_keys.insert(candidate.clone()) {
+            return candidate;
+        }
+    }
+    base
+}
+
+fn finalize_sources(raw_sources: Vec<Source>) -> Vec<Source> {
+    let mut seen_urls = HashSet::new();
+    let mut used_keys = HashSet::new();
+    let mut finalized = Vec::new();
+    for mut source in raw_sources {
+        if source.is_adult {
+            continue;
+        }
+        let Some(normalized_url) = normalize_source_url(&source.url) else {
+            continue;
+        };
+        let canonical = canonical_source_url_key(&normalized_url);
+        if !seen_urls.insert(canonical) {
+            continue;
+        }
+        source.url = normalized_url;
+        source.key = unique_source_key(&mut used_keys, &source.key, &source.url);
+        if source.name.trim().is_empty() {
+            source.name = api::display_text(&host_label(&source.url), 40);
+        } else {
+            source.name = api::display_text(source.name.trim(), 40);
+        }
+        finalized.push(source);
+        if finalized.len() >= CUSTOM_SOURCE_LIMIT {
+            break;
+        }
+    }
+    finalized
+}
+
+fn build_maccms_url(raw_url: &str, pairs: &[(&str, &str)]) -> Result<Url, api::Error> {
+    let mut url = Url::parse(raw_url).map_err(|_| api::Error::InvalidServer)?;
+    let kept_pairs: Vec<(String, String)> = url
+        .query_pairs()
+        .filter(|(key, _)| !matches!(key.to_ascii_lowercase().as_str(), "ac" | "wd" | "pg" | "ids"))
+        .map(|(key, value)| (key.into_owned(), value.into_owned()))
+        .collect();
+    {
+        let mut serializer = url.query_pairs_mut();
+        serializer.clear();
+        for (key, value) in kept_pairs {
+            serializer.append_pair(&key, &value);
+        }
+        for (key, value) in pairs {
+            serializer.append_pair(key, value);
+        }
+    }
+    Ok(url)
+}
+
+fn parse_json_slice<T: DeserializeOwned>(body: &[u8]) -> Result<T, serde_json::Error> {
+    let stripped = body.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(body);
+    serde_json::from_slice(stripped)
+}
+
 pub fn search_direct_sources(sources: &[Source], query: &str) -> Result<Search, api::Error> {
     if sources.is_empty() {
         return Err(api::Error::EmptySources);
     }
-    let http = api::redirect_agent(Duration::from_secs(7), 5);
+    let limited: Vec<Source> = sources.iter().take(SEARCH_SOURCE_LIMIT).cloned().collect();
+    let next_index = AtomicUsize::new(0);
+    let outcomes = Mutex::new(Vec::with_capacity(limited.len()));
+    let worker_count = limited.len().min(SEARCH_WORKERS);
+    std::thread::scope(|scope| {
+        for _ in 0..worker_count {
+            scope.spawn(|| {
+                let http = api::redirect_agent(Duration::from_secs(7), 5);
+                loop {
+                    let index = next_index.fetch_add(1, Ordering::Relaxed);
+                    let Some(source) = limited.get(index) else {
+                        break;
+                    };
+                    let result = search_single_direct_source(&http, source, query);
+                    if let Ok(mut guard) = outcomes.lock() {
+                        guard.push((index, result));
+                    }
+                }
+            });
+        }
+    });
+
+    let mut ordered = outcomes.into_inner().unwrap_or_default();
+    ordered.sort_by_key(|(index, _)| *index);
     let mut list = Vec::new();
     let mut failures = Vec::new();
-
-    for source in sources.iter().take(8) {
-        let Ok(mut url) = Url::parse(&source.url) else {
-            failures.push(serde_json::Value::String(source.key.clone()));
-            continue;
-        };
-        url.query_pairs_mut()
-            .append_pair("ac", "videolist")
-            .append_pair("wd", query);
-        let Ok(response) = http
-            .get(url.as_str())
-            .header("User-Agent", DOUBAN_UA)
-            .header("Accept", "application/json")
-            .header("Accept-Encoding", "identity")
-            .call()
-        else {
-            failures.push(serde_json::Value::String(source.key.clone()));
-            continue;
-        };
-        if !response.status().is_success() {
-            failures.push(serde_json::Value::String(source.key.clone()));
-            continue;
-        }
-        let Ok(body) = read_limited(response, FEED_LIMIT) else {
-            failures.push(serde_json::Value::String(source.key.clone()));
-            continue;
-        };
-        let Ok(parsed) = serde_json::from_slice::<MacCmsList>(&body) else {
-            failures.push(serde_json::Value::String(source.key.clone()));
-            continue;
-        };
-        for item in parsed.list.into_iter().take(15) {
-            let vod_id = match item.vod_id {
-                serde_json::Value::Number(number) => number.to_string(),
-                serde_json::Value::String(text) => text,
-                _ => continue,
-            };
-            if vod_id.is_empty() || item.vod_name.trim().is_empty() {
-                continue;
-            }
-            list.push(Film {
-                source_key: source.key.clone(),
-                source_name: source.name.clone(),
-                vod_id,
-                name: api::display_text(&item.vod_name, 120),
-                poster: item.vod_pic.filter(|url| api::http_url(url).is_some()),
-                year: item.vod_year.map(|year| api::display_text(&year, 12)),
-                remarks: item.vod_remarks.map(|text| api::display_text(&text, 36)),
-            });
+    for (_, outcome) in ordered {
+        match outcome {
+            Ok(films) => list.extend(films),
+            Err(source_key) => failures.push(serde_json::Value::String(source_key)),
         }
     }
     list.truncate(100);
     Ok(Search { list, failures })
 }
 
+fn search_single_direct_source(
+    http: &ureq::Agent,
+    source: &Source,
+    query: &str,
+) -> Result<Vec<Film>, String> {
+    let Ok(url) = build_maccms_url(&source.url, &[("ac", "videolist"), ("wd", query)]) else {
+        return Err(source.key.clone());
+    };
+    let Ok(response) = http
+        .get(url.as_str())
+        .header("User-Agent", DOUBAN_UA)
+        .header("Accept", "application/json")
+        .header("Accept-Encoding", "identity")
+        .call()
+    else {
+        return Err(source.key.clone());
+    };
+    if !response.status().is_success() {
+        return Err(source.key.clone());
+    }
+    let Ok(body) = read_limited(response, FEED_LIMIT) else {
+        return Err(source.key.clone());
+    };
+    let Ok(parsed) = parse_json_slice::<MacCmsList>(&body) else {
+        return Err(source.key.clone());
+    };
+    let mut films = Vec::new();
+    for item in parsed.list.into_iter().take(15) {
+        let Some(vod_id) = extract_vod_id(&item) else {
+            continue;
+        };
+        if item.vod_name.trim().is_empty() {
+            continue;
+        }
+        films.push(Film {
+            source_key: source.key.clone(),
+            source_name: source.name.clone(),
+            vod_id,
+            name: api::display_text(&item.vod_name, 120),
+            poster: item.vod_pic.filter(|url| api::http_url(url).is_some()),
+            year: item.vod_year.map(|year| api::display_text(&year, 12)),
+            remarks: item.vod_remarks.map(|text| api::display_text(&text, 36)),
+        });
+    }
+    Ok(films)
+}
+
 pub fn detail_direct_source(film: &Film, source: &Source) -> Result<Detail, api::Error> {
-    let mut url = Url::parse(&source.url).map_err(|_| api::Error::InvalidServer)?;
-    url.query_pairs_mut()
-        .append_pair("ac", "detail")
-        .append_pair("ids", &film.vod_id);
+    let url = build_maccms_url(&source.url, &[("ac", "detail"), ("ids", &film.vod_id)])?;
     let http = api::redirect_agent(Duration::from_secs(10), 5);
     let response = http
         .get(url.as_str())
@@ -559,7 +1209,7 @@ pub fn detail_direct_source(film: &Film, source: &Source) -> Result<Detail, api:
     }
     let body = read_limited(response, FEED_LIMIT)?;
     let parsed: MacCmsList =
-        serde_json::from_slice(&body).map_err(|_| api::Error::InvalidResponse)?;
+        parse_json_slice(&body).map_err(|_| api::Error::InvalidResponse)?;
     let item = parsed.list.into_iter().next().ok_or(api::Error::NoEpisodes)?;
     let episodes = parse_vod_play_url(item.vod_play_url.as_deref().unwrap_or_default());
     if episodes.is_empty() {
@@ -633,6 +1283,11 @@ fn parse_vod_play_url(raw: &str) -> Vec<Episode> {
                 .iter()
                 .any(|episode| episode.url.as_str().to_ascii_lowercase().contains(".m3u8"))
         })
+        .or_else(|| {
+            groups
+                .iter()
+                .find(|group| group.iter().any(|episode| is_direct_video_url(&episode.url)))
+        })
         .or_else(|| groups.first())
         .cloned()
         .unwrap_or_default()
@@ -677,6 +1332,9 @@ fn read_limited(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+    use std::sync::Arc;
+    use tiny_http::{Header, Response, Server};
 
     #[test]
     fn parses_manifest_and_maccms_episodes() {
@@ -696,5 +1354,242 @@ mod tests {
         assert_eq!(episodes.len(), 2);
         assert_eq!(episodes[0].title.as_deref(), Some("第1集"));
         assert!(episodes[0].url.as_str().ends_with("1.m3u8"));
+    }
+
+    #[test]
+    fn parses_batch_custom_sources_across_formats() {
+        let batch = r#"
+            # comment line
+            // ignored
+            演示资源A,https://a.example.test/api.php/provide/vod
+            演示资源B，https://b.example.test/
+            演示资源C|https://c.example.test/provide/vod?ac=list
+            演示资源D d.example.test
+            e.example.test
+            演示资源A重复,https://a.example.test/api.php/provide/vod/
+            https://f.example.test/api.php/provide/vod,名称在后
+        "#;
+        let parsed = parse_custom_sources_input(batch);
+        assert_eq!(parsed.len(), 6);
+        assert_eq!(parsed[0].name, "演示资源A");
+        assert_eq!(parsed[0].url, "https://a.example.test/api.php/provide/vod");
+        assert_eq!(parsed[1].name, "演示资源B");
+        assert_eq!(parsed[1].url, "https://b.example.test/api.php/provide/vod");
+        assert_eq!(parsed[2].name, "演示资源C");
+        assert_eq!(parsed[2].url, "https://c.example.test/provide/vod");
+        assert_eq!(parsed[3].name, "演示资源D");
+        assert_eq!(parsed[3].url, "https://d.example.test/api.php/provide/vod");
+        assert_eq!(parsed[4].name, "e.example.test");
+        assert_eq!(parsed[4].url, "https://e.example.test/api.php/provide/vod");
+        assert_eq!(parsed[5].name, "名称在后");
+
+        let formatted = format_custom_sources_text(&parsed);
+        let reparsed = parse_custom_sources_input(&formatted);
+        assert_eq!(reparsed.len(), parsed.len());
+        assert_eq!(reparsed[0].url, parsed[0].url);
+
+        let tvbox = r#"{
+            "sites": [
+                {"key": "csp_demo", "name": "JarSpider", "type": 3, "api": "csp_Demo"},
+                {"key": "vod_one", "name": "标准源", "type": 1, "api": "https://tv1.example.test"},
+                {"key": "vod_adult", "name": "过滤源", "type": 1, "api": "https://tv2.example.test", "adult": true}
+            ]
+        }"#;
+        let tvbox_sources = parse_custom_sources_input(tvbox);
+        assert_eq!(tvbox_sources.len(), 1);
+        assert_eq!(tvbox_sources[0].key, "vod_one");
+        assert_eq!(tvbox_sources[0].name, "标准源");
+        assert_eq!(
+            tvbox_sources[0].url,
+            "https://tv1.example.test/api.php/provide/vod"
+        );
+    }
+
+    #[test]
+    fn probes_direct_sources_against_mock_server() {
+        let server = Server::http("127.0.0.1:0").expect("bind mock server");
+        let port = server.server_addr().to_ip().expect("mock ip").port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = stop.clone();
+        let handle = std::thread::spawn(move || {
+            while !stop_flag.load(AtomicOrdering::Relaxed) {
+                let Ok(Some(request)) = server.recv_timeout(Duration::from_millis(50)) else {
+                    continue;
+                };
+                let req_url = request.url().to_owned();
+                let (status, content_type, body) = if req_url.starts_with("/hls") {
+                    (
+                        200,
+                        "application/json",
+                        r#"{"list":[{"vod_id":1,"vod_name":"测试片","vod_play_url":"正片$https://cdn.example.test/video.m3u8"}]}"#,
+                    )
+                } else if req_url.starts_with("/detail-mp4") && req_url.contains("ac=videolist") {
+                    (
+                        200,
+                        "application/json",
+                        r#"{"list":[{"vod_id":"42","vod_name":"仅列表片"}]}"#,
+                    )
+                } else if req_url.starts_with("/detail-mp4") && req_url.contains("ac=detail") {
+                    (
+                        200,
+                        "application/json",
+                        r#"{"list":[{"vod_id":"42","vod_name":"仅列表片","vod_play_url":"高清$https://cdn.example.test/movie.mp4"}]}"#,
+                    )
+                } else if req_url.starts_with("/html") {
+                    (200, "text/html", "<html><body>blocked</body></html>")
+                } else if req_url.starts_with("/empty") {
+                    (200, "application/json", r#"{"list":[]}"#)
+                } else {
+                    (500, "text/plain", "server error")
+                };
+                let response = Response::from_string(body)
+                    .with_status_code(status)
+                    .with_header(
+                        Header::from_bytes("Content-Type", content_type).expect("valid header"),
+                    );
+                let _ = request.respond(response);
+            }
+        });
+
+        let sources = vec![
+            Source {
+                key: "err500".into(),
+                name: "报错源".into(),
+                url: format!("http://127.0.0.1:{port}/err500"),
+                detail: None,
+                is_adult: false,
+            },
+            Source {
+                key: "hls".into(),
+                name: "HLS源".into(),
+                url: format!("http://127.0.0.1:{port}/hls"),
+                detail: None,
+                is_adult: false,
+            },
+            Source {
+                key: "html".into(),
+                name: "网页源".into(),
+                url: format!("http://127.0.0.1:{port}/html"),
+                detail: None,
+                is_adult: false,
+            },
+            Source {
+                key: "detail_mp4".into(),
+                name: "MP4源".into(),
+                url: format!("http://127.0.0.1:{port}/detail-mp4"),
+                detail: None,
+                is_adult: false,
+            },
+            Source {
+                key: "empty".into(),
+                name: "空源".into(),
+                url: format!("http://127.0.0.1:{port}/empty"),
+                detail: None,
+                is_adult: false,
+            },
+        ];
+
+        let results = probe_direct_sources(&sources, false);
+        stop.store(true, AtomicOrdering::Relaxed);
+        let _ = handle.join();
+
+        assert_eq!(results.len(), 5);
+        assert!(results[0].ok);
+        assert!(results[1].ok);
+        assert!(!results[2].ok);
+        assert!(!results[3].ok);
+        assert!(!results[4].ok);
+
+        let hls = results.iter().find(|item| item.source.key == "hls").unwrap();
+        assert_eq!(hls.stream_kind, "HLS");
+        assert_eq!(hls.sample_count, 1);
+
+        let mp4 = results
+            .iter()
+            .find(|item| item.source.key == "detail_mp4")
+            .unwrap();
+        assert_eq!(mp4.stream_kind, "MP4");
+        assert_eq!(mp4.sample_count, 1);
+
+        let err500 = results
+            .iter()
+            .find(|item| item.source.key == "err500")
+            .unwrap();
+        assert_eq!(err500.message, "HTTP 500");
+
+        let html = results.iter().find(|item| item.source.key == "html").unwrap();
+        assert_eq!(html.message, "返回非 JSON 格式");
+
+        let empty = results
+            .iter()
+            .find(|item| item.source.key == "empty")
+            .unwrap();
+        assert_eq!(empty.message, "接口返回空列表");
+    }
+
+    #[test]
+    fn searches_and_loads_details_across_merged_direct_sources() {
+        let server = Server::http("127.0.0.1:0").expect("bind mock search server");
+        let port = server.server_addr().to_ip().expect("mock ip").port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = stop.clone();
+        let handle = std::thread::spawn(move || {
+            while !stop_flag.load(AtomicOrdering::Relaxed) {
+                let Ok(Some(request)) = server.recv_timeout(Duration::from_millis(40)) else {
+                    continue;
+                };
+                let req_url = request.url().to_owned();
+                let (status, body) = if req_url.starts_with("/src1") && req_url.contains("ac=videolist") {
+                    (
+                        200,
+                        "\u{feff}{\"list\":[{\"vod_id\":101,\"vod_name\":\"流浪地球\",\"vod_year\":\"2023\"}]}",
+                    )
+                } else if req_url.starts_with("/src1") && req_url.contains("ac=detail") {
+                    (
+                        200,
+                        r#"{"list":[{"vod_id":101,"vod_name":"流浪地球","vod_blurb":"<p>科幻&amp;太空</p>","vod_play_url":"正片$https://cdn.example.test/earth.m3u8"}]}"#,
+                    )
+                } else {
+                    (503, "busy")
+                };
+                let response = Response::from_string(body)
+                    .with_status_code(status)
+                    .with_header(
+                        Header::from_bytes("Content-Type", "application/json").expect("header"),
+                    );
+                let _ = request.respond(response);
+            }
+        });
+
+        let custom = parse_custom_sources_input(&format!(
+            "自建源A,http://127.0.0.1:{port}/src1\n故障源B,http://127.0.0.1:{port}/src2"
+        ));
+        let manifest = vec![Source {
+            key: "dup".into(),
+            name: "重复源".into(),
+            url: format!("http://127.0.0.1:{port}/src1/"),
+            detail: None,
+            is_adult: false,
+        }];
+        let merged = merge_direct_sources(&custom, &manifest);
+        assert_eq!(merged.len(), 2);
+
+        let search = search_direct_sources(&merged, "流浪地球").expect("parallel search");
+        assert_eq!(search.list.len(), 1);
+        assert_eq!(search.failures.len(), 1);
+        assert_eq!(search.list[0].name, "流浪地球");
+        assert_eq!(search.list[0].source_name, "自建源A");
+
+        let matched_source = merged
+            .iter()
+            .find(|source| source.key == search.list[0].source_key)
+            .expect("source key matches");
+        let detail = detail_direct_source(&search.list[0], matched_source).expect("detail fetch");
+        stop.store(true, AtomicOrdering::Relaxed);
+        let _ = handle.join();
+
+        assert_eq!(detail.episodes.len(), 1);
+        assert!(detail.episodes[0].url.as_str().ends_with("earth.m3u8"));
+        assert_eq!(detail.synopsis.as_deref(), Some("科幻&太空"));
     }
 }

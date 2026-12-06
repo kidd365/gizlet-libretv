@@ -862,8 +862,8 @@ fn companion(app: &App) -> Element<Msg> {
             .role(Role::Primary),
         wrap_note(tr(
             english,
-            "手机与掌机连接同一 Wi-Fi，扫码或在浏览器打开上方网址，可一键粘贴百度/夸克 Cookie、LibreTV 服务地址或直连片源 JSON。",
-            "Connect your phone to the same Wi-Fi, scan or open the URL above to submit Baidu/Quark cookies, LibreTV server, or a source JSON URL.",
+            "手机与掌机连接同一 Wi-Fi，扫码或在浏览器打开上方网址，可批量粘贴点播源并一键测源筛选，也可粘贴百度/夸克 Cookie、LibreTV 或片源 JSON。",
+            "Connect your phone to the same Wi-Fi, scan or open the URL above to batch-paste and test custom VOD sources, or paste Baidu/Quark cookies and LibreTV settings.",
         )),
     ])
     .gap(10.0)
@@ -888,10 +888,16 @@ fn companion(app: &App) -> Element<Msg> {
     }
     info = info
         .child(divider())
-        .child(quiet(if english {
-            format!("Baidu: {baidu_status}  ·  Quark: {quark_status}")
+        .child(wrap_note(if english {
+            format!(
+                "Custom VOD: {}  ·  Baidu: {baidu_status}  ·  Quark: {quark_status}",
+                app.library.custom_sources.len()
+            )
         } else {
-            format!("百度网盘：{baidu_status}  ·  夸克网盘：{quark_status}")
+            format!(
+                "自定义点播源：{} 个  ·  百度：{baidu_status}  ·  夸克：{quark_status}",
+                app.library.custom_sources.len()
+            )
         }))
         .child(
             primary(tr(english, "完成并返回", "Done"), Msg::Back).autofocus(),
@@ -1030,14 +1036,44 @@ fn settings_tab(app: &App) -> Element<Msg> {
     } else {
         short(&app.library.source_manifest, 44)
     };
+    let custom_sources_detail = if app.library.custom_sources.is_empty() {
+        tr(
+            english,
+            "未添加（按 A 手机扫码批量粘贴与一键测源）",
+            "None (press A for phone batch paste & source test)",
+        )
+        .to_owned()
+    } else {
+        let names: Vec<&str> = app
+            .library
+            .custom_sources
+            .iter()
+            .take(3)
+            .map(|source| source.name.as_str())
+            .collect();
+        let count = app.library.custom_sources.len();
+        let joined = names.join(if english { ", " } else { "、" });
+        let summary = if english {
+            if count > 3 {
+                format!("{count} saved: {joined}… (press A to manage)")
+            } else {
+                format!("{count} saved: {joined} (press A to manage)")
+            }
+        } else if count > 3 {
+            format!("已保存 {count} 个：{joined} 等（按 A 手机管理）")
+        } else {
+            format!("已保存 {count} 个：{joined}（按 A 手机管理）")
+        };
+        short(&summary, 46)
+    };
 
     let mut content = column([
         section(tr(english, "网盘账号与快捷配置", "Cloud Accounts & Setup")),
         list_row(tr(english, "手机扫码配置 (推荐)", "Phone LAN Setup"))
             .detail(tr(
                 english,
-                "局域网网页快速填入网盘 Cookie、LibreTV 或直连片源",
-                "Paste cookies, LibreTV URL, or source JSON from your phone",
+                "局域网网页批量粘贴点播源、一键测源或填入网盘 Cookie",
+                "Batch-paste & test VOD sources or paste cloud cookies",
             ))
             .chevron()
             .on_press(Msg::OpenCompanion)
@@ -1097,6 +1133,13 @@ fn settings_tab(app: &App) -> Element<Msg> {
         )
         .child(section(tr(english, "在线点播源 (可选)", "Online Sources (Optional)")))
         .child(
+            list_row(tr(english, "本地自定义点播源", "Local Custom Sources"))
+                .detail(custom_sources_detail)
+                .chevron()
+                .on_press(Msg::OpenCompanion)
+                .disabled(busy),
+        )
+        .child(
             list_row(tr(english, "LibreTV 服务地址", "LibreTV Server"))
                 .detail(server_detail)
                 .chevron()
@@ -1126,11 +1169,25 @@ fn settings_tab(app: &App) -> Element<Msg> {
                 .disabled(busy || app.library.server.is_empty()),
         );
 
+    if !app.library.custom_sources.is_empty() {
+        content = content.child(
+            list_row(tr(english, "清空本地自定义点播源", "Clear Local Custom Sources"))
+                .on_press(Msg::ClearCustomSources)
+                .disabled(busy),
+        );
+    }
+
     if busy {
         content = content.child(quiet(tr(english, "正在测试连接…", "Connecting…")));
     } else if app.has_media_source() {
+        let test_label = if app.library.server.is_empty() && !app.library.custom_sources.is_empty()
+        {
+            tr(english, "一键检测本地点播源", "Test Local Custom Sources")
+        } else {
+            tr(english, "测试在线源连接", "Test Online Sources")
+        };
         content = content.child(primary(
-            tr(english, "测试在线源连接", "Test Online Sources"),
+            test_label,
             Msg::TestConnection,
         ));
     }
@@ -1916,6 +1973,16 @@ fn notice(app: &App) -> Option<Element<Msg>> {
                     .role(Role::Success),
             );
         }
+        Notice::CustomSourcesCleared => {
+            return Some(
+                text(tr(
+                    english,
+                    "已清空本地自定义点播源。",
+                    "Local custom sources cleared.",
+                ))
+                .role(Role::Success),
+            );
+        }
         Notice::CloudSignedOut(provider) => {
             let msg = if english {
                 format!("Signed out of {}.", provider.label(true))
@@ -1955,10 +2022,13 @@ fn notice(app: &App) -> Option<Element<Msg>> {
         ),
         Notice::NoMediaSource => tr(
             english,
-            "尚未配置在线点播源。你可以直接用百度/夸克网盘看片，或通过「手机扫码配置」添加 LibreTV / 片源 JSON。",
-            "No online source configured yet. Use Baidu/Quark Drive or open Phone Setup to add a LibreTV server or source JSON.",
+            "尚未配置在线点播源。你可以直接用百度/夸克网盘看片，或通过「手机扫码配置」批量粘贴点播源并一键测源。",
+            "No online source configured yet. Use Baidu/Quark Drive or open Phone Setup to batch-paste and test custom VOD sources.",
         ),
-        Notice::SignedOut | Notice::ManifestUpdated | Notice::CloudSignedOut(_) => unreachable!(),
+        Notice::SignedOut
+        | Notice::ManifestUpdated
+        | Notice::CustomSourcesCleared
+        | Notice::CloudSignedOut(_) => unreachable!(),
     };
     Some(text(message).role(Role::Error).wrap())
 }

@@ -1,4 +1,4 @@
-use crate::api::{Film, Session};
+use crate::api::{Film, Session, Source};
 use crate::catalog::CatalogCache;
 use crate::cloud;
 use serde::de::DeserializeOwned;
@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use url::Url;
 
 const HISTORY_LIMIT: usize = 24;
+pub const CUSTOM_SOURCE_LIMIT: usize = 32;
 const FILE_LIMIT: u64 = 128 * 1024;
 const CACHE_LIMIT: u64 = 512 * 1024;
 
@@ -17,6 +18,7 @@ const CACHE_LIMIT: u64 = 512 * 1024;
 pub struct Library {
     pub server: String,
     pub source_manifest: String,
+    pub custom_sources: Vec<Source>,
     pub proxy: bool,
     pub quality: cloud::Quality,
     pub cloud_video_only: bool,
@@ -30,6 +32,7 @@ impl Default for Library {
         Self {
             server: String::new(),
             source_manifest: String::new(),
+            custom_sources: Vec::new(),
             proxy: false,
             quality: cloud::Quality::Smooth480,
             cloud_video_only: true,
@@ -83,6 +86,7 @@ impl Store {
 
     pub fn load(&self) -> io::Result<Library> {
         let mut library: Library = self.read("library.json", FILE_LIMIT)?.unwrap_or_default();
+        library.custom_sources.truncate(CUSTOM_SOURCE_LIMIT);
         library.history.truncate(HISTORY_LIMIT);
         library.cloud_history.truncate(HISTORY_LIMIT);
         Ok(library)
@@ -231,7 +235,8 @@ impl Library {
 
 #[cfg(test)]
 mod tests {
-    use super::Library;
+    use super::{Library, Store, CUSTOM_SOURCE_LIMIT};
+    use crate::api::Source;
     use crate::cloud::Quality;
 
     #[test]
@@ -244,6 +249,37 @@ mod tests {
         assert!(lib.cloud_video_only);
         assert!(lib.cloud_grid);
         assert!(lib.source_manifest.is_empty());
+        assert!(lib.custom_sources.is_empty());
         assert!(lib.cloud_history.is_empty());
+    }
+
+    #[test]
+    fn persists_custom_sources_round_trip_and_enforces_limit() {
+        let mut random = [0u8; 8];
+        getrandom::fill(&mut random).expect("random suffix");
+        let dir = std::env::temp_dir().join(format!(
+            "gizlet-libretv-store-test-{:016x}",
+            u64::from_ne_bytes(random)
+        ));
+        let store = Store {
+            directory: dir.clone(),
+        };
+        let mut library = Library::default();
+        for index in 0..(CUSTOM_SOURCE_LIMIT + 5) {
+            library.custom_sources.push(Source {
+                key: format!("src_{index}"),
+                name: format!("演示源 {index}"),
+                url: format!("https://vod{index}.example.test/api.php/provide/vod"),
+                detail: None,
+                is_adult: false,
+            });
+        }
+        store.save(&library).expect("save library");
+        let loaded = store.load().expect("load library");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(loaded.custom_sources.len(), CUSTOM_SOURCE_LIMIT);
+        assert_eq!(loaded.custom_sources[0].name, "演示源 0");
+        assert_eq!(loaded.custom_sources[0].key, "src_0");
     }
 }

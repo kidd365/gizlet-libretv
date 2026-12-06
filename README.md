@@ -1,15 +1,15 @@
 # LibreTV for Gizlet OS
 
-Rust 编写的 R36S 掌机影视客户端（v0.2.5）。打开即展示热门电影/剧集/综艺封面海报墙，无需预先搭建服务端；同时支持手机扫码直接登录自己的 **百度网盘** 和 **夸克网盘** 浏览封面并流畅播放，也兼容自建 LibreTV v2 与直连片源 JSON。
+Rust 编写的 R36S 掌机影视客户端（v0.2.6）。打开即展示热门电影/剧集/综艺封面海报墙，无需预先搭建服务端；同时支持手机扫码直接登录自己的 **百度网盘** 和 **夸克网盘** 浏览封面并流畅播放，也支持在手机伴侣页批量粘贴自定义点播源、本地一键测源筛选，并兼容自建 LibreTV v2 与直连片源 JSON。
 
 ## 安装
 
 基准系统为 R36S V30 上的 Gizlet OS `v0.4.59` 及配套 Runtime 1。不同屏幕版本的 R36S 应先核对适用镜像。发行版与板型说明见 [Gizlet OS v0.4.59](https://github.com/gizlet/os/releases/tag/v0.4.59) 和 [R36 板级说明](https://github.com/gizlet/os/blob/v0.4.59/boards/gameconsole/r36/README.md)。
 
-支持通过 **Gizlet Store** 直接安装，也可将 `./scripts/dev.sh package` 在 `dist/` 下生成的 `io.github.kidd365.libretv-0.2.5-aarch64-unknown-linux-gnu-lite.gzl` 通过 SSH 或 TF 卡复制到掌机，然后在掌机执行以下命令：
+支持通过 **Gizlet Store** 直接安装，也可将 `./scripts/dev.sh package` 在 `dist/` 下生成的 `io.github.kidd365.libretv-0.2.6-aarch64-unknown-linux-gnu-lite.gzl` 通过 SSH 或 TF 卡复制到掌机，然后在掌机执行以下命令：
 
 ```sh
-gizlet install /home/io.github.kidd365.libretv-0.2.5-aarch64-unknown-linux-gnu-lite.gzl
+gizlet install /home/io.github.kidd365.libretv-0.2.6-aarch64-unknown-linux-gnu-lite.gzl
 gizlet start io.github.kidd365.libretv
 ```
 
@@ -25,8 +25,8 @@ gizlet start io.github.kidd365.libretv
 - **开屏海报墙（发现）**：一打开即可按「热门电影 / 华语剧集 / 海外剧集 / 热门综艺 / 热播剧」浏览带评分与封面的 4 列海报墙；点击海报可直接查看简介、在线聚合搜片或一键到自己的百度/夸克网盘查找。
 - **百度网盘 / 夸克网盘**：用手机对应 App 扫一扫即可直接登录，支持目录浏览、封面墙/列表切换、盘内中文拼音搜索、播完 3 秒自动连播下一集 / 单集重播和断点续播。默认优先 480p 流畅转码流（自动兼容普通/VIP/SVIP 账号，最适合 R36S 640×480 屏幕与 Wi-Fi），可在设置或播放中按 `X` 一键切换 720p / 原画直连。
 - **全屏播放与自动隐藏 HUD**：视频画面全屏 `640×480` 铺满显示，半透明控制栏播放 4 秒后自动隐藏，随时按 `START` 显示/隐藏而不中断播放，错误页提供详细代理与解码诊断信息。
-- **手机扫码配置（局域网网页）**：在设置页或按 `START` 打开带随机一次性口令路径的局域网二维码，手机连同一 Wi-Fi 扫码后即可一次性填入百度/夸克 Cookie（扫码受限时的备用方式）、自建 LibreTV 地址或直连片源 JSON 地址。
-- **LibreTV v2 与直连片源**：继续完整支持自建 [LibreTV v2.24.1](https://github.com/LibreSpark/LibreTV/tree/v2.24.1) 服务及代理播放，也支持不搭服务端直接配置 MacCMS / LibreTV 格式片源 JSON。
+- **手机扫码配置与一键测源（局域网网页）**：在设置页或按 `START` 打开带随机一次性口令路径的局域网二维码，手机连同一 Wi-Fi 扫码后即可批量粘贴自定义点播源（支持 `名称,链接`、域名、LibreTV JSON、TVBox JSON），在掌机本地并发一键测源、识别 HLS/MP4 可播流并按延迟排序，勾选可用源保存后立即同步到掌机；同时支持粘贴百度/夸克 Cookie、自建 LibreTV 地址或远程片源 JSON 地址。
+- **LibreTV v2 与直连片源**：继续完整支持自建 [LibreTV v2.24.1](https://github.com/LibreSpark/LibreTV/tree/v2.24.1) 服务及代理播放，本地自定义点播源与远程片源 JSON 均采用并行聚合搜片。
 
 ## 操作
 
