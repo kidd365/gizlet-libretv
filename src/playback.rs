@@ -4,13 +4,20 @@ use crate::relay::Relay;
 use libloading::Library;
 use rayui::ffi;
 use std::ffi::{c_char, c_void, CStr, CString};
-use std::path::PathBuf;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
 use std::sync::mpsc::{self, Receiver};
-use std::sync::OnceLock;
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 use url::Url;
+
+const MAX_AUDIO_RETRIES: u8 = 2;
+const AUDIO_RETRY_DELAYS_MS: [u64; 2] = [300, 700];
+const CLOSE_WAIT_CAP: Duration = Duration::from_secs(6);
+const DIAG_LOG_MAX_LINES: usize = 40;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
@@ -56,6 +63,231 @@ fn combine_details(relay: Option<String>, gst: Option<String>) -> Option<String>
     }
 }
 
+fn should_fallback_software(error: Error, info_flags: u32, detail: Option<&str>) -> bool {
+    if !matches!(error, Error::Format | Error::Codec) {
+        return false;
+    }
+    if info_flags & abi::HW_DECODER != 0 {
+        return true;
+    }
+    let Some(text) = detail else {
+        return false;
+    };
+    let lower = text.to_ascii_lowercase();
+    lower.contains("v4l2")
+        || lower.contains("dmabuf")
+        || lower.contains("videometa")
+        || lower.contains("not-negotiated")
+        || lower.contains("negotiation")
+        || lower.contains("driver did not accept")
+}
+
+struct PipelineGate {
+    pending_closes: Mutex<usize>,
+    ready: Condvar,
+}
+
+impl PipelineGate {
+    fn new() -> Self {
+        Self {
+            pending_closes: Mutex::new(0),
+            ready: Condvar::new(),
+        }
+    }
+
+    fn begin_close(&self) {
+        let mut count = self
+            .pending_closes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *count += 1;
+    }
+
+    fn end_close(&self) {
+        let mut count = self
+            .pending_closes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            self.ready.notify_all();
+        }
+    }
+
+    fn wait_closed(&self, max_wait: Duration) -> bool {
+        let deadline = Instant::now() + max_wait;
+        let mut count = self
+            .pending_closes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        while *count > 0 {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            let (next, timeout) = self
+                .ready
+                .wait_timeout(count, remaining)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            count = next;
+            if timeout.timed_out() && *count > 0 {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+fn pipeline_gate() -> &'static PipelineGate {
+    static GATE: OnceLock<PipelineGate> = OnceLock::new();
+    GATE.get_or_init(PipelineGate::new)
+}
+
+struct CloseGuard;
+
+impl Drop for CloseGuard {
+    fn drop(&mut self) {
+        pipeline_gate().end_close();
+    }
+}
+
+struct PendingClose {
+    _native: Native,
+    _guard: CloseGuard,
+}
+
+pub fn sanitize_url_for_log(url: &Url) -> String {
+    let scheme = url.scheme();
+    let host = url.host_str().unwrap_or("-");
+    let path = url.path();
+    let base = if path.is_empty() || path == "/" {
+        format!("{scheme}://{host}")
+    } else {
+        format!("{scheme}://{host}{path}")
+    };
+    api::display_text(&base, 96)
+}
+
+pub fn sanitize_diag_text(input: &str) -> String {
+    let mut stripped_urls = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(pos) = rest.find("http://").or_else(|| rest.find("https://")) {
+        stripped_urls.push_str(&rest[..pos]);
+        let url_part = &rest[pos..];
+        let end = url_part
+            .find(|ch: char| ch.is_whitespace() || matches!(ch, ',' | ')' | '"' | '\''))
+            .unwrap_or(url_part.len());
+        let token = &url_part[..end];
+        if let Some(qpos) = token.find(['?', '#']) {
+            stripped_urls.push_str(&token[..qpos]);
+            stripped_urls.push_str("?...");
+        } else {
+            stripped_urls.push_str(token);
+        }
+        rest = &url_part[end..];
+    }
+    stripped_urls.push_str(rest);
+
+    let mut redacted = stripped_urls;
+    for secret_key in [
+        "bduss=",
+        "stoken=",
+        "panpsc=",
+        "__pus=",
+        "__kps=",
+        "__uid=",
+        "cookie:",
+        "authorization:",
+        "sign=",
+        "token=",
+        "password=",
+    ] {
+        redacted = redact_key_values(&redacted, secret_key);
+    }
+    let cleaned: String = redacted
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect();
+    api::display_text(cleaned.trim(), 240)
+}
+
+fn redact_key_values(input: &str, key_lower: &str) -> String {
+    let lower = input.to_ascii_lowercase();
+    let key_len = key_lower.len();
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0usize;
+    while cursor < input.len() {
+        let Some(rel) = lower[cursor..].find(key_lower) else {
+            out.push_str(&input[cursor..]);
+            break;
+        };
+        let start = cursor + rel;
+        let val_start = start + key_len;
+        out.push_str(&input[cursor..val_start]);
+        let mut val_end = val_start;
+        let rest = &input[val_start..];
+        let leading_ws = rest.len() - rest.trim_start().len();
+        if leading_ws > 0 {
+            out.push_str(&rest[..leading_ws]);
+            val_end += leading_ws;
+        }
+        let tail = &input[val_end..];
+        let stop = tail
+            .find(|ch: char| ch.is_whitespace() || matches!(ch, ';' | '&' | ',' | '"' | '\'' | ')'))
+            .unwrap_or(tail.len());
+        out.push_str("[REDACTED]");
+        cursor = val_end + stop;
+    }
+    out
+}
+
+fn append_diag_line(path: &Path, line: &str) {
+    static LOG_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    let _guard = LOG_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    if fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    let existing = crate::store::read_text_limited(path, 32 * 1024).unwrap_or_default();
+    let mut lines: Vec<&str> = existing.lines().filter(|row| !row.trim().is_empty()).collect();
+    lines.push(line);
+    if lines.len() > DIAG_LOG_MAX_LINES {
+        let drop_count = lines.len() - DIAG_LOG_MAX_LINES;
+        lines.drain(0..drop_count);
+    }
+    let mut payload = lines.join("\n");
+    payload.push('\n');
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    if let Ok(mut file) = options.open(path) {
+        let _ = file.write_all(payload.as_bytes());
+    }
+}
+
+pub fn diag_log(event: &str) {
+    static START: OnceLock<Instant> = OnceLock::new();
+    let elapsed = START.get_or_init(Instant::now).elapsed();
+    let clean = sanitize_diag_text(event);
+    if clean.is_empty() {
+        return;
+    }
+    let line = format!("[+{}.{:03}s] {clean}", elapsed.as_secs(), elapsed.subsec_millis());
+    trace(format_args!("diag {line}"));
+    if cfg!(test) && std::env::var_os("GIZLET_SAVE_DIR").is_none() {
+        return;
+    }
+    let path = crate::store::Store::discover().playback_log_path();
+    append_diag_line(&path, &line);
+}
 fn classify_with_relay(gst_error: Error, relay_detail: Option<&str>) -> Error {
     if gst_error != Error::Format {
         return gst_error;
@@ -85,6 +317,7 @@ struct Media {
     control: abi::Control,
     close: abi::Close,
     probe: abi::Probe,
+    decoder: abi::Decoder,
     _library: Library,
 }
 
@@ -135,6 +368,7 @@ impl Media {
                 control: symbol(&library, b"libretv_media_control")?,
                 close: symbol(&library, b"libretv_media_close")?,
                 probe: symbol(&library, b"libretv_media_probe")?,
+                decoder: symbol(&library, b"libretv_media_decoder")?,
                 _library: library,
             })
         }
@@ -166,6 +400,16 @@ unsafe impl Send for Native {}
 
 impl Native {
     fn open(request: Request) -> Result<Self, (Error, Option<String>)> {
+        Self::open_with_options(request, false)
+    }
+
+    fn open_with_options(
+        request: Request,
+        software_decode: bool,
+    ) -> Result<Self, (Error, Option<String>)> {
+        if !pipeline_gate().wait_closed(CLOSE_WAIT_CAP) {
+            diag_log("warn previous pipeline close timed out after 6s");
+        }
         let media = Media::get().map_err(|err| (err, None))?;
         let (relay, uri) = if let Some((server, session)) = request.proxy {
             let (relay, uri) = Relay::open(server, session, &request.url).map_err(|error| {
@@ -186,8 +430,13 @@ impl Native {
         };
         let uri = CString::new(uri.as_str())
             .map_err(|_| (Error::Format, Some("Invalid playback URI".into())))?;
+        let open_flags = if software_decode {
+            abi::OPEN_SOFTWARE_DECODE
+        } else {
+            0
+        };
         let mut code = [0 as c_char; 256];
-        let handle = unsafe { (media.open)(uri.as_ptr(), code.as_mut_ptr(), code.len()) };
+        let handle = unsafe { (media.open)(uri.as_ptr(), open_flags, code.as_mut_ptr(), code.len()) };
         let handle = NonNull::new(handle).ok_or_else(|| {
             let (err, gst_detail) = parse_error_report(&read_code(&code));
             let relay_detail = relay.as_ref().and_then(Relay::last_error);
@@ -218,6 +467,12 @@ impl Native {
 
     fn relay_error(&self) -> Option<String> {
         self.relay.as_ref().and_then(Relay::last_error)
+    }
+
+    fn decoder_name(&self) -> String {
+        let mut buf = [0 as c_char; 128];
+        unsafe { (self.media.decoder)(self.handle.as_ptr(), buf.as_mut_ptr(), buf.len()) };
+        read_code(&buf)
     }
 
     fn next(&mut self, callback: abi::Deliver, context: *mut c_void) -> bool {
@@ -372,7 +627,26 @@ unsafe extern "C" fn upload(context: *mut c_void, frame: *const Frame) {
     (&mut *context.cast::<Surface>()).update(&*frame);
 }
 
+fn spawn_open(
+    request: Request,
+    software_decode: bool,
+) -> Option<Receiver<Result<Native, (Error, Option<String>)>>> {
+    let (sender, receiver) = mpsc::sync_channel(1);
+    let spawned = thread::Builder::new()
+        .name("libretv-open".into())
+        .spawn(move || {
+            let result = Native::open_with_options(request, software_decode);
+            if let Err(mpsc::SendError(Ok(native))) = sender.send(result) {
+                pipeline_gate().begin_close();
+                let _guard = CloseGuard;
+                drop(native);
+            }
+        });
+    spawned.is_ok().then_some(receiver)
+}
+
 pub struct Playback {
+    request: Request,
     opening: Option<Receiver<Result<Native, (Error, Option<String>)>>>,
     native: Option<Native>,
     surface: Surface,
@@ -389,25 +663,33 @@ pub struct Playback {
     last_position: Option<u64>,
     last_motion: Instant,
     decoder_ready: bool,
+    software_decode: bool,
+    sw_fallback_used: bool,
+    audio_retries: u8,
+    retry_at: Option<(Instant, bool)>,
 }
 
 impl Playback {
     pub fn open(request: Request, resume_ms: u64) -> Self {
-        let (sender, receiver) = mpsc::sync_channel(1);
-        let spawned = thread::Builder::new()
-            .name("libretv-open".into())
-            .spawn(move || {
-                let _ = sender.send(Native::open(request));
-            });
+        let force_sw = std::env::var_os("LIBRETV_SOFTWARE_DECODE").is_some();
+        diag_log(&format!(
+            "open host={} manifest={} sw={} resume_ms={}",
+            sanitize_url_for_log(&request.url),
+            request.manifest.is_some(),
+            force_sw,
+            resume_ms
+        ));
+        let opening = spawn_open(request.clone(), force_sw);
         let now = Instant::now();
         Self {
-            opening: spawned.is_ok().then_some(receiver),
+            request,
+            opening: opening.as_ref().map(|_| ()).and(opening),
             native: None,
             surface: Surface::default(),
             hold: PowerHold::default(),
             info: Info::default(),
             paused: false,
-            error: spawned.is_err().then_some(Error::Runtime),
+            error: None,
             error_detail: None,
             seek_failed: false,
             elapsed: now,
@@ -417,11 +699,88 @@ impl Playback {
             last_position: None,
             last_motion: now,
             decoder_ready: false,
+            software_decode: force_sw,
+            sw_fallback_used: force_sw,
+            audio_retries: 0,
+            retry_at: None,
         }
+        .finalize_initial_open()
+    }
+
+    fn finalize_initial_open(mut self) -> Self {
+        if self.opening.is_none() {
+            self.error = Some(Error::Runtime);
+        }
+        self
+    }
+
+    pub fn stop(&mut self) {
+        self.opening = None;
+        self.retry_at = None;
+        self.hold.update(false);
+        self.close_async();
+    }
+
+    fn try_recover_before_ready(&mut self, error: Error, detail: Option<&str>) -> bool {
+        if self.decoder_ready {
+            return false;
+        }
+        if error == Error::NoAudio && self.audio_retries < MAX_AUDIO_RETRIES {
+            let delay_ms = AUDIO_RETRY_DELAYS_MS[self.audio_retries as usize];
+            self.audio_retries += 1;
+            diag_log(&format!(
+                "alsa-retry attempt={}/{} delay_ms={} detail={}",
+                self.audio_retries,
+                MAX_AUDIO_RETRIES,
+                delay_ms,
+                detail.unwrap_or("-")
+            ));
+            self.close_async();
+            self.retry_at = Some((
+                Instant::now() + Duration::from_millis(delay_ms),
+                self.software_decode,
+            ));
+            return true;
+        }
+        if !self.software_decode
+            && !self.sw_fallback_used
+            && should_fallback_software(error, self.info.flags, detail)
+        {
+            let dec = self
+                .native
+                .as_ref()
+                .map(Native::decoder_name)
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| "hw".to_owned());
+            diag_log(&format!(
+                "hw-fallback decoder={} err={:?} detail={} -> sw",
+                dec,
+                error,
+                detail.unwrap_or("-")
+            ));
+            self.software_decode = true;
+            self.sw_fallback_used = true;
+            self.close_async();
+            self.retry_at = Some((Instant::now(), true));
+            return true;
+        }
+        false
     }
 
     pub fn tick(&mut self) -> bool {
         let previous = (self.info, self.error, self.seek_failed);
+        if let Some((due, sw)) = self.retry_at {
+            if Instant::now() >= due {
+                self.retry_at = None;
+                self.info = Info::default();
+                self.elapsed = Instant::now();
+                self.last_motion = Instant::now();
+                self.opening = spawn_open(self.request.clone(), sw);
+                if self.opening.is_none() {
+                    self.error = Some(Error::Runtime);
+                }
+            }
+        }
         if let Some(receiver) = self.opening.as_ref() {
             let result = match receiver.try_recv() {
                 Ok(result) => Some(result),
@@ -438,8 +797,10 @@ impl Playback {
                         self.native = Some(native);
                     }
                     Err((error, detail)) => {
-                        self.error = Some(error);
-                        self.error_detail = detail;
+                        if !self.try_recover_before_ready(error, detail.as_deref()) {
+                            self.error = Some(error);
+                            self.error_detail = detail;
+                        }
                     }
                 }
             }
@@ -447,19 +808,35 @@ impl Playback {
         let mut drew_frame = false;
         if let Some(native) = self.native.as_mut().filter(|_| self.error.is_none()) {
             if let Some((error, detail)) = native.poll(&mut self.info) {
-                self.error = Some(error);
-                self.error_detail = detail;
+                if !self.try_recover_before_ready(error, detail.as_deref()) {
+                    self.error = Some(error);
+                    self.error_detail = detail;
+                }
             }
-            if self.error.is_none() {
+        }
+        if let Some(native) = self.native.as_mut().filter(|_| self.error.is_none()) {
+            {
                 let was_uploaded = self.surface.frames.uploaded;
                 native.next(upload, (&mut self.surface as *mut Surface).cast());
                 drew_frame = self.surface.frames.uploaded != was_uploaded;
                 if drew_frame && !self.decoder_ready {
                     self.decoder_ready = true;
                     self.ready_at = Some(Instant::now());
+                    let decoder = native.decoder_name();
+                    let first_ms = self.elapsed.elapsed().as_millis();
                     trace(format_args!(
-                        "first-frame-ms={}",
-                        self.elapsed.elapsed().as_millis()
+                        "first-frame-ms={first_ms} decoder={} sw={}",
+                        if decoder.is_empty() { "-" } else { &decoder },
+                        self.software_decode
+                    ));
+                    diag_log(&format!(
+                        "ready decoder={} hw={} sw_mode={} size={}x{} first_frame_ms={}",
+                        if decoder.is_empty() { "-" } else { &decoder },
+                        self.info.flags & abi::HW_DECODER != 0,
+                        self.software_decode,
+                        self.info.width,
+                        self.info.height,
+                        first_ms
                     ));
                 }
                 if let Some(resume) = self.pending_resume {
@@ -517,12 +894,25 @@ impl Playback {
         }
         if let Some(error) = self.error {
             if previous.1 != self.error {
+                let decoder = self
+                    .native
+                    .as_ref()
+                    .map(Native::decoder_name)
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or_else(|| "-".to_owned());
                 trace(format_args!(
-                    "playback-error={error:?} detail={}",
+                    "playback-error={error:?} decoder={decoder} detail={}",
+                    self.error_detail.as_deref().unwrap_or("-")
+                ));
+                diag_log(&format!(
+                    "error kind={error:?} decoder={decoder} sw_mode={} audio_retries={} detail={}",
+                    self.software_decode,
+                    self.audio_retries,
                     self.error_detail.as_deref().unwrap_or("-")
                 ));
             }
             self.opening = None;
+            self.retry_at = None;
             self.close_async();
         }
         self.hold
@@ -607,9 +997,16 @@ impl Playback {
 
     fn close_async(&mut self) {
         if let Some(native) = self.native.take() {
+            pipeline_gate().begin_close();
+            let pending = PendingClose {
+                _native: native,
+                _guard: CloseGuard,
+            };
             let _ = thread::Builder::new()
                 .name("libretv-close".into())
-                .spawn(move || drop(native));
+                .spawn(move || {
+                    drop(pending);
+                });
         }
     }
 }
@@ -770,7 +1167,18 @@ pub fn smoke(request: Request) -> Result<(), Error> {
 
 #[cfg(test)]
 mod tests {
-    use super::{classify_with_relay, Error, FrameMetrics};
+    use super::{
+        append_diag_line, classify_with_relay, parse_error_report, sanitize_diag_text,
+        sanitize_url_for_log, should_fallback_software, Error, FrameMetrics, PipelineGate,
+    };
+    use crate::media_abi as abi;
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+    use std::thread;
+    use std::time::{Duration, Instant};
+    use url::Url;
 
     #[test]
     fn classifies_relay_http_and_auth_errors_over_generic_format() {
@@ -794,6 +1202,108 @@ mod tests {
             classify_with_relay(Error::Codec, Some("HTTP 403 from cdn")),
             Error::Codec
         );
+    }
+
+    #[test]
+    fn parses_alsa_audio_errors_as_no_audio_not_format() {
+        let (err, detail) = parse_error_report(
+            "gst-audio|alsasink0: Could not open audio device for playback. (Device or resource busy)",
+        );
+        assert_eq!(err, Error::NoAudio);
+        assert!(detail.as_deref().unwrap_or("").contains("alsasink0"));
+        assert_eq!(classify_with_relay(err, None), Error::NoAudio);
+    }
+
+    #[test]
+    fn triggers_software_fallback_for_hw_decoder_or_v4l2_negotiation_errors() {
+        assert!(should_fallback_software(
+            Error::Format,
+            abi::HW_DECODER,
+            Some("v4l2slh264dec0: Failed to configure H264 decoder")
+        ));
+        assert!(should_fallback_software(
+            Error::Codec,
+            abi::HW_DECODER,
+            None
+        ));
+        assert!(should_fallback_software(
+            Error::Format,
+            0,
+            Some("qtdemux0: Internal data stream error. (streaming stopped, reason not-negotiated (-4))")
+        ));
+        assert!(should_fallback_software(
+            Error::Format,
+            0,
+            Some("DMABuf caps negotiated without VideoMeta")
+        ));
+        assert!(!should_fallback_software(
+            Error::NoAudio,
+            abi::HW_DECODER,
+            Some("alsasink0: Could not open audio device")
+        ));
+        assert!(!should_fallback_software(
+            Error::Connection,
+            abi::HW_DECODER,
+            Some("HTTP 403 from baidupcs.com")
+        ));
+        assert!(!should_fallback_software(
+            Error::Format,
+            0,
+            Some("generic invalid container")
+        ));
+    }
+
+    #[test]
+    fn pipeline_gate_blocks_open_until_async_close_completes() {
+        let gate = Arc::new(PipelineGate::new());
+        let closed = Arc::new(AtomicBool::new(false));
+        gate.begin_close();
+        let gate_bg = gate.clone();
+        let closed_bg = closed.clone();
+        let closer = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(80));
+            closed_bg.store(true, Ordering::SeqCst);
+            gate_bg.end_close();
+        });
+        let started = Instant::now();
+        assert!(gate.wait_closed(Duration::from_secs(2)));
+        assert!(closed.load(Ordering::SeqCst));
+        assert!(started.elapsed() >= Duration::from_millis(60));
+        closer.join().unwrap();
+    }
+
+    #[test]
+    fn sanitizes_diagnostic_urls_and_cookies_and_bounds_log_lines() {
+        let url = Url::parse("https://d.pcs.baidu.com/file/abc?sign=SECRET123&bduss=TOPSECRET#frag")
+            .unwrap();
+        let safe_url = sanitize_url_for_log(&url);
+        assert_eq!(safe_url, "https://d.pcs.baidu.com/file/abc");
+        assert!(!safe_url.contains("SECRET"));
+
+        let raw = "open https://pan.baidu.com/api/streaming?path=/a.mp4&sign=XYZ Cookie: BDUSS=MYBDUSS; STOKEN=MYSTOKEN; __pus=QUARKSECRET";
+        let safe = sanitize_diag_text(raw);
+        assert!(!safe.contains("XYZ"));
+        assert!(!safe.contains("MYBDUSS"));
+        assert!(!safe.contains("MYSTOKEN"));
+        assert!(!safe.contains("QUARKSECRET"));
+        assert!(safe.contains("https://pan.baidu.com/api/streaming?..."));
+        assert!(safe.contains("[REDACTED]"));
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "libretv-diag-test-{}",
+            std::process::id()
+        ));
+        let log_path = temp_dir.join("last-playback.log");
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        for idx in 0..55 {
+            append_diag_line(&log_path, &format!("[+0.{idx:03}s] line-{idx}"));
+        }
+        let content = std::fs::read_to_string(&log_path).expect("diag log written");
+        let lines: Vec<&str> = content.lines().collect();
+        assert_eq!(lines.len(), 40);
+        assert!(lines[0].contains("line-15"));
+        assert!(lines[39].contains("line-54"));
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 
     #[test]

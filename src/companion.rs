@@ -1,5 +1,6 @@
 use std::io::Read;
 use std::net::{IpAddr, UdpSocket};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
@@ -32,6 +33,7 @@ impl Companion {
         has_baidu: bool,
         has_quark: bool,
         english: bool,
+        log_path: PathBuf,
     ) -> Option<Self> {
         let server = Server::http("0.0.0.0:18329")
             .or_else(|_| Server::http("0.0.0.0:0"))
@@ -60,6 +62,7 @@ impl Companion {
                     current_manifest,
                     has_baidu,
                     has_quark,
+                    log_path,
                 )
             })
             .ok()?;
@@ -101,6 +104,7 @@ fn serve(
     mut current_manifest: String,
     mut has_baidu: bool,
     mut has_quark: bool,
+    log_path: PathBuf,
 ) {
     while !stop.load(Ordering::Relaxed) {
         let Ok(Some(request)) = server.recv_timeout(Duration::from_millis(80)) else {
@@ -115,10 +119,12 @@ fn serve(
             &mut current_manifest,
             &mut has_baidu,
             &mut has_quark,
+            &log_path,
         );
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle(
     mut request: Request,
     sender: &Sender<ConfigUpdate>,
@@ -128,10 +134,12 @@ fn handle(
     current_manifest: &mut String,
     has_baidu: &mut bool,
     has_quark: &mut bool,
+    log_path: &Path,
 ) {
     let path = request.url().split('?').next().unwrap_or_default();
     let save_path = format!("{base_path}/save");
     let slash_path = format!("{base_path}/");
+    let diag_log = crate::store::read_text_limited(log_path, 16 * 1024).unwrap_or_default();
     if request.method() == &Method::Post && path == save_path {
         let mut raw = Vec::new();
         let _ = request
@@ -181,6 +189,7 @@ fn handle(
             "已发送到掌机！请在掌机屏幕查看验证结果。"
         };
         let html = render_page(
+            base_path,
             &save_path,
             english,
             current_server,
@@ -188,6 +197,7 @@ fn handle(
             *has_baidu,
             *has_quark,
             Some(banner),
+            &diag_log,
         );
         respond_html(request, html);
         return;
@@ -199,6 +209,7 @@ fn handle(
     }
 
     let html = render_page(
+        base_path,
         &save_path,
         english,
         current_server,
@@ -206,6 +217,7 @@ fn handle(
         *has_baidu,
         *has_quark,
         None,
+        &diag_log,
     );
     respond_html(request, html);
 }
@@ -225,7 +237,9 @@ fn escape_attr(value: &str) -> String {
         .replace('>', "&gt;")
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_page(
+    base_path: &str,
     save_path: &str,
     english: bool,
     server: &str,
@@ -233,10 +247,29 @@ fn render_page(
     has_baidu: bool,
     has_quark: bool,
     saved_banner: Option<&str>,
+    diag_log: &str,
 ) -> String {
     let banner = saved_banner
         .map(|text| format!(r#"<div class="ok">{text}</div>"#))
         .unwrap_or_default();
+    let (diag_title, diag_refresh, diag_empty) = if english {
+        (
+            "Recent Playback Diagnostics (sanitized, no cookies)",
+            "Refresh log",
+            "No playback diagnostics recorded yet.",
+        )
+    } else {
+        (
+            "最近播放诊断日志（已脱敏，不含 Cookie）",
+            "刷新日志",
+            "暂无播放诊断记录。",
+        )
+    };
+    let diag_body = if diag_log.trim().is_empty() {
+        escape_attr(diag_empty)
+    } else {
+        escape_attr(diag_log.trim())
+    };
     let (
         lang,
         title,
@@ -325,6 +358,9 @@ textarea{{min-height:76px;resize:vertical}}
 .tip{{color:#8fa1b8;font-size:12px;margin-top:5px}}
 button{{width:100%;background:#34b6ff;color:#08121b;border:0;border-radius:12px;padding:13px;font-size:16px;font-weight:700;cursor:pointer}}
 .ok{{background:#153829;border:1px solid #2e8b57;color:#a8f5c7;border-radius:12px;padding:12px 14px;margin-bottom:14px;font-weight:600}}
+.diag-head{{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px}}
+.diag-head a{{color:#63c5ff;font-size:13px;text-decoration:none;font-weight:600}}
+pre.diag{{margin:0;background:#0b1018;color:#b8c7dc;border:1px solid #243144;border-radius:10px;padding:10px;font:12px/1.45 ui-monospace,SFMono-Regular,Menlo,monospace;white-space:pre-wrap;word-break:break-word;max-height:240px;overflow:auto}}
 </style>
 </head>
 <body>
@@ -354,11 +390,42 @@ button{{width:100%;background:#34b6ff;color:#08121b;border:0;border-radius:12px;
   </div>
   <button type="submit">{submit_label}</button>
 </form>
+<div class="card" style="margin-top:16px">
+  <div class="diag-head">
+    <label style="margin:0">{diag_title}</label>
+    <a href="{refresh_href}">{diag_refresh}</a>
+  </div>
+  <pre class="diag">{diag_body}</pre>
+</div>
 </div>
 </body>
 </html>"#,
+        refresh_href = escape_attr(base_path),
         save_action = escape_attr(save_path),
         server_val = escape_attr(server),
         manifest_val = escape_attr(manifest),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::render_page;
+
+    #[test]
+    fn renders_escaped_playback_diagnostics_on_companion_page() {
+        let html = render_page(
+            "/s/deadbeef",
+            "/s/deadbeef/save",
+            false,
+            "",
+            "",
+            true,
+            false,
+            None,
+            "[+1.234s] ready decoder=avdec_h264+avdec_aac <ok>",
+        );
+        assert!(html.contains("最近播放诊断日志"));
+        assert!(html.contains("ready decoder=avdec_h264+avdec_aac &lt;ok&gt;"));
+        assert!(html.contains(r#"href="/s/deadbeef""#));
+    }
 }

@@ -449,20 +449,48 @@ fn baidu_qr_finish(bduss: &str, initial_cookie: &str) -> Result<Account, Error> 
         }
     }
 
-    // Follow redirects on pan.baidu.com to pick up pan-scoped STOKEN and PANPSC.
-    let mut current = Url::parse("https://pan.baidu.com/disk/main").expect("valid url");
+    let (cookie, _) =
+        refresh_baidu_pan_cookies_from(&http, "https://pan.baidu.com/disk/main", &cookie);
+    baidu_verify_cookie(&cookie)
+}
+
+fn cookie_has_nonempty(cookie: &str, target: &str) -> bool {
+    cookie.split(';').any(|part| {
+        let Some((name, value)) = part.trim().split_once('=') else {
+            return false;
+        };
+        name.trim().eq_ignore_ascii_case(target) && !value.trim().is_empty()
+    })
+}
+
+fn baidu_needs_pan_cookie_refresh(cookie: &str) -> bool {
+    cookie_has_nonempty(cookie, "BDUSS")
+        && (!cookie_has_nonempty(cookie, "STOKEN") || !cookie_has_nonempty(cookie, "PANPSC"))
+}
+
+fn refresh_baidu_pan_cookies_from(
+    http: &ureq::Agent,
+    entry_url: &str,
+    cookie: &str,
+) -> (String, bool) {
+    let Ok(mut current) = Url::parse(entry_url) else {
+        return (cookie.to_owned(), false);
+    };
+    let mut merged = cookie.to_owned();
     for _ in 0..6 {
         let Ok(response) = http
             .get(current.as_str())
             .header("User-Agent", BROWSER_UA)
-            .header("Cookie", &cookie)
+            .header("Cookie", &merged)
             .header("Accept-Encoding", "identity")
             .call()
         else {
             break;
         };
         let set = collect_set_cookies(&response);
-        cookie = merge_cookies(&cookie, &set);
+        if !set.is_empty() {
+            merged = merge_cookies(&merged, &set);
+        }
         let status = response.status().as_u16();
         if matches!(status, 301 | 302 | 303 | 307 | 308) {
             let Some(location) = response
@@ -478,13 +506,18 @@ fn baidu_qr_finish(bduss: &str, initial_cookie: &str) -> Result<Account, Error> 
             break;
         }
     }
-
-    baidu_verify_cookie(&cookie)
+    let changed = merged != cookie;
+    (merged, changed)
 }
 
 fn baidu_verify_cookie(cookie: &str) -> Result<Account, Error> {
     let http = api::agent(Duration::from_secs(10));
     let mut merged = cookie.to_owned();
+    if baidu_needs_pan_cookie_refresh(&merged) {
+        let (refreshed, _) =
+            refresh_baidu_pan_cookies_from(&http, "https://pan.baidu.com/disk/main", &merged);
+        merged = refreshed;
+    }
     let mut username = String::new();
 
     if let Ok(response) = http
@@ -677,6 +710,17 @@ fn baidu_stream(cookie: &str, item: &Item, quality: Quality) -> Result<Stream, E
     let probe_http = api::agent(Duration::from_secs(5));
     let mut active_cookie = cookie.to_owned();
     let mut cookie_changed = false;
+    if baidu_needs_pan_cookie_refresh(&active_cookie) {
+        let (refreshed, refreshed_changed) = refresh_baidu_pan_cookies_from(
+            &http,
+            "https://pan.baidu.com/disk/main",
+            &active_cookie,
+        );
+        if refreshed_changed {
+            active_cookie = refreshed;
+            cookie_changed = true;
+        }
+    }
     let mut last_error: Option<Error> = None;
     let item_path = normalize_baidu_path(&item.path);
 
@@ -3048,6 +3092,63 @@ mod tests {
         );
         assert!(matches!(slow_attempt, ProfileAttempt::Stream(_)));
         assert!(waited_transcode);
+        drop(handle);
+    }
+
+    #[test]
+    fn baidu_cookie_refresh_detects_missing_pan_tokens_and_follows_redirects() {
+        assert!(baidu_needs_pan_cookie_refresh("BDUSS=abc"));
+        assert!(baidu_needs_pan_cookie_refresh("BDUSS=abc; STOKEN=def"));
+        assert!(baidu_needs_pan_cookie_refresh("BDUSS=abc; PANPSC=ghi"));
+        assert!(!baidu_needs_pan_cookie_refresh(
+            "BDUSS=abc; STOKEN=def; PANPSC=ghi"
+        ));
+        assert!(!baidu_needs_pan_cookie_refresh("STOKEN=def"));
+
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let addr = server.server_addr();
+        let handle = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok(req) = server.recv() else { break };
+                match req.url() {
+                    "/disk/main" => {
+                        let resp = tiny_http::Response::empty(302)
+                            .with_header(
+                                tiny_http::Header::from_bytes(
+                                    "Set-Cookie",
+                                    "STOKEN=pan_stoken_123; Path=/",
+                                )
+                                .unwrap(),
+                            )
+                            .with_header(
+                                tiny_http::Header::from_bytes("Location", "/disk/home").unwrap(),
+                            );
+                        let _ = req.respond(resp);
+                    }
+                    "/disk/home" => {
+                        let resp = tiny_http::Response::from_string("ok").with_header(
+                            tiny_http::Header::from_bytes(
+                                "Set-Cookie",
+                                "PANPSC=pan_psc_456; Path=/",
+                            )
+                            .unwrap(),
+                        );
+                        let _ = req.respond(resp);
+                    }
+                    _ => {
+                        let _ = req.respond(tiny_http::Response::empty(404));
+                    }
+                }
+            }
+        });
+        let http = api::agent(Duration::from_secs(5));
+        let (refreshed, changed) =
+            refresh_baidu_pan_cookies_from(&http, &format!("http://{addr}/disk/main"), "BDUSS=abc");
+        assert!(changed);
+        assert!(refreshed.contains("BDUSS=abc"));
+        assert!(refreshed.contains("STOKEN=pan_stoken_123"));
+        assert!(refreshed.contains("PANPSC=pan_psc_456"));
+        assert!(!baidu_needs_pan_cookie_refresh(&refreshed));
         drop(handle);
     }
 }

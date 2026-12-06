@@ -1081,6 +1081,9 @@ impl App {
         };
         let idx = provider_index(provider);
         let quality = self.library.quality;
+        playback::diag_log(&format!(
+            "cloud-resolve provider={provider:?} quality={quality:?} resume_ms={resume_ms}"
+        ));
         self.cloud_gen[idx] += 1;
         let generation = self.cloud_gen[idx];
         self.cloud_panes[idx].resolving = Some(item.name.clone());
@@ -1235,6 +1238,12 @@ impl App {
                     Ok(stream) => {
                         self.cloud_panes[idx].last_failed_resolve = None;
                         self.update_cloud_cookie(provider, stream.updated_cookie);
+                        playback::diag_log(&format!(
+                            "cloud-resolved provider={provider:?} quality={} host={} manifest={}",
+                            stream.quality_label,
+                            playback::sanitize_url_for_log(&stream.url),
+                            stream.manifest.is_some()
+                        ));
                         let label = format!(
                             "{} · {}",
                             provider.label(self.english),
@@ -1256,6 +1265,9 @@ impl App {
                         self.open_media(request, source, label, resume_ms);
                     }
                     Err(error) => {
+                        playback::diag_log(&format!(
+                            "cloud-resolve-err provider={provider:?} err={error:?}"
+                        ));
                         self.cloud_panes[idx].error = Some(error);
                         self.cloud_panes[idx].last_failed_resolve = Some(FailedResolve {
                             item,
@@ -1501,6 +1513,7 @@ impl App {
             has_baidu,
             has_quark,
             self.english,
+            self.store.playback_log_path(),
         ) {
             let png_path = self.write_qr_png("companion", &server.qr_png);
             self.companion = Some(CompanionState {
@@ -2017,6 +2030,7 @@ impl App {
         }
         self.route = Route::Playback;
         self.notice = None;
+        self.active = None;
         self.active = Some(Active {
             media: Playback::open(request.clone(), start_ms),
             request,
@@ -2077,6 +2091,7 @@ impl App {
         }
         let start_ms = active.media.retry_position();
         if let Some(active) = self.active.as_mut() {
+            active.media.stop();
             active.request = request.clone();
             active.media = Playback::open(request, start_ms);
             active.last_saved = Instant::now();
@@ -2112,6 +2127,7 @@ impl App {
         }
         let request = active.request.clone();
         if let Some(active) = self.active.as_mut() {
+            active.media.stop();
             active.media = Playback::open(request, 0);
             active.last_saved = Instant::now();
             active.hud_visible_until = Some(Instant::now() + HUD_TIMEOUT);
@@ -2266,6 +2282,10 @@ impl App {
 
 impl rayui::App for App {
     type Msg = Msg;
+
+    fn sounds(&self) -> bool {
+        false
+    }
 
     fn view(&self) -> rayui::prelude::Element<Msg> {
         ui::view(self)
@@ -3103,8 +3123,84 @@ impl Drop for App {
 
 #[cfg(test)]
 mod tests {
-    use super::{key_bit_is_set, natural_cmp, FnEdgeDetector, BTN_MODE};
+    use super::{
+        key_bit_is_set, natural_cmp, App, CloudPane, FnEdgeDetector, FnExitWatcher, Route, Tab,
+        BTN_MODE,
+    };
+    use crate::catalog::{CatalogCache, Category};
+    use crate::cloud::{Accounts, Provider};
+    use crate::posters::Posters;
+    use crate::store::{Library, Store};
+    use rayui::App as RayuiApp;
     use std::cmp::Ordering;
+    use std::collections::HashSet;
+
+    fn headless_test_app() -> App {
+        let store = Store::discover();
+        let posters = Posters::new(std::env::temp_dir().join("libretv-test-posters"));
+        App {
+            store,
+            library: Library::default(),
+            cloud_accounts: Accounts::default(),
+            route: Route::Home,
+            tab: Tab::Discover,
+            detail_origin: Route::Home,
+            play_origin: Route::Home,
+            qr_origin: Route::Home,
+            companion_origin: Route::Home,
+            english: false,
+            category: Category::MovieWeekly,
+            catalog_cache: CatalogCache::default(),
+            discover_fetched: HashSet::new(),
+            discover_loading: false,
+            discover_error: None,
+            discover_gen: 0,
+            discover_task: None,
+            selected_poster: None,
+            cloud_panes: [
+                CloudPane::new(Provider::Baidu, false),
+                CloudPane::new(Provider::Quark, false),
+            ],
+            cloud_gen: [0, 0],
+            cloud_tasks: [None, None],
+            pending_cloud_search: None,
+            qr_state: None,
+            qr_gen: 0,
+            qr_task: None,
+            qr_seq: 0,
+            companion: None,
+            verify_tasks: Vec::new(),
+            media_gen: 0,
+            media_task_busy: false,
+            media_task: None,
+            retry: None,
+            session: None,
+            direct_sources: Vec::new(),
+            connected_sources: None,
+            editor: None,
+            dictionary: None,
+            query: String::new(),
+            results: Vec::new(),
+            result_page: 0,
+            failures: 0,
+            film: None,
+            detail: None,
+            episode_page: 0,
+            posters,
+            active: None,
+            notice: None,
+            toast: None,
+            toast_seq: 0,
+            fn_exit: FnExitWatcher::open(),
+            startup: None,
+        }
+    }
+
+    #[test]
+    fn disables_rayui_ui_sounds_so_alsa_remains_free_for_video_playback() {
+        let app = headless_test_app();
+        assert!(!<App as RayuiApp>::sounds(&app));
+    }
 
     #[test]
     fn natural_episode_ordering() {

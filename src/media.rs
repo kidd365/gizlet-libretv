@@ -5,14 +5,174 @@ use gst_video::VideoFrameExt;
 use media_abi::*;
 use std::ffi::{c_char, c_void, CStr};
 use std::ptr;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const POLL_INFO_EVERY: Duration = Duration::from_millis(200);
+
+fn media_op_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn saved_hw_ranks() -> &'static Mutex<Vec<(String, gst::Rank)>> {
+    static RANKS: OnceLock<Mutex<Vec<(String, gst::Rank)>>> = OnceLock::new();
+    RANKS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn is_hw_video_decoder(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("v4l2")
+        || lower.contains("mpp")
+        || lower.contains("vaapi")
+        || lower.starts_with("omx")
+}
+
+fn apply_decode_mode(software_only: bool) {
+    let Ok(mut saved) = saved_hw_ranks().lock() else {
+        return;
+    };
+    let factories = gst::ElementFactory::factories_with_type(
+        gst::ElementFactoryType::DECODER | gst::ElementFactoryType::MEDIA_VIDEO,
+        gst::Rank::NONE,
+    );
+    for factory in factories {
+        let name = factory.name().to_string();
+        if !is_hw_video_decoder(&name) {
+            continue;
+        }
+        let original = if let Some((_, rank)) = saved.iter().find(|(saved_name, _)| saved_name == &name) {
+            *rank
+        } else {
+            let rank = factory.rank();
+            saved.push((name.clone(), rank));
+            rank
+        };
+        let target = if software_only {
+            gst::Rank::NONE
+        } else {
+            original
+        };
+        if factory.rank() != target {
+            factory.set_rank(target);
+        }
+    }
+}
+
+#[derive(Default)]
+struct DecoderTracker {
+    video_decoders: Vec<String>,
+    audio_decoders: Vec<String>,
+    used_hw_video: bool,
+}
+
+impl DecoderTracker {
+    fn record(&mut self, name: &str, klass: &str) {
+        if klass.contains("Video") {
+            if !self.video_decoders.iter().any(|item| item == name) {
+                self.video_decoders.push(name.to_owned());
+            }
+            if is_hw_video_decoder(name) {
+                self.used_hw_video = true;
+            }
+        } else if klass.contains("Audio") && !self.audio_decoders.iter().any(|item| item == name) {
+            self.audio_decoders.push(name.to_owned());
+        }
+    }
+
+    fn summary(&self) -> String {
+        let mut parts = Vec::new();
+        if !self.video_decoders.is_empty() {
+            parts.push(self.video_decoders.join(","));
+        }
+        if !self.audio_decoders.is_empty() {
+            parts.push(self.audio_decoders.join(","));
+        }
+        parts.join("+")
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GstErrorKind {
+    NotAuthorized,
+    AudioResource,
+    NetworkRead,
+    NotFound,
+    CodecNotFound,
+    Other,
+}
+
+fn is_audio_sink_source(src_name: &str, msg_text: &str) -> bool {
+    let src = src_name.to_ascii_lowercase();
+    if src.contains("alsa")
+        || src.contains("audiosink")
+        || src.contains("pulse")
+        || src.contains("pipewire")
+        || src.contains("autoaudiosink")
+    {
+        return true;
+    }
+    src.contains("playsink") && msg_text.to_ascii_lowercase().contains("audiosink")
+}
+
+fn classify_gst_error(kind: GstErrorKind, src_name: &str, msg_text: &str) -> &'static str {
+    if is_audio_sink_source(src_name, msg_text) || kind == GstErrorKind::AudioResource {
+        return "gst-audio";
+    }
+    match kind {
+        GstErrorKind::NotAuthorized => "session",
+        GstErrorKind::NetworkRead | GstErrorKind::NotFound => "network",
+        GstErrorKind::CodecNotFound => "codec",
+        GstErrorKind::AudioResource => "gst-audio",
+        GstErrorKind::Other => "gst-stream",
+    }
+}
+
+fn strip_url_queries(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(pos) = rest.find("http://").or_else(|| rest.find("https://")) {
+        out.push_str(&rest[..pos]);
+        let url_part = &rest[pos..];
+        let end = url_part
+            .find(|ch: char| ch.is_whitespace() || matches!(ch, ',' | ')' | '"' | '\''))
+            .unwrap_or(url_part.len());
+        let token = &url_part[..end];
+        if let Some(qpos) = token.find(['?', '#']) {
+            out.push_str(&token[..qpos]);
+            out.push_str("?...");
+        } else {
+            out.push_str(token);
+        }
+        rest = &url_part[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn extract_debug_hint(debug_text: &str, msg_text: &str) -> Option<String> {
+    let line = debug_text
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| !line.is_empty())?;
+    if line.is_empty() || line == msg_text || line.contains("/GstPlayBin3:") {
+        return None;
+    }
+    let cleaned = strip_url_queries(line);
+    let compact: String = cleaned
+        .chars()
+        .filter(|character| !character.is_control())
+        .take(120)
+        .collect();
+    (!compact.is_empty()).then_some(compact)
+}
 
 struct Player {
     pipeline: gst::Element,
     bus: gst::Bus,
     sink: gst_app::AppSink,
+    decoders: Arc<Mutex<DecoderTracker>>,
     info: Info,
     failure: Option<String>,
     pending_preroll: bool,
@@ -21,8 +181,14 @@ struct Player {
 }
 
 impl Player {
-    fn open(uri: &str) -> Result<Self, String> {
+    fn open(uri: &str, open_flags: u32) -> Result<Self, String> {
+        let _guard = media_op_lock()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         gst::init().map_err(|err| format!("gst-init|{err}"))?;
+        let force_software = (open_flags & OPEN_SOFTWARE_DECODE != 0)
+            || std::env::var_os("LIBRETV_SOFTWARE_DECODE").is_some();
+        apply_decode_mode(force_software);
         let caps = gst::Caps::builder("video/x-raw")
             .field("format", "RGBA")
             .field("width", gst::IntRange::new(1, 960))
@@ -56,10 +222,13 @@ impl Player {
             audio.set_property("sync", true);
             pipeline.set_property("audio-sink", &audio);
         }
-        pipeline.connect("element-setup", false, |parameters| {
+        let decoders = Arc::new(Mutex::new(DecoderTracker::default()));
+        let decoders_cb = decoders.clone();
+        pipeline.connect("element-setup", false, move |parameters| {
             if let Ok(element) = parameters[1].get::<gst::Element>() {
                 if let Some(factory) = element.factory() {
-                    match factory.name().as_str() {
+                    let factory_name = factory.name();
+                    match factory_name.as_str() {
                         "hlsdemux2" => {
                             element.set_property("max-bitrate", 4_000_000u32);
                             element.set_property("start-bitrate", 1_200_000u32);
@@ -72,15 +241,30 @@ impl Player {
                                 10 * gst::ClockTime::SECOND.nseconds(),
                             );
                         }
-                        "avdec_h264" => element.set_property("max-threads", 2i32),
+                        "avdec_h264" | "avdec_h265" => {
+                            if element.has_property("max-threads", None) {
+                                element.set_property_from_str("max-threads", "2");
+                            }
+                        }
+                        "souphttpsrc" => {
+                            if element.has_property("timeout", None) {
+                                element.set_property_from_str("timeout", "25");
+                            }
+                            if element.has_property("retries", None) {
+                                element.set_property_from_str("retries", "3");
+                            }
+                        }
                         _ => {}
                     }
-                    if std::env::var_os("LIBRETV_TRACE").is_some()
-                        && factory
-                            .metadata("klass")
-                            .is_some_and(|class| class.contains("Decoder"))
-                    {
-                        eprintln!("libretv decoder={}", factory.name());
+                    if let Some(klass) = factory.metadata("klass") {
+                        if klass.contains("Decoder") {
+                            if let Ok(mut tracker) = decoders_cb.lock() {
+                                tracker.record(factory_name.as_str(), klass);
+                            }
+                            if std::env::var_os("LIBRETV_TRACE").is_some() {
+                                eprintln!("libretv decoder={factory_name}");
+                            }
+                        }
                     }
                 }
             }
@@ -93,6 +277,7 @@ impl Player {
             pipeline,
             bus,
             sink,
+            decoders,
             info: Info::default(),
             failure: None,
             pending_preroll: true,
@@ -110,29 +295,43 @@ impl Player {
     }
 
     fn poll(&mut self) {
+        if let Ok(tracker) = self.decoders.lock() {
+            if tracker.used_hw_video {
+                self.info.flags |= HW_DECODER;
+            }
+        }
         for _ in 0..256 {
             let Some(message) = self.bus.pop() else { break };
             use gst::MessageView;
             match message.view() {
                 MessageView::Error(error) => {
                     let gerr = error.error();
-                    let category = if gerr.matches(gst::ResourceError::NotAuthorized) {
-                        "session"
+                    let kind = if gerr.matches(gst::ResourceError::NotAuthorized) {
+                        GstErrorKind::NotAuthorized
+                    } else if gerr.matches(gst::ResourceError::Busy)
+                        || gerr.matches(gst::ResourceError::OpenWrite)
+                        || gerr.matches(gst::ResourceError::OpenReadWrite)
+                        || gerr.matches(gst::ResourceError::Settings)
+                        || gerr.matches(gst::ResourceError::Write)
+                    {
+                        GstErrorKind::AudioResource
                     } else if gerr.matches(gst::ResourceError::OpenRead)
                         || gerr.matches(gst::ResourceError::Read)
-                        || gerr.matches(gst::ResourceError::NotFound)
                     {
-                        "network"
+                        GstErrorKind::NetworkRead
+                    } else if gerr.matches(gst::ResourceError::NotFound) {
+                        GstErrorKind::NotFound
                     } else if gerr.matches(gst::StreamError::CodecNotFound) {
-                        "codec"
+                        GstErrorKind::CodecNotFound
                     } else {
-                        "gst-stream"
+                        GstErrorKind::Other
                     };
                     let src_name = error
                         .src()
                         .map(|src| src.name().to_string())
                         .unwrap_or_default();
                     let msg_text = gerr.message().to_owned();
+                    let category = classify_gst_error(kind, &src_name, &msg_text);
                     let debug_text = error
                         .debug()
                         .map(|debug| debug.to_string())
@@ -142,15 +341,26 @@ impl Player {
                             "libretv gst-error category={category} src={src_name} msg={msg_text} debug={debug_text}"
                         );
                     }
-                    let summary = if src_name.is_empty() {
-                        msg_text
+                    let mut summary = if src_name.is_empty() {
+                        msg_text.clone()
                     } else {
                         format!("{src_name}: {msg_text}")
                     };
+                    if let Some(hint) = extract_debug_hint(&debug_text, &msg_text) {
+                        summary.push_str(" (");
+                        summary.push_str(&hint);
+                        summary.push(')');
+                    }
+                    let decoder_summary = self.decoder_summary();
+                    if !decoder_summary.is_empty() && !summary.contains(&decoder_summary) {
+                        summary.push_str(" [dec=");
+                        summary.push_str(&decoder_summary);
+                        summary.push(']');
+                    }
                     let compact: String = summary
                         .chars()
                         .filter(|character| !character.is_control())
-                        .take(200)
+                        .take(220)
                         .collect();
                     if self.failure.is_none() {
                         self.failure = Some(format!("{category}|{compact}"));
@@ -291,10 +501,20 @@ impl Player {
             _ => false,
         }
     }
+
+    fn decoder_summary(&self) -> String {
+        self.decoders
+            .lock()
+            .map(|tracker| tracker.summary())
+            .unwrap_or_default()
+    }
 }
 
 impl Drop for Player {
     fn drop(&mut self) {
+        let _guard = media_op_lock()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let _ = self.pipeline.set_state(gst::State::Null);
     }
 }
@@ -321,13 +541,14 @@ extern "C" fn libretv_media_version() -> u32 {
 #[no_mangle]
 unsafe extern "C" fn libretv_media_open(
     uri: *const c_char,
+    open_flags: u32,
     error: *mut c_char,
     capacity: usize,
 ) -> *mut c_void {
     let result = CStr::from_ptr(uri)
         .to_str()
         .map_err(|_| "gst-uri|invalid utf-8 uri".to_owned())
-        .and_then(Player::open);
+        .and_then(|uri| Player::open(uri, open_flags));
     match result {
         Ok(player) => Box::into_raw(Box::new(player)).cast(),
         Err(value) => {
@@ -374,6 +595,16 @@ unsafe extern "C" fn libretv_media_close(handle: *mut c_void) {
 }
 
 #[no_mangle]
+unsafe extern "C" fn libretv_media_decoder(
+    handle: *mut c_void,
+    output: *mut c_char,
+    capacity: usize,
+) {
+    let summary = (&*handle.cast::<Player>()).decoder_summary();
+    message(output, capacity, &summary);
+}
+
+#[no_mangle]
 extern "C" fn libretv_media_probe(output: *mut c_char, capacity: usize) -> bool {
     if gst::init().is_err() {
         message(output, capacity, "gst-init");
@@ -413,3 +644,75 @@ const _: Next = libretv_media_next;
 const _: Control = libretv_media_control;
 const _: Close = libretv_media_close;
 const _: Probe = libretv_media_probe;
+const _: Decoder = libretv_media_decoder;
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        classify_gst_error, extract_debug_hint, is_hw_video_decoder, DecoderTracker, GstErrorKind,
+    };
+
+    #[test]
+    fn classifies_alsa_and_playsink_audio_failures_as_gst_audio() {
+        assert_eq!(
+            classify_gst_error(
+                GstErrorKind::AudioResource,
+                "alsasink0",
+                "Could not open audio device for playback."
+            ),
+            "gst-audio"
+        );
+        assert_eq!(
+            classify_gst_error(
+                GstErrorKind::Other,
+                "alsasink0",
+                "Could not open audio device for playback."
+            ),
+            "gst-audio"
+        );
+        assert_eq!(
+            classify_gst_error(
+                GstErrorKind::Other,
+                "playsink",
+                "Configured audiosink alsasink0 is not working."
+            ),
+            "gst-audio"
+        );
+        assert_eq!(
+            classify_gst_error(GstErrorKind::NotFound, "souphttpsrc0", "Not Found"),
+            "network"
+        );
+        assert_eq!(
+            classify_gst_error(GstErrorKind::NotFound, "alsasink0", "Device not found"),
+            "gst-audio"
+        );
+        assert_eq!(
+            classify_gst_error(GstErrorKind::CodecNotFound, "decodebin3-0", "No decoder"),
+            "codec"
+        );
+    }
+
+    #[test]
+    fn tracks_hw_video_decoders_and_strips_url_queries_from_debug_hint() {
+        assert!(is_hw_video_decoder("v4l2slh264dec"));
+        assert!(is_hw_video_decoder("v4l2h264dec"));
+        assert!(!is_hw_video_decoder("avdec_h264"));
+        assert!(!is_hw_video_decoder("avdec_h265"));
+
+        let mut tracker = DecoderTracker::default();
+        tracker.record("v4l2slh264dec", "Codec/Decoder/Video/Hardware");
+        tracker.record("avdec_aac", "Codec/Decoder/Audio");
+        assert!(tracker.used_hw_video);
+        assert_eq!(tracker.summary(), "v4l2slh264dec+avdec_aac");
+
+        let debug = "../ext/alsa/gstalsasink.c(864): gst_alsasink_open (): /GstPlayBin3:playbin3-0:\nPlayback open error on device 'default': Device or resource busy";
+        assert_eq!(
+            extract_debug_hint(debug, "Could not open audio device for playback.").as_deref(),
+            Some("Playback open error on device 'default': Device or resource busy")
+        );
+        let url_debug = "../ext/soup/gstsouphttpsrc.c(2098): gst_soup_http_src_do_request (): /GstPlayBin3:playbin3-0:\nForbidden, URL: https://d.pcs.baidu.com/file/abc?sign=SECRET&bduss=TOPSECRET, Redirect to: (NULL)";
+        let hint = extract_debug_hint(url_debug, "Forbidden").expect("hint extracted");
+        assert!(!hint.contains("SECRET"));
+        assert!(hint.contains("https://d.pcs.baidu.com/file/abc?..."));
+    }
+}

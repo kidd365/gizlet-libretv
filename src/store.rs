@@ -100,6 +100,10 @@ impl Store {
         self.directory.join("qr")
     }
 
+    pub fn playback_log_path(&self) -> PathBuf {
+        self.directory.join("last-playback.log")
+    }
+
     pub fn cloud_accounts(&self) -> cloud::Accounts {
         self.read("cloud.json", FILE_LIMIT)
             .ok()
@@ -185,6 +189,13 @@ impl Store {
         File::open(&self.directory)?.sync_all()?;
         Ok(())
     }
+}
+
+pub fn read_text_limited(path: &Path, limit: u64) -> io::Result<String> {
+    let file = File::open(path)?;
+    let mut bytes = Vec::new();
+    file.take(limit).read_to_end(&mut bytes)?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 impl Library {
