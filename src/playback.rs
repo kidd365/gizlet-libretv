@@ -1021,6 +1021,14 @@ impl Drop for Playback {
             self.surface.frames.missing,
             self.surface.frames.discontinuities,
         ));
+        diag_log(&format!(
+            "close uploaded={} missing={} discont={} sw_mode={} hw={}",
+            self.surface.frames.uploaded,
+            self.surface.frames.missing,
+            self.surface.frames.discontinuities,
+            self.software_decode,
+            self.info.flags & abi::HW_DECODER != 0,
+        ));
     }
 }
 

@@ -11,6 +11,8 @@ use rayui::prelude::*;
 pub(super) const CANDIDATES: usize = 8;
 pub(super) const RESULT_ROWS: usize = 12;
 pub(super) const EPISODE_ROWS: usize = 8;
+const SCROLL_TILE_PAD: f32 = 14.0;
+const SCROLL_CONTROL_PAD: f32 = 12.0;
 
 pub(super) fn view(app: &App) -> Element<Msg> {
     if let Some(editor) = app.editor.as_ref() {
@@ -210,6 +212,7 @@ fn discover(app: &App) -> Element<Msg> {
             .collect();
         body = body.child(
             column([grid(4, tiles).gap(12.0).fill_width()])
+                .pad(SCROLL_TILE_PAD)
                 .fill()
                 .scroll(),
         );
@@ -320,8 +323,8 @@ fn poster_detail(app: &App) -> Element<Msg> {
             );
     }
 
-    row([cover_el, info.fill().scroll()])
-        .gap(22.0)
+    row([cover_el, info.pad(SCROLL_CONTROL_PAD).fill().scroll()])
+        .gap(10.0)
         .align(Align::Start)
         .fill()
 }
@@ -552,6 +555,7 @@ fn cloud_tab(app: &App, provider: Provider) -> Element<Msg> {
                 .collect();
             column([grid(3, tiles).gap(12.0).fill_width()])
                 .gap(10.0)
+                .pad(SCROLL_TILE_PAD)
                 .fill()
                 .scroll()
         } else {
@@ -596,7 +600,11 @@ fn cloud_tab(app: &App, provider: Provider) -> Element<Msg> {
                     row_el
                 })
                 .collect();
-            column(rows).gap(6.0).fill().scroll()
+            column(rows)
+                .gap(6.0)
+                .pad(SCROLL_CONTROL_PAD)
+                .fill()
+                .scroll()
         };
         if pane.has_more {
             list_content = list_content.child(
@@ -671,7 +679,11 @@ fn cloud_onboarding(provider: Provider, english: bool) -> Element<Msg> {
         .fill_width(),
     )
     .fill_width();
-    column([panel]).gap(12.0).fill().scroll()
+    column([panel])
+        .gap(12.0)
+        .pad(SCROLL_CONTROL_PAD)
+        .fill()
+        .scroll()
 }
 
 fn qr_login(app: &App) -> Element<Msg> {
@@ -790,8 +802,8 @@ fn qr_login(app: &App) -> Element<Msg> {
     .gap(12.0)
     .fill();
 
-    row([qr_box, info.scroll()])
-        .gap(20.0)
+    row([qr_box, info.pad(SCROLL_CONTROL_PAD).scroll()])
+        .gap(8.0)
         .align(Align::Start)
         .fill()
 }
@@ -885,8 +897,8 @@ fn companion(app: &App) -> Element<Msg> {
             primary(tr(english, "完成并返回", "Done"), Msg::Back).autofocus(),
         );
 
-    row([qr_box, info.scroll()])
-        .gap(20.0)
+    row([qr_box, info.pad(SCROLL_CONTROL_PAD).scroll()])
+        .gap(8.0)
         .align(Align::Start)
         .fill()
 }
@@ -907,7 +919,11 @@ fn recent_tab(app: &App) -> Element<Msg> {
     .gap(10.0)
     .fill_width();
 
-    let mut content = column([quick]).gap(10.0).fill().scroll();
+    let mut content = column([quick])
+        .gap(10.0)
+        .pad(SCROLL_CONTROL_PAD)
+        .fill()
+        .scroll();
     let mut focused = false;
 
     if !app.library.cloud_history.is_empty() {
@@ -1036,6 +1052,7 @@ fn settings_tab(app: &App) -> Element<Msg> {
             .on_press(Msg::StartQrLogin(Provider::Quark)),
     ])
     .gap(8.0)
+    .pad(SCROLL_CONTROL_PAD)
     .fill()
     .scroll();
 
@@ -1248,7 +1265,12 @@ fn results(app: &App) -> Element<Msg> {
         })
         .collect();
     content
-        .child(column([grid(4, tiles).gap(12.0).fill_width()]).fill().scroll())
+        .child(
+            column([grid(4, tiles).gap(12.0).fill_width()])
+                .pad(SCROLL_TILE_PAD)
+                .fill()
+                .scroll(),
+        )
         .children(pagination(
             app.result_page,
             app.results.len().div_ceil(RESULT_ROWS),
@@ -1340,6 +1362,7 @@ fn details(app: &App) -> Element<Msg> {
             Msg::EpisodePage,
             english,
         ))
+        .pad(SCROLL_CONTROL_PAD)
         .on_page(Msg::EpisodePage)
         .scroll()
 }
@@ -1536,6 +1559,7 @@ fn edit(app: &App, editor: &Editor) -> Element<Msg> {
     });
     content = content
         .child(column(keyboard).key("kbd-grid").gap(6.0).fill_width())
+        .pad(SCROLL_CONTROL_PAD)
         .on_text(|input| Msg::Type(KeyboardMsg::Text(input)))
         .on_back_hint(
             Msg::Type(KeyboardMsg::Back),

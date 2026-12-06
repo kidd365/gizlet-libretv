@@ -9,6 +9,14 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const POLL_INFO_EVERY: Duration = Duration::from_millis(200);
+const VIDEO_MAX_WIDTH: i32 = 640;
+const VIDEO_MAX_HEIGHT: i32 = 480;
+const VIDEO_MAX_LATENESS_NS: i64 = 30 * 1_000_000;
+const ALSA_BUFFER_TIME_US: i64 = 400_000;
+const ALSA_LATENCY_TIME_US: i64 = 40_000;
+const ALSA_DRIFT_TOLERANCE_US: i64 = 60_000;
+const HLS_MAX_BITRATE: u32 = 2_000_000;
+const HLS_START_BITRATE: u32 = 1_000_000;
 
 fn media_op_lock() -> &'static Mutex<()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -28,7 +36,46 @@ fn is_hw_video_decoder(name: &str) -> bool {
         || lower.starts_with("omx")
 }
 
-fn apply_decode_mode(software_only: bool) {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DecodeMode {
+    PreferSoftware,
+    SoftwareOnly,
+    AllowHardware,
+}
+
+fn resolve_decode_mode(open_flags: u32, env_software: bool, env_hardware: bool) -> DecodeMode {
+    if (open_flags & OPEN_SOFTWARE_DECODE != 0) || env_software {
+        DecodeMode::SoftwareOnly
+    } else if env_hardware {
+        DecodeMode::AllowHardware
+    } else {
+        DecodeMode::PreferSoftware
+    }
+}
+
+fn env_flag_enabled(name: &str) -> bool {
+    std::env::var_os(name).is_some_and(|value| {
+        let text = value.to_string_lossy();
+        let trimmed = text.trim();
+        !trimmed.is_empty() && trimmed != "0"
+    })
+}
+
+fn target_hw_decoder_rank(mode: DecodeMode, original: gst::Rank) -> gst::Rank {
+    match mode {
+        DecodeMode::SoftwareOnly => gst::Rank::NONE,
+        DecodeMode::AllowHardware => original,
+        DecodeMode::PreferSoftware => {
+            if original < gst::Rank::MARGINAL {
+                original
+            } else {
+                gst::Rank::MARGINAL
+            }
+        }
+    }
+}
+
+fn apply_decode_mode(mode: DecodeMode) {
     let Ok(mut saved) = saved_hw_ranks().lock() else {
         return;
     };
@@ -48,14 +95,75 @@ fn apply_decode_mode(software_only: bool) {
             saved.push((name.clone(), rank));
             rank
         };
-        let target = if software_only {
-            gst::Rank::NONE
-        } else {
-            original
-        };
+        let target = target_hw_decoder_rank(mode, original);
         if factory.rank() != target {
             factory.set_rank(target);
         }
+    }
+}
+
+fn build_video_sink(sink: &gst_app::AppSink) -> gst::Element {
+    let sink_element: gst::Element = sink.clone().upcast();
+    let (Ok(scale), Ok(convert)) = (
+        gst::ElementFactory::make("videoscale").build(),
+        gst::ElementFactory::make("videoconvert").build(),
+    ) else {
+        return sink_element;
+    };
+    if scale.has_property("n-threads", None) {
+        scale.set_property("n-threads", 2u32);
+    }
+    if scale.has_property("method", None) {
+        scale.set_property_from_str("method", "bilinear");
+    }
+    if scale.has_property("qos", None) {
+        scale.set_property("qos", true);
+    }
+    if convert.has_property("n-threads", None) {
+        convert.set_property("n-threads", 2u32);
+    }
+    if convert.has_property("dither", None) {
+        convert.set_property_from_str("dither", "none");
+    }
+    if convert.has_property("chroma-mode", None) {
+        convert.set_property_from_str("chroma-mode", "none");
+    }
+    if convert.has_property("qos", None) {
+        convert.set_property("qos", true);
+    }
+    let bin = gst::Bin::with_name("libretv-video-sink");
+    if bin.add_many([&scale, &convert, &sink_element]).is_err() {
+        let _ = bin.remove(&sink_element);
+        return sink_element;
+    }
+    if gst::Element::link_many([&scale, &convert, &sink_element]).is_err() {
+        let _ = bin.remove(&sink_element);
+        return sink_element;
+    }
+    let Some(target_pad) = scale.static_pad("sink") else {
+        let _ = bin.remove(&sink_element);
+        return sink_element;
+    };
+    let Ok(ghost) = gst::GhostPad::with_target(&target_pad) else {
+        let _ = bin.remove(&sink_element);
+        return sink_element;
+    };
+    if bin.add_pad(&ghost).is_err() {
+        let _ = bin.remove(&sink_element);
+        return sink_element;
+    }
+    bin.upcast()
+}
+
+fn configure_alsasink(audio: &gst::Element) {
+    if audio.has_property("buffer-time", None) {
+        audio.set_property("buffer-time", ALSA_BUFFER_TIME_US);
+    }
+    if audio.has_property("latency-time", None) {
+        audio.set_property("latency-time", ALSA_LATENCY_TIME_US);
+    }
+    if audio.has_property("drift-tolerance", None) {
+        audio.set_property("drift-tolerance", ALSA_DRIFT_TOLERANCE_US);
     }
 }
 
@@ -186,27 +294,34 @@ impl Player {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         gst::init().map_err(|err| format!("gst-init|{err}"))?;
-        let force_software = (open_flags & OPEN_SOFTWARE_DECODE != 0)
-            || std::env::var_os("LIBRETV_SOFTWARE_DECODE").is_some();
-        apply_decode_mode(force_software);
+        let decode_mode = resolve_decode_mode(
+            open_flags,
+            env_flag_enabled("LIBRETV_SOFTWARE_DECODE"),
+            env_flag_enabled("LIBRETV_HW_DECODE"),
+        );
+        apply_decode_mode(decode_mode);
         let caps = gst::Caps::builder("video/x-raw")
             .field("format", "RGBA")
-            .field("width", gst::IntRange::new(1, 960))
-            .field("height", gst::IntRange::new(1, 480))
+            .field("width", gst::IntRange::new(1, VIDEO_MAX_WIDTH))
+            .field("height", gst::IntRange::new(1, VIDEO_MAX_HEIGHT))
+            .field("pixel-aspect-ratio", gst::Fraction::new(1, 1))
             .build();
         let sink = gst_app::AppSink::builder()
             .caps(&caps)
-            .max_buffers(2)
+            .max_buffers(1)
             .drop(true)
             .wait_on_eos(false)
             .enable_last_sample(false)
             .sync(true)
             .build();
+        sink.set_property("qos", true);
+        sink.set_property("max-lateness", VIDEO_MAX_LATENESS_NS);
+        let video_sink = build_video_sink(&sink);
         let pipeline = gst::ElementFactory::make("playbin3")
             .build()
             .map_err(|err| format!("gst-playbin|{err}"))?;
         pipeline.set_property("uri", uri);
-        pipeline.set_property("video-sink", &sink);
+        pipeline.set_property("video-sink", &video_sink);
         pipeline.set_property_from_str("flags", "soft-volume+audio+video+buffering");
         if std::env::var_os("GIZLET_APP_DIR").is_some()
             || std::env::var_os("LIBRETV_TEST_AUDIO").is_some()
@@ -220,6 +335,9 @@ impl Player {
                 .build()
                 .map_err(|err| format!("gst-audio|{name}: {err}"))?;
             audio.set_property("sync", true);
+            if name == "alsasink" {
+                configure_alsasink(&audio);
+            }
             pipeline.set_property("audio-sink", &audio);
         }
         let decoders = Arc::new(Mutex::new(DecoderTracker::default()));
@@ -230,20 +348,28 @@ impl Player {
                     let factory_name = factory.name();
                     match factory_name.as_str() {
                         "hlsdemux2" => {
-                            element.set_property("max-bitrate", 4_000_000u32);
-                            element.set_property("start-bitrate", 1_200_000u32);
-                            element.set_property(
-                                "max-buffering-time",
-                                12 * gst::ClockTime::SECOND.nseconds(),
-                            );
-                            element.set_property(
-                                "high-watermark-time",
-                                10 * gst::ClockTime::SECOND.nseconds(),
-                            );
+                            if element.has_property("max-bitrate", None) {
+                                element.set_property("max-bitrate", HLS_MAX_BITRATE);
+                            }
+                            if element.has_property("start-bitrate", None) {
+                                element.set_property("start-bitrate", HLS_START_BITRATE);
+                            }
+                            if element.has_property("max-buffering-time", None) {
+                                element.set_property(
+                                    "max-buffering-time",
+                                    12 * gst::ClockTime::SECOND.nseconds(),
+                                );
+                            }
+                            if element.has_property("high-watermark-time", None) {
+                                element.set_property(
+                                    "high-watermark-time",
+                                    10 * gst::ClockTime::SECOND.nseconds(),
+                                );
+                            }
                         }
                         "avdec_h264" | "avdec_h265" => {
                             if element.has_property("max-threads", None) {
-                                element.set_property_from_str("max-threads", "2");
+                                element.set_property_from_str("max-threads", "3");
                             }
                         }
                         "souphttpsrc" => {
@@ -372,8 +498,19 @@ impl Player {
                     self.pending_preroll = true;
                     self.last_query = None;
                 }
+                MessageView::ClockLost(_) => {
+                    if self.wants_playback && self.info.flags & FAILED == 0 {
+                        let _ = self.pipeline.set_state(gst::State::Paused);
+                        self.apply_playback();
+                    }
+                }
                 MessageView::Buffering(message) => {
-                    let buffering = message.percent().clamp(0, 100) as u32;
+                    let (mode, _, _, _) = message.buffering_stats();
+                    let buffering = if mode == gst::BufferingMode::Live {
+                        100
+                    } else {
+                        message.percent().clamp(0, 100) as u32
+                    };
                     let crossed = (self.info.buffering == 100) != (buffering == 100);
                     self.info.buffering = buffering;
                     if crossed && self.info.flags & READY != 0 && self.info.flags & FAILED == 0 {
@@ -406,7 +543,7 @@ impl Player {
     }
 
     fn frame(&mut self, deliver: Deliver, context: *mut c_void) -> Option<()> {
-        let sample = self
+        let mut sample = self
             .sink
             .try_pull_sample(gst::ClockTime::ZERO)
             .or_else(|| {
@@ -416,6 +553,12 @@ impl Player {
                     None
                 }
             })?;
+        for _ in 0..4 {
+            let Some(newer) = self.sink.try_pull_sample(gst::ClockTime::ZERO) else {
+                break;
+            };
+            sample = newer;
+        }
         self.pending_preroll = false;
         let caps = sample.caps()?;
         let format = gst_video::VideoInfo::from_caps(caps).ok()?;
@@ -649,8 +792,11 @@ const _: Decoder = libretv_media_decoder;
 #[cfg(test)]
 mod tests {
     use super::{
-        classify_gst_error, extract_debug_hint, is_hw_video_decoder, DecoderTracker, GstErrorKind,
+        build_video_sink, classify_gst_error, extract_debug_hint, is_hw_video_decoder,
+        resolve_decode_mode, target_hw_decoder_rank, DecodeMode, DecoderTracker, GstErrorKind,
+        OPEN_SOFTWARE_DECODE, VIDEO_MAX_HEIGHT, VIDEO_MAX_LATENESS_NS, VIDEO_MAX_WIDTH,
     };
+    use gst::prelude::*;
 
     #[test]
     fn classifies_alsa_and_playsink_audio_failures_as_gst_audio() {
@@ -714,5 +860,73 @@ mod tests {
         let hint = extract_debug_hint(url_debug, "Forbidden").expect("hint extracted");
         assert!(!hint.contains("SECRET"));
         assert!(hint.contains("https://d.pcs.baidu.com/file/abc?..."));
+    }
+
+    #[test]
+    fn prefers_software_decode_by_default_and_honors_overrides() {
+        assert_eq!(
+            resolve_decode_mode(0, false, false),
+            DecodeMode::PreferSoftware
+        );
+        assert_eq!(
+            resolve_decode_mode(0, false, true),
+            DecodeMode::AllowHardware
+        );
+        assert_eq!(
+            resolve_decode_mode(OPEN_SOFTWARE_DECODE, false, true),
+            DecodeMode::SoftwareOnly
+        );
+        assert_eq!(
+            resolve_decode_mode(0, true, true),
+            DecodeMode::SoftwareOnly
+        );
+
+        assert_eq!(
+            target_hw_decoder_rank(DecodeMode::PreferSoftware, gst::Rank::PRIMARY),
+            gst::Rank::MARGINAL
+        );
+        assert_eq!(
+            target_hw_decoder_rank(DecodeMode::PreferSoftware, gst::Rank::NONE),
+            gst::Rank::NONE
+        );
+        assert_eq!(
+            target_hw_decoder_rank(DecodeMode::SoftwareOnly, gst::Rank::PRIMARY),
+            gst::Rank::NONE
+        );
+        assert_eq!(
+            target_hw_decoder_rank(DecodeMode::AllowHardware, gst::Rank::PRIMARY),
+            gst::Rank::PRIMARY
+        );
+    }
+
+    #[test]
+    fn builds_video_sink_bin_with_qos_and_r36s_caps() {
+        gst::init().expect("gst init");
+        let caps = gst::Caps::builder("video/x-raw")
+            .field("format", "RGBA")
+            .field("width", gst::IntRange::new(1, VIDEO_MAX_WIDTH))
+            .field("height", gst::IntRange::new(1, VIDEO_MAX_HEIGHT))
+            .field("pixel-aspect-ratio", gst::Fraction::new(1, 1))
+            .build();
+        let sink = gst_app::AppSink::builder()
+            .caps(&caps)
+            .max_buffers(1)
+            .drop(true)
+            .wait_on_eos(false)
+            .enable_last_sample(false)
+            .sync(true)
+            .build();
+        sink.set_property("qos", true);
+        sink.set_property("max-lateness", VIDEO_MAX_LATENESS_NS);
+
+        let video_sink = build_video_sink(&sink);
+        assert!(video_sink.static_pad("sink").is_some());
+        assert!(sink.property::<bool>("qos"));
+        assert_eq!(sink.property::<i64>("max-lateness"), VIDEO_MAX_LATENESS_NS);
+        assert_eq!(sink.max_buffers(), 1);
+        assert!(sink.is_drop());
+        if let Ok(bin) = video_sink.downcast::<gst::Bin>() {
+            assert_eq!(bin.children().len(), 3);
+        }
     }
 }
