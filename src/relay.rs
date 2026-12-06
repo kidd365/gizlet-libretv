@@ -1,6 +1,6 @@
 use crate::api::{self, Error, Session};
-use std::collections::HashMap;
-use std::io::Read;
+use std::collections::{HashMap, VecDeque};
+use std::io::{Cursor, Read};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -11,10 +11,77 @@ use url::Url;
 const MANIFEST_LIMIT: u64 = 2 * 1024 * 1024;
 const PROXY_PATH: &str = "/api/proxy";
 const CUSTOM_PATH: &str = "/c/";
-const MAX_TARGETS: usize = 2048;
+const MAX_TARGETS: usize = 32_768;
+const RELAY_WORKERS: usize = 8;
+const PEEK_BYTES: usize = 512;
 
 pub struct Relay {
     stop: Arc<AtomicBool>,
+    last_error: Arc<Mutex<Option<String>>>,
+}
+
+struct TargetStore {
+    max_targets: usize,
+    by_key: HashMap<String, Url>,
+    by_url: HashMap<String, String>,
+    order: VecDeque<String>,
+    pinned: Option<String>,
+}
+
+impl TargetStore {
+    fn new(max_targets: usize) -> Self {
+        Self {
+            max_targets: max_targets.max(2),
+            by_key: HashMap::new(),
+            by_url: HashMap::new(),
+            order: VecDeque::new(),
+            pinned: None,
+        }
+    }
+
+    fn register(&mut self, target: &Url, pin: bool) -> Option<String> {
+        if let Some(existing) = self.by_url.get(target.as_str()).cloned() {
+            if pin {
+                self.pinned = Some(existing.clone());
+            }
+            return Some(existing);
+        }
+        self.evict_if_full();
+        let mut raw = [0u8; 8];
+        getrandom::fill(&mut raw).ok()?;
+        let key: String = raw.iter().map(|byte| format!("{byte:02x}")).collect();
+        self.by_key.insert(key.clone(), target.clone());
+        self.by_url.insert(target.as_str().to_owned(), key.clone());
+        self.order.push_back(key.clone());
+        if pin {
+            self.pinned = Some(key.clone());
+        }
+        Some(key)
+    }
+
+    fn evict_if_full(&mut self) {
+        let mut guard_steps = 0usize;
+        while self.by_key.len() >= self.max_targets {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if self.pinned.as_deref() == Some(oldest.as_str()) {
+                self.order.push_back(oldest);
+                guard_steps += 1;
+                if guard_steps >= self.order.len() {
+                    break;
+                }
+                continue;
+            }
+            if let Some(url) = self.by_key.remove(&oldest) {
+                self.by_url.remove(url.as_str());
+            }
+        }
+    }
+
+    fn get(&self, key: &str) -> Option<Url> {
+        self.by_key.get(key).cloned()
+    }
 }
 
 enum Mode {
@@ -24,7 +91,8 @@ enum Mode {
     },
     Custom {
         headers: Vec<(String, String)>,
-        targets: Mutex<HashMap<String, Url>>,
+        targets: Mutex<TargetStore>,
+        inline_manifest: Mutex<Option<(String, String)>>,
     },
 }
 
@@ -33,43 +101,78 @@ struct Route {
     prefix: String,
     mode: Mode,
     http: ureq::Agent,
+    last_error: Arc<Mutex<Option<String>>>,
 }
 
 impl Relay {
     pub fn open(server: Url, session: Session, target: &Url) -> Result<(Self, Url), Error> {
         session.cookie_for(&server)?;
-        Self::spawn(Mode::LibreTv { server, session }, target)
+        Self::spawn(Mode::LibreTv { server, session }, target, None)
     }
 
-    pub fn open_headers(
+    pub fn open_headers_with_manifest(
         target: &Url,
         headers: Vec<(String, String)>,
+        initial_manifest: Option<String>,
     ) -> Result<(Self, Url), Error> {
         Self::spawn(
             Mode::Custom {
                 headers,
-                targets: Mutex::new(HashMap::new()),
+                targets: Mutex::new(TargetStore::new(MAX_TARGETS)),
+                inline_manifest: Mutex::new(None),
             },
             target,
+            initial_manifest,
         )
     }
 
-    fn spawn(mode: Mode, target: &Url) -> Result<(Self, Url), Error> {
+    pub fn last_error(&self) -> Option<String> {
+        self.last_error.lock().ok().and_then(|guard| guard.clone())
+    }
+
+    fn spawn(
+        mode: Mode,
+        target: &Url,
+        initial_manifest: Option<String>,
+    ) -> Result<(Self, Url), Error> {
         let listener = Arc::new(Server::http("127.0.0.1:0").map_err(|_| Error::Network)?);
         let mut token = [0u8; 16];
         getrandom::fill(&mut token).map_err(|_| Error::Network)?;
         let token: String = token.iter().map(|byte| format!("{byte:02x}")).collect();
         let local = Url::parse(&format!("http://{}/", listener.server_addr()))
             .map_err(|_| Error::Network)?;
+        let last_error = Arc::new(Mutex::new(None));
         let route = Arc::new(Route {
             local,
             prefix: format!("/{token}"),
             mode,
-            http: api::agent(Duration::from_secs(14)),
+            http: api::stream_agent(),
+            last_error: last_error.clone(),
         });
+        let (entry_key, entry) = route
+            .register_entry(target)
+            .ok_or(Error::InvalidResponse)?;
+        if let (Some(manifest_text), Some(key)) = (initial_manifest, entry_key) {
+            if let Some(rewritten) = rewrite_manifest(&manifest_text, |value| {
+                let resolved = resolve_hls_uri(target, value)?;
+                route.register_url(&resolved).map(|url| url.to_string())
+            }) {
+                if let Mode::Custom {
+                    inline_manifest, ..
+                } = &route.mode
+                {
+                    if let Ok(mut guard) = inline_manifest.lock() {
+                        *guard = Some((key, rewritten));
+                    }
+                }
+            }
+        }
         let stop = Arc::new(AtomicBool::new(false));
-        let relay = Self { stop: stop.clone() };
-        for worker in 0..3 {
+        let relay = Self {
+            stop: stop.clone(),
+            last_error,
+        };
+        for worker in 0..RELAY_WORKERS {
             let listener = listener.clone();
             let route = route.clone();
             let stop = stop.clone();
@@ -86,7 +189,6 @@ impl Relay {
                 })
                 .map_err(|_| Error::Network)?;
         }
-        let entry = route.register_url(target).ok_or(Error::InvalidResponse)?;
         Ok((relay, entry))
     }
 }
@@ -98,21 +200,35 @@ impl Drop for Relay {
 }
 
 impl Route {
+    fn record_error(&self, message: impl Into<String>) {
+        let clean = api::display_text(&message.into(), 140);
+        if clean.is_empty() {
+            return;
+        }
+        if std::env::var_os("LIBRETV_TRACE").is_some() {
+            eprintln!("libretv relay-error={clean}");
+        }
+        if let Ok(mut guard) = self.last_error.lock() {
+            *guard = Some(clean);
+        }
+    }
+
+    fn register_entry(&self, target: &Url) -> Option<(Option<String>, Url)> {
+        match &self.mode {
+            Mode::LibreTv { .. } => Some((None, self.local_url(target))),
+            Mode::Custom { targets, .. } => {
+                let key = targets.lock().ok()?.register(target, true)?;
+                let url = self.custom_url(&key)?;
+                Some((Some(key), url))
+            }
+        }
+    }
+
     fn register_url(&self, target: &Url) -> Option<Url> {
         match &self.mode {
             Mode::LibreTv { .. } => Some(self.local_url(target)),
             Mode::Custom { targets, .. } => {
-                let mut guard = targets.lock().ok()?;
-                if let Some((existing, _)) = guard.iter().find(|(_, url)| *url == target) {
-                    return self.custom_url(existing);
-                }
-                if guard.len() >= MAX_TARGETS {
-                    guard.clear();
-                }
-                let mut raw = [0u8; 8];
-                getrandom::fill(&mut raw).ok()?;
-                let key: String = raw.iter().map(|byte| format!("{byte:02x}")).collect();
-                guard.insert(key.clone(), target.clone());
+                let key = targets.lock().ok()?.register(target, false)?;
                 self.custom_url(&key)
             }
         }
@@ -132,17 +248,27 @@ impl Route {
     }
 
     fn serve(&self, request: Request) {
-        if request.method() != &Method::Get {
-            let _ = request.respond(Response::empty(405));
-            return;
-        }
+        let is_head = match request.method() {
+            Method::Get => false,
+            Method::Head => true,
+            _ => {
+                let _ = request.respond(Response::empty(405));
+                return;
+            }
+        };
         match &self.mode {
-            Mode::LibreTv { server, session } => self.serve_libretv(request, server, session),
-            Mode::Custom { headers, targets } => self.serve_custom(request, headers, targets),
+            Mode::LibreTv { server, session } => {
+                self.serve_libretv(request, is_head, server, session)
+            }
+            Mode::Custom {
+                headers,
+                targets,
+                inline_manifest,
+            } => self.serve_custom(request, is_head, headers, targets, inline_manifest),
         }
     }
 
-    fn serve_libretv(&self, request: Request, server: &Url, session: &Session) {
+    fn serve_libretv(&self, request: Request, is_head: bool, server: &Url, session: &Session) {
         let target = request
             .url()
             .strip_prefix(&self.prefix)
@@ -154,18 +280,18 @@ impl Route {
         let mut remote = server.join(PROXY_PATH).expect("valid proxy path");
         remote.query_pairs_mut().append_pair("url", target.as_str());
         let Ok(cookie) = session.cookie_for(&remote) else {
+            self.record_error("LibreTV session expired");
             let _ = request.respond(Response::empty(401));
             return;
         };
-        let mut incoming = self.http.get(remote.as_str()).header("Cookie", cookie);
-        if let Some(range) = request
+        let range = request
             .headers()
             .iter()
             .find(|header| header.field.equiv("Range"))
-        {
-            incoming = incoming.header("Range", range.value.as_str());
-        }
-        let Ok(incoming) = incoming.call() else {
+            .map(|header| header.value.as_str().to_owned());
+        let incoming = self.fetch_libretv(&remote, cookie, range.as_deref(), is_head);
+        let Ok(incoming) = incoming else {
+            self.record_error("LibreTV proxy request failed");
             let _ = request.respond(Response::empty(502));
             return;
         };
@@ -176,6 +302,7 @@ impl Route {
             } else {
                 502
             };
+            self.record_error(format!("LibreTV proxy HTTP {status}"));
             let _ = request.respond(Response::empty(status));
             return;
         }
@@ -187,6 +314,23 @@ impl Route {
             .to_ascii_lowercase();
         let manifest = content_type.contains("mpegurl")
             || target.path().to_ascii_lowercase().ends_with(".m3u8");
+        if is_head {
+            let headers = copy_media_headers(incoming.headers(), manifest);
+            let length = incoming
+                .headers()
+                .get("content-length")
+                .and_then(|value| value.to_str().ok())
+                .and_then(|length| length.parse().ok());
+            let _ = request.respond(Response::new(
+                StatusCode(status),
+                headers,
+                std::io::empty(),
+                length,
+                None,
+            )
+            .with_chunked_threshold(usize::MAX));
+            return;
+        }
         if manifest {
             let mut text = String::new();
             let result = incoming
@@ -204,25 +348,27 @@ impl Route {
                     })
                 });
             if let Some(output) = output {
-                let response = Response::from_string(output).with_header(
-                    Header::from_bytes("Content-Type", "application/vnd.apple.mpegurl")
-                        .expect("valid header"),
-                );
+                let bytes = output.into_bytes();
+                let len = bytes.len();
+                let response = Response::new(
+                    StatusCode(200),
+                    vec![
+                        Header::from_bytes("Content-Type", "application/vnd.apple.mpegurl")
+                            .expect("valid header"),
+                    ],
+                    Cursor::new(bytes),
+                    Some(len),
+                    None,
+                )
+                .with_chunked_threshold(usize::MAX);
                 let _ = request.respond(response);
             } else {
+                self.record_error("Invalid HLS manifest from server");
                 let _ = request.respond(Response::empty(502));
             }
             return;
         }
-        let headers = ["Content-Type", "Accept-Ranges", "Content-Range"]
-            .into_iter()
-            .filter_map(|name| {
-                incoming
-                    .headers()
-                    .get(name)
-                    .and_then(|value| Header::from_bytes(name, value.as_bytes()).ok())
-            })
-            .collect();
+        let headers = copy_media_headers(incoming.headers(), false);
         let length = incoming
             .headers()
             .get("content-length")
@@ -235,22 +381,85 @@ impl Route {
             body,
             length,
             None,
-        ));
+        )
+        .with_chunked_threshold(usize::MAX));
+    }
+
+    fn fetch_libretv(
+        &self,
+        remote: &Url,
+        cookie: &str,
+        range: Option<&str>,
+        is_head: bool,
+    ) -> Result<ureq::http::Response<ureq::Body>, ureq::Error> {
+        if is_head {
+            let mut call = self.http.head(remote.as_str()).header("Cookie", cookie);
+            if let Some(range) = range {
+                call = call.header("Range", range);
+            }
+            let response = call.call()?;
+            if !matches!(response.status().as_u16(), 405 | 501) {
+                return Ok(response);
+            }
+        }
+        let mut call = self.http.get(remote.as_str()).header("Cookie", cookie);
+        if let Some(range) = range {
+            call = call.header("Range", range);
+        }
+        call.call()
     }
 
     fn serve_custom(
         &self,
         request: Request,
+        is_head: bool,
         headers: &[(String, String)],
-        targets: &Mutex<HashMap<String, Url>>,
+        targets: &Mutex<TargetStore>,
+        inline_manifest: &Mutex<Option<(String, String)>>,
     ) {
         let key = request
             .url()
             .strip_prefix(&self.prefix)
             .and_then(|path| path.strip_prefix(CUSTOM_PATH))
             .and_then(|rest| rest.split('?').next());
-        let target = key.and_then(|key| targets.lock().ok()?.get(key).cloned());
+        let Some(key) = key else {
+            let _ = request.respond(Response::empty(404));
+            return;
+        };
+        if let Some(body) = inline_manifest.lock().ok().and_then(|guard| {
+            guard
+                .as_ref()
+                .filter(|(entry_key, _)| entry_key == key)
+                .map(|(_, content)| content.clone())
+        }) {
+            let header = Header::from_bytes("Content-Type", "application/vnd.apple.mpegurl")
+                .expect("valid header");
+            if is_head {
+                let _ = request.respond(Response::new(
+                    StatusCode(200),
+                    vec![header],
+                    std::io::empty(),
+                    Some(body.len()),
+                    None,
+                )
+                .with_chunked_threshold(usize::MAX));
+            } else {
+                let bytes = body.into_bytes();
+                let len = bytes.len();
+                let _ = request.respond(Response::new(
+                    StatusCode(200),
+                    vec![header],
+                    Cursor::new(bytes),
+                    Some(len),
+                    None,
+                )
+                .with_chunked_threshold(usize::MAX));
+            }
+            return;
+        }
+        let target = targets.lock().ok().and_then(|guard| guard.get(key));
         let Some(target) = target else {
+            self.record_error("Media segment key expired");
             let _ = request.respond(Response::empty(404));
             return;
         };
@@ -260,50 +469,24 @@ impl Route {
             .find(|header| header.field.equiv("Range"))
             .map(|header| header.value.as_str().to_owned());
 
-        let mut current = target.clone();
-        let mut incoming = None;
-        for _ in 0..6 {
-            let mut call = self.http.get(current.as_str());
-            for (name, value) in headers {
-                if name.eq_ignore_ascii_case("cookie")
-                    && !cookie_allowed_for(&target, &current)
-                {
-                    continue;
-                }
-                call = call.header(name.as_str(), value.as_str());
-            }
-            call = call.header("Accept-Encoding", "identity");
-            if let Some(range) = range.as_deref() {
-                call = call.header("Range", range);
-            }
-            let Ok(response) = call.call() else {
-                let _ = request.respond(Response::empty(502));
-                return;
-            };
-            let status = response.status().as_u16();
-            if matches!(status, 301 | 302 | 303 | 307 | 308) {
-                let Some(next) = response
-                    .headers()
-                    .get("location")
-                    .and_then(|value| value.to_str().ok())
-                    .and_then(|loc| current.join(loc).ok())
-                    .and_then(|url| api::http_url(url.as_str()))
-                else {
+        let (current, incoming) =
+            match self.fetch_custom(&target, headers, range.as_deref(), is_head) {
+                Ok(pair) => pair,
+                Err(detail) => {
+                    self.record_error(detail);
                     let _ = request.respond(Response::empty(502));
                     return;
-                };
-                current = next;
-                continue;
-            }
-            incoming = Some(response);
-            break;
-        }
-        let Some(incoming) = incoming else {
-            let _ = request.respond(Response::empty(502));
-            return;
-        };
+                }
+            };
         let status = incoming.status().as_u16();
         if !(200..=299).contains(&status) {
+            let host = current.host_str().unwrap_or("upstream");
+            let snippet = read_error_snippet(incoming);
+            let detail = match snippet {
+                Some(note) => format!("HTTP {status} ({host}): {note}"),
+                None => format!("HTTP {status} from {host}"),
+            };
+            self.record_error(detail);
             let status = if (400..=599).contains(&status) {
                 status
             } else {
@@ -318,59 +501,315 @@ impl Route {
             .and_then(|value| value.to_str().ok())
             .unwrap_or_default()
             .to_ascii_lowercase();
-        let manifest = content_type.contains("mpegurl")
-            || current.path().to_ascii_lowercase().ends_with(".m3u8")
-            || current.path().contains("/api/streaming");
-        if manifest {
-            let mut text = String::new();
-            let result = incoming
-                .into_body()
-                .into_reader()
-                .take(MANIFEST_LIMIT + 1)
-                .read_to_string(&mut text);
-            let output = result
-                .ok()
-                .filter(|size| *size as u64 <= MANIFEST_LIMIT)
-                .and_then(|_| {
-                    rewrite_manifest(&text, |value| {
-                        let resolved = resolve_hls_uri(&current, value)?;
-                        self.register_url(&resolved).map(|url| url.to_string())
-                    })
-                });
-            if let Some(output) = output {
-                let response = Response::from_string(output).with_header(
-                    Header::from_bytes("Content-Type", "application/vnd.apple.mpegurl")
-                        .expect("valid header"),
-                );
-                let _ = request.respond(response);
-            } else {
-                let _ = request.respond(Response::empty(502));
-            }
-            return;
-        }
-        let resp_headers = ["Content-Type", "Accept-Ranges", "Content-Range"]
-            .into_iter()
-            .filter_map(|name| {
-                incoming
-                    .headers()
-                    .get(name)
-                    .and_then(|value| Header::from_bytes(name, value.as_bytes()).ok())
-            })
-            .collect();
+        let resp_headers = copy_media_headers(incoming.headers(), false);
         let length = incoming
             .headers()
             .get("content-length")
             .and_then(|value| value.to_str().ok())
             .and_then(|length| length.parse().ok());
-        let body = incoming.into_body().into_reader();
-        let _ = request.respond(Response::new(
-            StatusCode(status),
-            resp_headers,
-            body,
-            length,
-            None,
-        ));
+        if is_head {
+            let _ = request.respond(Response::new(
+                StatusCode(status),
+                resp_headers,
+                std::io::empty(),
+                length,
+                None,
+            )
+            .with_chunked_threshold(usize::MAX));
+            return;
+        }
+
+        if status == 206 && range.is_some() {
+            let body = incoming.into_body().into_reader();
+            let _ = request.respond(Response::new(
+                StatusCode(status),
+                resp_headers,
+                body,
+                length,
+                None,
+            )
+            .with_chunked_threshold(usize::MAX));
+            return;
+        }
+
+        let mut reader = incoming.into_body().into_reader();
+        let prefix = read_prefix(&mut reader, PEEK_BYTES);
+        match classify_prefix(&prefix, &content_type, current.path()) {
+            PrefixKind::Manifest => {
+                let mut raw = prefix;
+                let remaining = (MANIFEST_LIMIT + 1).saturating_sub(raw.len() as u64);
+                let read_ok = reader.take(remaining).read_to_end(&mut raw).is_ok();
+                let output = if read_ok && raw.len() as u64 <= MANIFEST_LIMIT {
+                    String::from_utf8(raw).ok().and_then(|text| {
+                        rewrite_manifest(&text, |value| {
+                            let resolved = resolve_hls_uri(&current, value)?;
+                            self.register_url(&resolved).map(|url| url.to_string())
+                        })
+                    })
+                } else {
+                    None
+                };
+                if let Some(output) = output {
+                    let bytes = output.into_bytes();
+                    let len = bytes.len();
+                    let response = Response::new(
+                        StatusCode(200),
+                        vec![
+                            Header::from_bytes("Content-Type", "application/vnd.apple.mpegurl")
+                                .expect("valid header"),
+                        ],
+                        Cursor::new(bytes),
+                        Some(len),
+                        None,
+                    )
+                    .with_chunked_threshold(usize::MAX);
+                    let _ = request.respond(response);
+                } else {
+                    self.record_error("Manifest parse/rewrite failed");
+                    let _ = request.respond(Response::empty(502));
+                }
+            }
+            PrefixKind::ErrorPayload => {
+                let mut raw = prefix;
+                let _ = reader.take(512).read_to_end(&mut raw);
+                let host = current.host_str().unwrap_or("upstream");
+                let note = extract_error_note(&raw).unwrap_or_else(|| "non-media response".into());
+                self.record_error(format!("{host}: {note}"));
+                let _ = request.respond(Response::empty(502));
+            }
+            PrefixKind::Media => {
+                let body = Cursor::new(prefix).chain(reader);
+                let _ = request.respond(Response::new(
+                    StatusCode(status),
+                    resp_headers,
+                    body,
+                    length,
+                    None,
+                )
+                .with_chunked_threshold(usize::MAX));
+            }
+        }
     }
+
+    fn fetch_custom(
+        &self,
+        target: &Url,
+        headers: &[(String, String)],
+        range: Option<&str>,
+        is_head: bool,
+    ) -> Result<(Url, ureq::http::Response<ureq::Body>), String> {
+        if is_head {
+            let (url, response) = self.follow_custom(target, headers, range, true)?;
+            if !matches!(response.status().as_u16(), 405 | 501) {
+                return Ok((url, response));
+            }
+        }
+        self.follow_custom(target, headers, range, false)
+    }
+
+    fn follow_custom(
+        &self,
+        target: &Url,
+        headers: &[(String, String)],
+        range: Option<&str>,
+        is_head: bool,
+    ) -> Result<(Url, ureq::http::Response<ureq::Body>), String> {
+        let mut current = target.clone();
+        for _ in 0..6 {
+            let response = if is_head {
+                let mut call = self.http.head(current.as_str());
+                for (name, value) in headers {
+                    if name.eq_ignore_ascii_case("cookie")
+                        && !cookie_allowed_for(target, &current)
+                    {
+                        continue;
+                    }
+                    call = call.header(name.as_str(), value.as_str());
+                }
+                call = call.header("Accept-Encoding", "identity");
+                if let Some(range) = range {
+                    call = call.header("Range", range);
+                }
+                call.call()
+            } else {
+                let mut call = self.http.get(current.as_str());
+                for (name, value) in headers {
+                    if name.eq_ignore_ascii_case("cookie")
+                        && !cookie_allowed_for(target, &current)
+                    {
+                        continue;
+                    }
+                    call = call.header(name.as_str(), value.as_str());
+                }
+                call = call.header("Accept-Encoding", "identity");
+                if let Some(range) = range {
+                    call = call.header("Range", range);
+                }
+                call.call()
+            };
+            let response = response.map_err(|err| {
+                let host = current.host_str().unwrap_or("upstream");
+                if matches!(err, ureq::Error::Timeout(_)) {
+                    format!("Timeout connecting to {host}")
+                } else {
+                    format!("Network error from {host}")
+                }
+            })?;
+            let status = response.status().as_u16();
+            if matches!(status, 301 | 302 | 303 | 307 | 308) {
+                let next = response
+                    .headers()
+                    .get("location")
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|loc| current.join(loc).ok())
+                    .and_then(|url| api::http_url(url.as_str()))
+                    .ok_or_else(|| "Invalid redirect Location".to_owned())?;
+                current = next;
+                continue;
+            }
+            return Ok((current, response));
+        }
+        Err("Too many redirects".to_owned())
+    }
+}
+
+fn copy_media_headers(headers: &ureq::http::HeaderMap, force_m3u8: bool) -> Vec<Header> {
+    let mut out: Vec<Header> = ["Content-Type", "Accept-Ranges", "Content-Range"]
+        .into_iter()
+        .filter_map(|name| {
+            if force_m3u8 && name.eq_ignore_ascii_case("Content-Type") {
+                return Header::from_bytes("Content-Type", "application/vnd.apple.mpegurl").ok();
+            }
+            headers
+                .get(name)
+                .and_then(|value| Header::from_bytes(name, value.as_bytes()).ok())
+        })
+        .collect();
+    if force_m3u8
+        && !out
+            .iter()
+            .any(|header| header.field.equiv("Content-Type"))
+    {
+        if let Ok(header) = Header::from_bytes("Content-Type", "application/vnd.apple.mpegurl") {
+            out.push(header);
+        }
+    }
+    out
+}
+
+fn read_prefix(reader: &mut impl Read, limit: usize) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(limit);
+    let mut chunk = [0u8; 256];
+    while buf.len() < limit {
+        let want = (limit - buf.len()).min(chunk.len());
+        match reader.read(&mut chunk[..want]) {
+            Ok(0) => break,
+            Ok(read_len) => buf.extend_from_slice(&chunk[..read_len]),
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    buf
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PrefixKind {
+    Manifest,
+    ErrorPayload,
+    Media,
+}
+
+fn classify_prefix(prefix: &[u8], content_type: &str, path: &str) -> PrefixKind {
+    let stripped = strip_bom_and_ws(prefix);
+    if stripped.starts_with(b"#EXTM3U") {
+        return PrefixKind::Manifest;
+    }
+    let lower_path = path.to_ascii_lowercase();
+    let looks_manifest_url = content_type.contains("mpegurl")
+        || lower_path.ends_with(".m3u8")
+        || lower_path.contains("/api/streaming");
+    let looks_text_error = content_type.contains("json")
+        || content_type.contains("html")
+        || content_type.starts_with("text/");
+    if stripped.starts_with(b"{")
+        && (looks_manifest_url || looks_text_error || looks_json_error(stripped))
+    {
+        return PrefixKind::ErrorPayload;
+    }
+    if stripped.starts_with(b"<")
+        && (looks_manifest_url
+            || content_type.contains("html")
+            || starts_with_ignore_ascii_case(stripped, b"<!doctype")
+            || starts_with_ignore_ascii_case(stripped, b"<html"))
+    {
+        return PrefixKind::ErrorPayload;
+    }
+    PrefixKind::Media
+}
+
+fn strip_bom_and_ws(bytes: &[u8]) -> &[u8] {
+    let without_bom = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    let first = without_bom
+        .iter()
+        .position(|byte| !byte.is_ascii_whitespace())
+        .unwrap_or(without_bom.len());
+    &without_bom[first..]
+}
+
+fn looks_json_error(bytes: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(bytes);
+    text.contains("\"errno\"")
+        || text.contains("\"error_code\"")
+        || text.contains("\"error_msg\"")
+        || text.contains("\"status\"")
+}
+
+fn starts_with_ignore_ascii_case(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.len() >= needle.len() && haystack[..needle.len()].eq_ignore_ascii_case(needle)
+}
+
+fn read_error_snippet(response: ureq::http::Response<ureq::Body>) -> Option<String> {
+    let mut raw = Vec::new();
+    let _ = response
+        .into_body()
+        .into_reader()
+        .take(512)
+        .read_to_end(&mut raw);
+    extract_error_note(&raw)
+}
+
+fn extract_error_note(raw: &[u8]) -> Option<String> {
+    let trimmed = strip_bom_and_ws(raw);
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with(b"{") {
+        if let Ok(value) = serde_json::from_slice::<serde_json::Value>(trimmed) {
+            let code = value
+                .get("errno")
+                .or_else(|| value.get("error_code"))
+                .or_else(|| value.get("code"))
+                .and_then(serde_json::Value::as_i64);
+            let msg = value
+                .get("errmsg")
+                .or_else(|| value.get("error_msg"))
+                .or_else(|| value.get("message"))
+                .and_then(serde_json::Value::as_str);
+            match (code, msg) {
+                (Some(code_val), Some(msg_val)) if !msg_val.trim().is_empty() => {
+                    return Some(api::display_text(&format!("code={code_val} {msg_val}"), 96));
+                }
+                (Some(code_val), _) => return Some(format!("code={code_val}")),
+                (None, Some(msg_val)) if !msg_val.trim().is_empty() => {
+                    return Some(api::display_text(msg_val, 96));
+                }
+                _ => {}
+            }
+        }
+    }
+    let text = String::from_utf8_lossy(trimmed);
+    let first_line = text.lines().next().unwrap_or_default().trim();
+    (!first_line.is_empty()).then(|| api::display_text(first_line, 80))
 }
 
 fn resolve_hls_uri(base: &Url, value: &str) -> Option<Url> {
@@ -381,7 +820,7 @@ fn resolve_hls_uri(base: &Url, value: &str) -> Option<Url> {
     api::http_url(joined.as_str())
 }
 
-fn cookie_allowed_for(initial: &Url, current: &Url) -> bool {
+pub(crate) fn cookie_allowed_for(initial: &Url, current: &Url) -> bool {
     let (Some(a), Some(b)) = (initial.host_str(), current.host_str()) else {
         return false;
     };
@@ -421,11 +860,12 @@ fn proxy_target(server: &Url, address: &str) -> Option<Url> {
 }
 
 fn rewrite_manifest(text: &str, route: impl Fn(&str) -> Option<String>) -> Option<String> {
-    if text.lines().next()?.trim() != "#EXTM3U" {
+    let trimmed = text.trim_start_matches('\u{feff}').trim_start();
+    if !trimmed.starts_with("#EXTM3U") {
         return None;
     }
-    let mut result = String::with_capacity(text.len());
-    for line in text.lines().map(str::trim) {
+    let mut result = String::with_capacity(trimmed.len().saturating_mul(2));
+    for line in trimmed.lines().map(str::trim) {
         if line.starts_with("#EXT") {
             let mut rest = line;
             while let Some((before, after)) = rest.split_once("URI=\"") {
@@ -443,7 +883,7 @@ fn rewrite_manifest(text: &str, route: impl Fn(&str) -> Option<String>) -> Optio
             result.push_str(line);
         }
         result.push('\n');
-        if result.len() as u64 > MANIFEST_LIMIT * 2 {
+        if result.len() as u64 > MANIFEST_LIMIT * 6 {
             return None;
         }
     }
@@ -473,5 +913,88 @@ mod tests {
         .unwrap();
         assert_eq!(output.matches("127.0.0.1").count(), 2);
         assert!(rewrite_manifest(&text, |_| None).is_none());
+    }
+
+    #[test]
+    fn rewrites_bom_and_leading_blank_manifest() {
+        let raw = "\u{feff}\r\n\n#EXTM3U\r\n#EXT-X-VERSION:3\r\n#EXTINF:4.0,\r\nseg0.ts\r\n";
+        let out = rewrite_manifest(raw, |value| Some(format!("http://127.0.0.1/{value}"))).unwrap();
+        assert!(out.starts_with("#EXTM3U\n"));
+        assert!(out.contains("http://127.0.0.1/seg0.ts\n"));
+    }
+
+    #[test]
+    fn target_store_evicts_fifo_and_preserves_pinned_entry() {
+        let mut store = TargetStore::new(3);
+        let entry = Url::parse("https://pan.baidu.com/api/streaming?path=/a.mp4").unwrap();
+        let seg0 = Url::parse("https://cdn.baidupcs.com/seg0.ts").unwrap();
+        let seg1 = Url::parse("https://cdn.baidupcs.com/seg1.ts").unwrap();
+        let seg2 = Url::parse("https://cdn.baidupcs.com/seg2.ts").unwrap();
+        let key_entry = store.register(&entry, true).unwrap();
+        let key0 = store.register(&seg0, false).unwrap();
+        let key1 = store.register(&seg1, false).unwrap();
+        assert_eq!(store.register(&seg0, false).unwrap(), key0);
+        let key2 = store.register(&seg2, false).unwrap();
+        assert_eq!(store.get(&key_entry).as_ref(), Some(&entry));
+        assert!(store.get(&key0).is_none());
+        assert_eq!(store.get(&key1).as_ref(), Some(&seg1));
+        assert_eq!(store.get(&key2).as_ref(), Some(&seg2));
+    }
+
+    #[test]
+    fn serves_inline_manifest_head_and_large_playlist_without_evicting_seg0() {
+        let base = Url::parse("https://pan.baidu.com/api/streaming?path=/movie.mp4").unwrap();
+        let mut manifest = String::from("#EXTM3U\n#EXT-X-VERSION:3\n");
+        for idx in 0..2600 {
+            manifest.push_str(&format!(
+                "#EXTINF:4.0,\nhttps://cdn.baidupcs.com/seg_{idx}.ts\n"
+            ));
+        }
+        let (_relay, entry) =
+            Relay::open_headers_with_manifest(&base, vec![], Some(manifest)).unwrap();
+        let http = api::agent(Duration::from_secs(5));
+        let head = http.head(entry.as_str()).call().unwrap();
+        assert_eq!(head.status().as_u16(), 200);
+        let head_len: usize = head
+            .headers()
+            .get("content-length")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let get = http.get(entry.as_str()).call().unwrap();
+        assert_eq!(get.status().as_u16(), 200);
+        let mut body = String::new();
+        get.into_body()
+            .into_reader()
+            .read_to_string(&mut body)
+            .unwrap();
+        assert_eq!(body.len(), head_len);
+        let seg_lines: Vec<&str> = body
+            .lines()
+            .filter(|line| line.starts_with("http://127.0.0.1"))
+            .collect();
+        assert_eq!(seg_lines.len(), 2600);
+        assert_ne!(seg_lines[0], seg_lines[2599]);
+    }
+
+    #[test]
+    fn classifies_binary_ts_on_streaming_path_as_media_and_json_as_error() {
+        let ts_bytes = [0x47u8, 0x40, 0x00, 0x10, 0x00, 0xFF];
+        assert_eq!(
+            classify_prefix(&ts_bytes, "application/octet-stream", "/api/streaming"),
+            PrefixKind::Media
+        );
+        let json_bytes = br#"{"errno":133,"adToken":"abc","ltime":15}"#;
+        assert_eq!(
+            classify_prefix(json_bytes, "application/json", "/api/streaming"),
+            PrefixKind::ErrorPayload
+        );
+        let bom_m3u8 = b"\xEF\xBB\xBF#EXTM3U\n#EXTINF:2,\na.ts\n";
+        assert_eq!(
+            classify_prefix(bom_m3u8, "application/octet-stream", "/api/streaming"),
+            PrefixKind::Manifest
+        );
     }
 }

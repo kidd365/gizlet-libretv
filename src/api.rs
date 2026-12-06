@@ -73,7 +73,7 @@ pub struct Film {
     pub source_name: String,
     pub vod_id: String,
     pub name: String,
-    #[serde(default, rename = "pic", skip_serializing)]
+    #[serde(default, rename = "pic", skip_serializing_if = "Option::is_none")]
     pub poster: Option<String>,
     #[serde(default)]
     pub year: Option<String>,
@@ -138,6 +138,29 @@ pub fn agent(timeout: Duration) -> ureq::Agent {
         .max_redirects(0)
         .http_status_as_error(false)
         .timeout_global(Some(timeout))
+        .build()
+        .into()
+}
+
+pub fn redirect_agent(timeout: Duration, max_redirects: u32) -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .max_redirects(max_redirects)
+        .http_status_as_error(false)
+        .timeout_global(Some(timeout))
+        .build()
+        .into()
+}
+
+pub fn stream_agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .max_redirects(0)
+        .http_status_as_error(false)
+        .timeout_resolve(Some(Duration::from_secs(10)))
+        .timeout_connect(Some(Duration::from_secs(12)))
+        .timeout_send_request(Some(Duration::from_secs(10)))
+        .timeout_recv_response(Some(Duration::from_secs(18)))
+        .timeout_per_read(Some(Duration::from_secs(20)))
+        .timeout_per_write(Some(Duration::from_secs(15)))
         .build()
         .into()
 }

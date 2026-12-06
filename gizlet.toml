@@ -1,6 +1,6 @@
 id = "io.github.kidd365.libretv"
 name = "LibreTV"
-version = "0.2.0"
+version = "0.2.1"
 description = "Browse a live poster wall on launch and stream from your own Baidu Netdisk, Quark Drive, or LibreTV server on Gizlet OS. Sign in by phone QR code with Chinese Pinyin search, auto-next episodes, and 480p/720p/original playback."
 runtime = 1
 color = "#34B6FF"
@@ -42,8 +42,8 @@ actions = { zh-CN = "确认选择，或切换播放与暂停" }
 
 [[controls]]
 button = "b"
-action = "Go back, parent folder, or delete character"
-actions = { zh-CN = "返回上一级，或在输入页删除字符" }
+action = "Go back, parent folder, delete char, or press twice on Discover to exit"
+actions = { zh-CN = "返回上一级 / 删除字符；发现页连按两次退出" }
 
 [[controls]]
 button = "x"
@@ -67,8 +67,8 @@ actions = { zh-CN = "切换到下一个标签页或下一页" }
 
 [[controls]]
 button = "start"
-action = "Open phone LAN companion QR setup"
-actions = { zh-CN = "打开手机扫码配置局域网页面" }
+action = "Open phone LAN QR setup, or toggle playback HUD"
+actions = { zh-CN = "打开手机扫码配置；播放时显示/隐藏控制栏" }
 
 [[packages]]
 target = "aarch64-unknown-linux-gnu"

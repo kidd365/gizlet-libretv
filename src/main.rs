@@ -30,6 +30,10 @@ use std::time::{Duration, Instant};
 
 const SAVE_EVERY: Duration = Duration::from_secs(15);
 const QR_POLL_EVERY: Duration = Duration::from_secs(2);
+const HUD_TIMEOUT: Duration = Duration::from_secs(4);
+const AUTO_NEXT_DELAY: Duration = Duration::from_secs(3);
+const TOAST_TTL: Duration = Duration::from_secs(3);
+const EXIT_ARM_TTL: Duration = Duration::from_millis(2600);
 static EXIT: AtomicBool = AtomicBool::new(false);
 
 fn main() {
@@ -71,6 +75,7 @@ fn main() {
                         url,
                         proxy: None,
                         headers: Vec::new(),
+                        manifest: None,
                     })
                 })
         }
@@ -154,6 +159,15 @@ pub(crate) struct CloudFolder {
     pub label: String,
 }
 
+#[derive(Clone)]
+pub(crate) struct FailedResolve {
+    pub item: CloudItem,
+    pub folder_path: String,
+    pub folder_name: String,
+    pub siblings: Vec<CloudItem>,
+    pub resume_ms: u64,
+}
+
 pub(crate) struct CloudPane {
     pub provider: Provider,
     pub stack: Vec<CloudFolder>,
@@ -165,6 +179,7 @@ pub(crate) struct CloudPane {
     pub loading: bool,
     pub resolving: Option<String>,
     pub error: Option<cloud::Error>,
+    pub last_failed_resolve: Option<FailedResolve>,
 }
 
 impl CloudPane {
@@ -180,6 +195,7 @@ impl CloudPane {
             loading: false,
             resolving: None,
             error: None,
+            last_failed_resolve: None,
         }
     }
 
@@ -193,6 +209,7 @@ impl CloudPane {
         self.loading = false;
         self.resolving = None;
         self.error = None;
+        self.last_failed_resolve = None;
     }
 
     pub(crate) fn can_go_up(&self) -> bool {
@@ -273,7 +290,7 @@ pub(crate) struct QrState {
 pub(crate) struct CompanionState {
     pub server: Companion,
     pub png_path: Option<PathBuf>,
-    pub status: Option<String>,
+    pub messages: Vec<(bool, String)>,
     pub verifying: Vec<Provider>,
 }
 
@@ -326,7 +343,7 @@ enum CloudIntent {
 
 enum CloudOutcome {
     Listing(Result<Listing, cloud::Error>),
-    Stream(Result<Stream, cloud::Error>),
+    Stream(Result<Stream, cloud::Error>, Option<Vec<CloudItem>>),
 }
 
 struct CloudTask {
@@ -389,9 +406,50 @@ pub(crate) struct Active {
     pub source: PlaybackSource,
     pub label: String,
     pub last_saved: Instant,
+    pub hud_visible_until: Option<Instant>,
+    pub hud_was_shown: bool,
+    pub auto_next_at: Option<Instant>,
+    pub last_countdown_sec: Option<u64>,
 }
 
 impl Active {
+    pub(crate) fn hud_shown(&self) -> bool {
+        if self.media.error.is_some() || self.media.ended() {
+            return true;
+        }
+        if self.media.paused
+            || self.media.texture().is_none()
+            || self.media.info.buffering < 100
+            || self.media.seek_failed
+        {
+            return true;
+        }
+        self.hud_visible_until
+            .is_some_and(|until| Instant::now() < until)
+    }
+
+    pub(crate) fn show_hud(&mut self, duration: Duration) {
+        self.hud_visible_until = Some(Instant::now() + duration);
+    }
+
+    pub(crate) fn toggle_hud(&mut self) {
+        if self.hud_shown() && !self.media.paused && self.media.texture().is_some() {
+            self.hud_visible_until = None;
+        } else {
+            self.hud_visible_until = Some(Instant::now() + Duration::from_secs(5));
+        }
+    }
+
+    pub(crate) fn auto_next_remaining_secs(&self) -> Option<u64> {
+        let deadline = self.auto_next_at?;
+        let now = Instant::now();
+        if now >= deadline {
+            Some(0)
+        } else {
+            Some(((deadline - now).as_millis() as u64).div_ceil(1000).clamp(1, 9))
+        }
+    }
+
     pub(crate) fn is_film(&self) -> bool {
         matches!(self.source, PlaybackSource::Film { .. })
     }
@@ -480,6 +538,10 @@ pub(crate) struct App {
     pub(crate) posters: Posters,
     pub(crate) active: Option<Active>,
     pub(crate) notice: Option<(Notice, Option<api::Error>)>,
+    pub(crate) toast: Option<(u64, String, Instant)>,
+    toast_seq: u64,
+    exit_armed_at: Option<Instant>,
+    exit_toast_seq: Option<u64>,
     startup: Option<Startup>,
 }
 
@@ -492,11 +554,14 @@ pub(crate) enum Msg {
     OpenPoster(usize),
     SearchPosterMedia,
     SearchPosterCloud(Provider),
+    SearchQueryInCloud(Provider),
     StartQrLogin(Provider),
     RefreshQr,
     CloudOpen(Provider, usize),
     CloudUp(Provider),
     CloudRefresh(Provider),
+    CloudRetryResolve(Provider),
+    CloudSwitchQualityRetry(Provider),
     CloudNextPage(Provider),
     CloudEditSearch(Provider),
     CloudSignOut(Provider),
@@ -521,6 +586,8 @@ pub(crate) enum Msg {
     Play(usize),
     Pause,
     Skip(i8),
+    ToggleHud,
+    ReplayVideo,
     RetryPlayback,
     RetryWithProxy,
     SwitchQualityRetry,
@@ -599,11 +666,29 @@ impl App {
             posters,
             active: None,
             notice,
+            toast: None,
+            toast_seq: 0,
+            exit_armed_at: None,
+            exit_toast_seq: None,
             startup: start.map(|start| Startup { start, drew: false }),
         };
         app.enqueue_discover_covers(Category::MovieWeekly);
         app.load_discover(Category::MovieWeekly);
         app
+    }
+
+    fn show_toast(&mut self, message: impl Into<String>) {
+        self.toast_seq += 1;
+        self.toast = Some((self.toast_seq, message.into(), Instant::now()));
+    }
+
+    fn disarm_exit(&mut self) {
+        self.exit_armed_at = None;
+        if let Some(seq) = self.exit_toast_seq.take() {
+            if self.toast.as_ref().is_some_and(|(id, _, _)| *id == seq) {
+                self.toast = None;
+            }
+        }
     }
 
     pub(crate) fn current_posters(&self) -> &[PosterItem] {
@@ -749,6 +834,7 @@ impl App {
         let generation = self.cloud_gen[idx];
         self.cloud_panes[idx].loading = true;
         self.cloud_panes[idx].error = None;
+        self.cloud_panes[idx].last_failed_resolve = None;
         if !append {
             self.cloud_panes[idx].search_query = None;
         }
@@ -794,6 +880,7 @@ impl App {
         self.cloud_panes[idx].has_more = false;
         self.cloud_panes[idx].loading = true;
         self.cloud_panes[idx].error = None;
+        self.cloud_panes[idx].last_failed_resolve = None;
         let (sender, receiver) = mpsc::channel();
         let spawn = std::thread::Builder::new()
             .name(format!("libretv-cloud-search-{idx}"))
@@ -848,13 +935,36 @@ impl App {
         let generation = self.cloud_gen[idx];
         self.cloud_panes[idx].resolving = Some(item.name.clone());
         self.cloud_panes[idx].error = None;
+        self.cloud_panes[idx].last_failed_resolve = None;
         let item_for_thread = item.clone();
+        let need_siblings = siblings.is_empty() && !folder_path.is_empty();
+        let folder_for_thread = folder_path.clone();
         let (sender, receiver) = mpsc::channel();
         let spawn = std::thread::Builder::new()
             .name(format!("libretv-cloud-play-{idx}"))
             .spawn(move || {
                 let result = cloud::resolve_stream(provider, &cookie, &item_for_thread, quality);
-                let _ = sender.send(CloudOutcome::Stream(result));
+                let fetched_siblings = if result.is_ok() && need_siblings {
+                    let list_cookie = result
+                        .as_ref()
+                        .ok()
+                        .and_then(|stream| stream.updated_cookie.as_deref())
+                        .unwrap_or(cookie.as_str());
+                    cloud::list_dir(provider, list_cookie, &folder_for_thread, 1, true)
+                        .ok()
+                        .map(|mut listing| {
+                            sort_cloud_items(&mut listing.items);
+                            listing
+                                .items
+                                .into_iter()
+                                .filter(|entry| !entry.is_dir && entry.is_video)
+                                .collect::<Vec<_>>()
+                        })
+                        .filter(|list| !list.is_empty())
+                } else {
+                    None
+                };
+                let _ = sender.send(CloudOutcome::Stream(result, fetched_siblings));
             });
         if spawn.is_ok() {
             self.cloud_tasks[idx] = Some(CloudTask {
@@ -968,11 +1078,12 @@ impl App {
                     siblings,
                     resume_ms,
                 },
-                CloudOutcome::Stream(result),
+                CloudOutcome::Stream(result, fetched_siblings),
             ) => {
                 self.cloud_panes[idx].resolving = None;
                 match result {
                     Ok(stream) => {
+                        self.cloud_panes[idx].last_failed_resolve = None;
                         self.update_cloud_cookie(provider, stream.updated_cookie);
                         let label = format!(
                             "{} · {}",
@@ -983,18 +1094,26 @@ impl App {
                             url: stream.url,
                             proxy: None,
                             headers: stream.headers,
+                            manifest: stream.manifest,
                         };
                         let source = PlaybackSource::Cloud {
                             provider,
                             item,
                             folder_path,
                             folder_name,
-                            siblings,
+                            siblings: fetched_siblings.unwrap_or(siblings),
                         };
                         self.open_media(request, source, label, resume_ms);
                     }
                     Err(error) => {
                         self.cloud_panes[idx].error = Some(error);
+                        self.cloud_panes[idx].last_failed_resolve = Some(FailedResolve {
+                            item,
+                            folder_path,
+                            folder_name,
+                            siblings,
+                            resume_ms,
+                        });
                     }
                 }
             }
@@ -1231,12 +1350,13 @@ impl App {
             self.library.source_manifest.clone(),
             has_baidu,
             has_quark,
+            self.english,
         ) {
             let png_path = self.write_qr_png("companion", &server.qr_png);
             self.companion = Some(CompanionState {
                 server,
                 png_path,
-                status: None,
+                messages: Vec::new(),
                 verifying: Vec::new(),
             });
         }
@@ -1244,17 +1364,24 @@ impl App {
 
     fn close_companion(&mut self) {
         self.companion = None;
-        self.verify_tasks.clear();
     }
 
     fn apply_companion_update(&mut self, update: ConfigUpdate) {
-        let mut notes = Vec::new();
+        let mut notes: Vec<(bool, String)> = Vec::new();
         if let Some(server) = update.server {
             if server.is_empty() {
                 self.library.server.clear();
                 self.session = None;
                 let _ = self.store.set_session(None);
                 self.save();
+                notes.push((
+                    false,
+                    if self.english {
+                        "LibreTV server cleared".to_owned()
+                    } else {
+                        "已清空 LibreTV 服务地址".to_owned()
+                    },
+                ));
             } else if let Ok(origin) = api::server_url(&server) {
                 if origin.as_str() != self.library.server {
                     self.session = None;
@@ -1263,17 +1390,23 @@ impl App {
                 }
                 self.library.server = origin.to_string();
                 self.save();
-                notes.push(if self.english {
-                    "LibreTV server saved".to_owned()
-                } else {
-                    "已保存 LibreTV 服务地址".to_owned()
-                });
+                notes.push((
+                    false,
+                    if self.english {
+                        "LibreTV server saved".to_owned()
+                    } else {
+                        "已保存 LibreTV 服务地址".to_owned()
+                    },
+                ));
             } else {
-                notes.push(if self.english {
-                    "Invalid LibreTV server URL".to_owned()
-                } else {
-                    "LibreTV 服务地址格式无效".to_owned()
-                });
+                notes.push((
+                    true,
+                    if self.english {
+                        "Invalid LibreTV server URL".to_owned()
+                    } else {
+                        "LibreTV 服务地址格式无效".to_owned()
+                    },
+                ));
             }
         }
         if let Some(manifest) = update.source_manifest {
@@ -1286,38 +1419,54 @@ impl App {
                 self.direct_sources.clear();
                 self.save();
                 self.start_media(MediaIntent::LoadManifest, None);
-                notes.push(if self.english {
-                    "Source JSON URL saved".to_owned()
-                } else {
-                    "已保存直连片源地址".to_owned()
-                });
+                notes.push((
+                    false,
+                    if self.english {
+                        "Source JSON URL saved".to_owned()
+                    } else {
+                        "已保存直连片源地址".to_owned()
+                    },
+                ));
             } else {
-                notes.push(if self.english {
-                    "Invalid source JSON URL".to_owned()
-                } else {
-                    "片源 JSON 地址格式无效".to_owned()
-                });
+                notes.push((
+                    true,
+                    if self.english {
+                        "Invalid source JSON URL".to_owned()
+                    } else {
+                        "片源 JSON 地址格式无效".to_owned()
+                    },
+                ));
             }
         }
         if let Some(cookie) = update.baidu_cookie {
             self.spawn_cookie_verify(Provider::Baidu, cookie);
-            notes.push(if self.english {
-                "Verifying Baidu cookie…".to_owned()
-            } else {
-                "正在校验百度网盘 Cookie…".to_owned()
-            });
+            notes.push((
+                false,
+                if self.english {
+                    "Verifying Baidu cookie…".to_owned()
+                } else {
+                    "正在校验百度网盘 Cookie…".to_owned()
+                },
+            ));
         }
         if let Some(cookie) = update.quark_cookie {
             self.spawn_cookie_verify(Provider::Quark, cookie);
-            notes.push(if self.english {
-                "Verifying Quark cookie…".to_owned()
-            } else {
-                "正在校验夸克网盘 Cookie…".to_owned()
-            });
+            notes.push((
+                false,
+                if self.english {
+                    "Verifying Quark cookie…".to_owned()
+                } else {
+                    "正在校验夸克网盘 Cookie…".to_owned()
+                },
+            ));
         }
         if let Some(state) = self.companion.as_mut() {
-            if !notes.is_empty() {
-                state.status = Some(notes.join(" · "));
+            for item in notes {
+                state.messages.push(item);
+            }
+            if state.messages.len() > 4 {
+                let drain = state.messages.len() - 4;
+                state.messages.drain(0..drain);
             }
         }
     }
@@ -1523,34 +1672,46 @@ impl App {
 
     fn submit(&mut self, purpose: Purpose, value: String) -> bool {
         match purpose {
-            Purpose::Server => match api::server_url(&value) {
-                Ok(origin) => {
-                    if origin.as_str() != self.library.server {
-                        self.session = None;
-                        self.connected_sources = None;
-                        let _ = self.store.set_session(None);
-                    }
-                    self.library.server = origin.to_string();
+            Purpose::Server => {
+                let trimmed = value.trim();
+                if trimmed.is_empty() {
+                    self.library.server.clear();
+                    self.session = None;
+                    self.connected_sources = None;
+                    let _ = self.store.set_session(None);
                     self.notice = None;
-                    if self.save() {
-                        let intent = self.retry.take().unwrap_or(MediaIntent::Connect);
-                        match intent {
-                            MediaIntent::Connect => {
-                                self.route = Route::Home;
-                                self.tab = Tab::Settings;
-                            }
-                            MediaIntent::Search(_) => self.route = Route::Results,
-                            MediaIntent::Details(_, _) => self.route = Route::Details,
-                            MediaIntent::LoadManifest => {}
+                    self.save();
+                    return true;
+                }
+                match api::server_url(trimmed) {
+                    Ok(origin) => {
+                        if origin.as_str() != self.library.server {
+                            self.session = None;
+                            self.connected_sources = None;
+                            let _ = self.store.set_session(None);
                         }
-                        self.start_media(intent, None);
+                        self.library.server = origin.to_string();
+                        self.notice = None;
+                        if self.save() {
+                            let intent = self.retry.take().unwrap_or(MediaIntent::Connect);
+                            match intent {
+                                MediaIntent::Connect => {
+                                    self.route = Route::Home;
+                                    self.tab = Tab::Settings;
+                                }
+                                MediaIntent::Search(_) => self.route = Route::Results,
+                                MediaIntent::Details(_, _) => self.route = Route::Details,
+                                MediaIntent::LoadManifest => {}
+                            }
+                            self.start_media(intent, None);
+                        }
+                    }
+                    Err(error) => {
+                        self.set_error(error);
+                        return false;
                     }
                 }
-                Err(error) => {
-                    self.set_error(error);
-                    return false;
-                }
-            },
+            }
             Purpose::Manifest => {
                 let trimmed = value.trim();
                 if trimmed.is_empty() {
@@ -1617,6 +1778,7 @@ impl App {
                         url,
                         proxy: None,
                         headers: Vec::new(),
+                        manifest: None,
                     },
                     PlaybackSource::Direct,
                     label.to_owned(),
@@ -1685,6 +1847,7 @@ impl App {
                 url,
                 proxy,
                 headers: Vec::new(),
+                manifest: None,
             },
             source,
             label,
@@ -1704,12 +1867,17 @@ impl App {
         }
         self.route = Route::Playback;
         self.notice = None;
+        self.disarm_exit();
         self.active = Some(Active {
             media: Playback::open(request.clone(), start_ms),
             request,
             source,
             label,
             last_saved: Instant::now(),
+            hud_visible_until: Some(Instant::now() + HUD_TIMEOUT),
+            hud_was_shown: true,
+            auto_next_at: None,
+            last_countdown_sec: None,
         });
     }
 
@@ -1717,6 +1885,35 @@ impl App {
         let Some(active) = self.active.as_ref() else {
             return;
         };
+        if !with_proxy {
+            if let PlaybackSource::Cloud {
+                provider,
+                item,
+                folder_path,
+                folder_name,
+                siblings,
+            } = &active.source
+            {
+                let provider = *provider;
+                let item = item.clone();
+                let folder_path = folder_path.clone();
+                let folder_name = folder_name.clone();
+                let siblings = siblings.clone();
+                let position_ms = active.media.retry_position();
+                self.active = None;
+                self.route = Route::Home;
+                self.tab = Tab::for_provider(provider);
+                self.resolve_cloud_video(
+                    provider,
+                    item,
+                    folder_path,
+                    folder_name,
+                    siblings,
+                    position_ms,
+                );
+                return;
+            }
+        }
         let mut request = active.request.clone();
         if with_proxy {
             let Ok(server) = api::server_url(&self.library.server) else {
@@ -1734,6 +1931,44 @@ impl App {
             active.request = request.clone();
             active.media = Playback::open(request, start_ms);
             active.last_saved = Instant::now();
+            active.hud_visible_until = Some(Instant::now() + HUD_TIMEOUT);
+            active.hud_was_shown = true;
+            active.auto_next_at = None;
+            active.last_countdown_sec = None;
+        }
+    }
+
+    fn replay_video(&mut self) {
+        let Some(active) = self.active.as_ref() else {
+            return;
+        };
+        if let PlaybackSource::Cloud {
+            provider,
+            item,
+            folder_path,
+            folder_name,
+            siblings,
+        } = &active.source
+        {
+            let provider = *provider;
+            let item = item.clone();
+            let folder_path = folder_path.clone();
+            let folder_name = folder_name.clone();
+            let siblings = siblings.clone();
+            self.active = None;
+            self.route = Route::Home;
+            self.tab = Tab::for_provider(provider);
+            self.resolve_cloud_video(provider, item, folder_path, folder_name, siblings, 0);
+            return;
+        }
+        let request = active.request.clone();
+        if let Some(active) = self.active.as_mut() {
+            active.media = Playback::open(request, 0);
+            active.last_saved = Instant::now();
+            active.hud_visible_until = Some(Instant::now() + HUD_TIMEOUT);
+            active.hud_was_shown = true;
+            active.auto_next_at = None;
+            active.last_countdown_sec = None;
         }
     }
 
@@ -1888,19 +2123,42 @@ impl rayui::App for App {
     }
 
     fn update(&mut self, message: Msg, cx: &mut Cx) {
+        if !matches!(message, Msg::Back) {
+            self.disarm_exit();
+        }
         match message {
             Msg::Back => match self.route {
                 Route::Home => {
                     if self.tab == Tab::Baidu && self.cloud_pane(Provider::Baidu).can_go_up() {
                         self.cloud_up(Provider::Baidu);
+                        self.disarm_exit();
                     } else if self.tab == Tab::Quark
                         && self.cloud_pane(Provider::Quark).can_go_up()
                     {
                         self.cloud_up(Provider::Quark);
+                        self.disarm_exit();
+                    } else if self.tab != Tab::Discover {
+                        self.tab = Tab::Discover;
+                        self.notice = None;
+                        self.disarm_exit();
+                        self.enqueue_discover_covers(self.category);
                     } else {
-                        self.record();
-                        self.active = None;
-                        cx.quit();
+                        let armed = self
+                            .exit_armed_at
+                            .is_some_and(|at| at.elapsed() <= EXIT_ARM_TTL);
+                        if armed {
+                            self.record();
+                            self.active = None;
+                            cx.quit();
+                        } else {
+                            self.exit_armed_at = Some(Instant::now());
+                            self.show_toast(if self.english {
+                                "Press B again to exit LibreTV"
+                            } else {
+                                "再按一次 B 退出 LibreTV"
+                            });
+                            self.exit_toast_seq = Some(self.toast_seq);
+                        }
                     }
                 }
                 Route::PosterDetail => {
@@ -1998,6 +2256,23 @@ impl rayui::App for App {
                     }
                 }
             }
+            Msg::SearchQueryInCloud(provider) => {
+                let query = self.query.trim().to_owned();
+                if self.cloud_accounts.get(provider).is_some() {
+                    self.route = Route::Home;
+                    self.tab = Tab::for_provider(provider);
+                    if query.is_empty() {
+                        self.ensure_cloud_loaded(provider);
+                    } else {
+                        self.search_cloud(provider, query);
+                    }
+                } else {
+                    if !query.is_empty() {
+                        self.pending_cloud_search = Some((provider, query));
+                    }
+                    self.start_qr_login(provider);
+                }
+            }
             Msg::StartQrLogin(provider) => self.start_qr_login(provider),
             Msg::RefreshQr => {
                 if let Some(provider) = self.qr_state.as_ref().map(|state| state.provider) {
@@ -2027,13 +2302,19 @@ impl rayui::App for App {
                     let pane = self.cloud_pane(provider);
                     let folder = pane.current_folder().clone();
                     let siblings = pane.video_siblings();
+                    let resume_ms = self
+                        .library
+                        .cloud_history
+                        .iter()
+                        .find(|entry| entry.provider == provider && entry.item.id == item.id)
+                        .map_or(0, |entry| entry.position_ms);
                     self.resolve_cloud_video(
                         provider,
                         item,
                         folder.id_or_path,
                         folder.label,
                         siblings,
-                        0,
+                        resume_ms,
                     );
                 }
             }
@@ -2045,6 +2326,40 @@ impl rayui::App for App {
                     self.search_cloud(provider, query);
                 } else {
                     self.load_cloud_dir(provider, false);
+                }
+            }
+            Msg::CloudRetryResolve(provider) => {
+                if let Some(failed) = self.cloud_pane_mut(provider).last_failed_resolve.take() {
+                    self.resolve_cloud_video(
+                        provider,
+                        failed.item,
+                        failed.folder_path,
+                        failed.folder_name,
+                        failed.siblings,
+                        failed.resume_ms,
+                    );
+                } else {
+                    self.load_cloud_dir(provider, false);
+                }
+            }
+            Msg::CloudSwitchQualityRetry(provider) => {
+                self.library.quality = self.library.quality.next();
+                self.save();
+                let label = self.library.quality.label(self.english).to_owned();
+                self.show_toast(if self.english {
+                    format!("Switched quality: {label}")
+                } else {
+                    format!("已切换画质：{label}")
+                });
+                if let Some(failed) = self.cloud_pane_mut(provider).last_failed_resolve.take() {
+                    self.resolve_cloud_video(
+                        provider,
+                        failed.item,
+                        failed.folder_path,
+                        failed.folder_name,
+                        failed.siblings,
+                        failed.resume_ms,
+                    );
                 }
             }
             Msg::CloudNextPage(provider) => {
@@ -2173,6 +2488,17 @@ impl rayui::App for App {
                 let watch = self.library.cloud_history.get(index).cloned();
                 if let Some(watch) = watch {
                     let provider = watch.provider;
+                    let existing_siblings = {
+                        let pane = self.cloud_pane(provider);
+                        if pane.loaded
+                            && pane.search_query.is_none()
+                            && pane.current_folder().id_or_path == watch.folder_path
+                        {
+                            pane.video_siblings()
+                        } else {
+                            Vec::new()
+                        }
+                    };
                     self.route = Route::Home;
                     self.tab = Tab::for_provider(provider);
                     self.resolve_cloud_video(
@@ -2180,7 +2506,7 @@ impl rayui::App for App {
                         watch.item,
                         watch.folder_path,
                         watch.folder_name,
-                        Vec::new(),
+                        existing_siblings,
                         watch.position_ms,
                     );
                 }
@@ -2189,14 +2515,22 @@ impl rayui::App for App {
             Msg::Pause => {
                 if let Some(active) = self.active.as_mut() {
                     active.media.toggle();
+                    active.show_hud(HUD_TIMEOUT);
                 }
                 self.record();
             }
             Msg::Skip(direction) => {
                 if let Some(active) = self.active.as_mut() {
                     active.media.skip(i64::from(direction) * 10_000);
+                    active.show_hud(HUD_TIMEOUT);
                 }
             }
+            Msg::ToggleHud => {
+                if let Some(active) = self.active.as_mut() {
+                    active.toggle_hud();
+                }
+            }
+            Msg::ReplayVideo => self.replay_video(),
             Msg::RetryPlayback => self.retry_playback(false),
             Msg::RetryWithProxy => self.retry_playback(true),
             Msg::SwitchQualityRetry => self.switch_quality_retry(),
@@ -2273,9 +2607,14 @@ impl rayui::App for App {
             if let Some(task) = self.cloud_tasks[idx].as_ref() {
                 let done = match task.receiver.try_recv() {
                     Ok(outcome) => Some(outcome),
-                    Err(mpsc::TryRecvError::Disconnected) => {
-                        Some(CloudOutcome::Listing(Err(cloud::Error::Network)))
-                    }
+                    Err(mpsc::TryRecvError::Disconnected) => match task.intent {
+                        CloudIntent::Resolve { .. } => {
+                            Some(CloudOutcome::Stream(Err(cloud::Error::Network), None))
+                        }
+                        CloudIntent::List { .. } | CloudIntent::Search => {
+                            Some(CloudOutcome::Listing(Err(cloud::Error::Network)))
+                        }
+                    },
                     Err(mpsc::TryRecvError::Empty) => None,
                 };
                 if let Some(outcome) = done {
@@ -2338,49 +2677,106 @@ impl rayui::App for App {
             self.verify_tasks = pending;
             for (provider, result) in completed {
                 let label = provider.label(self.english);
-                let message = match result {
+                let (is_error, message) = match result {
                     Ok(account) => {
                         let username = account.username.clone();
                         self.cloud_accounts.set(provider, Some(account));
                         self.save_cloud_accounts();
                         let english = self.english;
                         self.cloud_pane_mut(provider).reset(english);
-                        if self.english {
-                            format!("{label} connected ({username})")
-                        } else {
-                            format!("已连接 {label}（{username}）")
+                        if self.route == Route::Home && self.tab == Tab::for_provider(provider) {
+                            self.ensure_cloud_loaded(provider);
                         }
+                        (
+                            false,
+                            if self.english {
+                                format!("{label} connected ({username})")
+                            } else {
+                                format!("已连接 {label}（{username}）")
+                            },
+                        )
                     }
-                    Err(_) => {
+                    Err(_) => (
+                        true,
                         if self.english {
                             format!("{label} cookie invalid or expired")
                         } else {
                             format!("{label} Cookie 无效或已过期")
-                        }
-                    }
+                        },
+                    ),
                 };
+                self.show_toast(message.clone());
                 if let Some(state) = self.companion.as_mut() {
                     state.verifying.retain(|item| *item != provider);
-                    state.status = Some(message);
+                    state.messages.push((is_error, message));
+                    if state.messages.len() > 4 {
+                        let drain = state.messages.len() - 4;
+                        state.messages.drain(0..drain);
+                    }
                 }
                 changed = true;
             }
         }
 
         // Active video playback tick & resume persistence
+        let mut trigger_auto_next = false;
+        let mut should_record = false;
         if let Some(active) = self.active.as_mut() {
             let ended = active.media.ended();
             changed |= active.media.tick();
-            if (!ended && active.media.ended())
-                || (active.media.can_persist()
-                    && !active.media.paused
-                    && !active.media.ended()
-                    && active.media.error.is_none()
-                    && active.last_saved.elapsed() >= SAVE_EVERY)
+            if !ended && active.media.ended() {
+                should_record = true;
+                if active.has_next(self.detail.as_ref()) {
+                    active.auto_next_at = Some(Instant::now() + AUTO_NEXT_DELAY);
+                    active.last_countdown_sec = Some(AUTO_NEXT_DELAY.as_secs());
+                }
+                changed = true;
+            } else if active.media.can_persist()
+                && !active.media.paused
+                && !active.media.ended()
+                && active.media.error.is_none()
+                && active.last_saved.elapsed() >= SAVE_EVERY
             {
-                self.record();
+                should_record = true;
                 changed = true;
             }
+            if let Some(rem) = active.auto_next_remaining_secs() {
+                if rem == 0 {
+                    active.auto_next_at = None;
+                    active.last_countdown_sec = None;
+                    trigger_auto_next = true;
+                    changed = true;
+                } else if active.last_countdown_sec != Some(rem) {
+                    active.last_countdown_sec = Some(rem);
+                    changed = true;
+                }
+            }
+            let shown = active.hud_shown();
+            if shown != active.hud_was_shown {
+                active.hud_was_shown = shown;
+                changed = true;
+            }
+        }
+        if should_record {
+            self.record();
+        }
+        if trigger_auto_next {
+            self.play_next_video();
+        }
+        if self
+            .toast
+            .as_ref()
+            .is_some_and(|(_, _, shown)| shown.elapsed() >= TOAST_TTL)
+        {
+            self.toast = None;
+            changed = true;
+        }
+        if self
+            .exit_armed_at
+            .is_some_and(|at| at.elapsed() > EXIT_ARM_TTL)
+        {
+            self.exit_armed_at = None;
+            self.exit_toast_seq = None;
         }
         changed
     }

@@ -8,15 +8,26 @@ pub struct Dictionary(HashMap<String, Vec<char>>);
 
 impl Dictionary {
     pub fn load() -> io::Result<Self> {
-        let directory = std::env::var_os("GIZLET_APP_DIR")
-            .map(PathBuf::from)
-            .or_else(|| {
-                std::env::current_exe()
-                    .ok()
-                    .and_then(|path| path.parent().map(ToOwned::to_owned))
-            })
+        let mut candidates = Vec::new();
+        if let Some(app_dir) = std::env::var_os("GIZLET_APP_DIR") {
+            candidates.push(PathBuf::from(app_dir).join("pinyin.tsv"));
+        }
+        if let Some(exe_dir) = std::env::current_exe()
+            .ok()
+            .and_then(|path| path.parent().map(ToOwned::to_owned))
+        {
+            candidates.push(exe_dir.join("pinyin.tsv"));
+            if let Some(parent) = exe_dir.parent() {
+                candidates.push(parent.join("pinyin.tsv"));
+            }
+        }
+        candidates.push(PathBuf::from("assets/pinyin.tsv"));
+        candidates.push(PathBuf::from("pinyin.tsv"));
+        let path = candidates
+            .into_iter()
+            .find(|candidate| candidate.is_file())
             .ok_or(io::ErrorKind::NotFound)?;
-        let file = std::fs::File::open(directory.join("pinyin.tsv"))?;
+        let file = std::fs::File::open(path)?;
         let mut syllables = HashMap::new();
         let reader = BufReader::new(file.take(320 * 1024));
         for line in reader.lines().take(600) {

@@ -119,6 +119,7 @@ pub fn fetch_category(
     server: Option<(&Url, Option<&Session>)>,
 ) -> Result<Vec<PosterItem>, api::Error> {
     let http = api::agent(Duration::from_secs(10));
+    let public_http = api::redirect_agent(Duration::from_secs(10), 5);
 
     if let Some((origin, session)) = server {
         if let Ok(items) = fetch_via_libretv(&http, origin, session, category) {
@@ -129,14 +130,14 @@ pub fn fetch_category(
     }
 
     for base in [SIXTY_PRIMARY, SIXTY_FALLBACK] {
-        if let Ok(items) = fetch_via_sixty(&http, base, category) {
+        if let Ok(items) = fetch_via_sixty(&public_http, base, category) {
             if !items.is_empty() {
                 return Ok(items);
             }
         }
     }
 
-    let items = fetch_via_douban(&http, category)?;
+    let items = fetch_via_douban(&public_http, category)?;
     if items.is_empty() {
         return Err(api::Error::InvalidResponse);
     }
@@ -389,7 +390,7 @@ fn compact_subtitle(raw: &str) -> String {
 
 pub fn fetch_direct_sources(manifest_url: &str) -> Result<Vec<Source>, api::Error> {
     let url = api::http_url(manifest_url).ok_or(api::Error::InvalidServer)?;
-    let http = api::agent(Duration::from_secs(12));
+    let http = api::redirect_agent(Duration::from_secs(12), 5);
     let response = http
         .get(url.as_str())
         .header("User-Agent", DOUBAN_UA)
@@ -482,7 +483,7 @@ pub fn search_direct_sources(sources: &[Source], query: &str) -> Result<Search, 
     if sources.is_empty() {
         return Err(api::Error::EmptySources);
     }
-    let http = api::agent(Duration::from_secs(7));
+    let http = api::redirect_agent(Duration::from_secs(7), 5);
     let mut list = Vec::new();
     let mut failures = Vec::new();
 
@@ -545,7 +546,7 @@ pub fn detail_direct_source(film: &Film, source: &Source) -> Result<Detail, api:
     url.query_pairs_mut()
         .append_pair("ac", "detail")
         .append_pair("ids", &film.vod_id);
-    let http = api::agent(Duration::from_secs(10));
+    let http = api::redirect_agent(Duration::from_secs(10), 5);
     let response = http
         .get(url.as_str())
         .header("User-Agent", DOUBAN_UA)

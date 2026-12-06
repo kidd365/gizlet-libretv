@@ -14,15 +14,15 @@ struct Player {
     bus: gst::Bus,
     sink: gst_app::AppSink,
     info: Info,
-    failure: Option<&'static str>,
+    failure: Option<String>,
     pending_preroll: bool,
     wants_playback: bool,
     last_query: Option<Instant>,
 }
 
 impl Player {
-    fn open(uri: &str) -> Result<Self, &'static str> {
-        gst::init().map_err(|_| "gst-init")?;
+    fn open(uri: &str) -> Result<Self, String> {
+        gst::init().map_err(|err| format!("gst-init|{err}"))?;
         let caps = gst::Caps::builder("video/x-raw")
             .field("format", "RGBA")
             .field("width", gst::IntRange::new(1, 960))
@@ -38,7 +38,7 @@ impl Player {
             .build();
         let pipeline = gst::ElementFactory::make("playbin3")
             .build()
-            .map_err(|_| "gst-playbin")?;
+            .map_err(|err| format!("gst-playbin|{err}"))?;
         pipeline.set_property("uri", uri);
         pipeline.set_property("video-sink", &sink);
         pipeline.set_property_from_str("flags", "soft-volume+audio+video+buffering");
@@ -52,7 +52,7 @@ impl Player {
             };
             let audio = gst::ElementFactory::make(name)
                 .build()
-                .map_err(|_| "gst-audio")?;
+                .map_err(|err| format!("gst-audio|{name}: {err}"))?;
             audio.set_property("sync", true);
             pipeline.set_property("audio-sink", &audio);
         }
@@ -86,7 +86,9 @@ impl Player {
             }
             None
         });
-        let bus = pipeline.bus().ok_or("gst-playbin")?;
+        let bus = pipeline
+            .bus()
+            .ok_or_else(|| "gst-playbin|missing pipeline bus".to_owned())?;
         let mut player = Self {
             pipeline,
             bus,
@@ -99,7 +101,10 @@ impl Player {
         };
         if player.pipeline.set_state(gst::State::Playing).is_err() {
             player.poll();
-            return Err(player.failure.unwrap_or("gst-start"));
+            return Err(player
+                .failure
+                .clone()
+                .unwrap_or_else(|| "gst-start|pipeline failed to start".to_owned()));
         }
         Ok(player)
     }
@@ -110,19 +115,44 @@ impl Player {
             use gst::MessageView;
             match message.view() {
                 MessageView::Error(error) => {
-                    let error = error.error();
-                    self.failure = Some(if error.matches(gst::ResourceError::NotAuthorized) {
+                    let gerr = error.error();
+                    let category = if gerr.matches(gst::ResourceError::NotAuthorized) {
                         "session"
-                    } else if error.matches(gst::ResourceError::OpenRead)
-                        || error.matches(gst::ResourceError::Read)
-                        || error.matches(gst::ResourceError::NotFound)
+                    } else if gerr.matches(gst::ResourceError::OpenRead)
+                        || gerr.matches(gst::ResourceError::Read)
+                        || gerr.matches(gst::ResourceError::NotFound)
                     {
                         "network"
-                    } else if error.matches(gst::StreamError::CodecNotFound) {
+                    } else if gerr.matches(gst::StreamError::CodecNotFound) {
                         "codec"
                     } else {
                         "gst-stream"
-                    });
+                    };
+                    let src_name = error
+                        .src()
+                        .map(|src| src.name().to_string())
+                        .unwrap_or_default();
+                    let msg_text = gerr.message().to_owned();
+                    let debug_text = error
+                        .debug()
+                        .map(|debug| debug.to_string())
+                        .unwrap_or_default();
+                    if std::env::var_os("LIBRETV_TRACE").is_some() {
+                        eprintln!(
+                            "libretv gst-error category={category} src={src_name} msg={msg_text} debug={debug_text}"
+                        );
+                    }
+                    let summary = if src_name.is_empty() {
+                        msg_text
+                    } else {
+                        format!("{src_name}: {msg_text}")
+                    };
+                    let compact: String = summary
+                        .chars()
+                        .filter(|character| !character.is_control())
+                        .take(200)
+                        .collect();
+                    self.failure = Some(format!("{category}|{compact}"));
                     self.info.flags |= FAILED;
                 }
                 MessageView::Eos(_) => self.info.flags |= ENDED,
@@ -271,7 +301,10 @@ fn message(output: *mut c_char, capacity: usize, value: &str) {
     if capacity == 0 || output.is_null() {
         return;
     }
-    let size = value.len().min(capacity - 1);
+    let mut size = value.len().min(capacity - 1);
+    while size > 0 && !value.is_char_boundary(size) {
+        size -= 1;
+    }
     unsafe {
         ptr::copy_nonoverlapping(value.as_ptr(), output.cast::<u8>(), size);
         *output.add(size) = 0;
@@ -291,12 +324,12 @@ unsafe extern "C" fn libretv_media_open(
 ) -> *mut c_void {
     let result = CStr::from_ptr(uri)
         .to_str()
-        .map_err(|_| "gst-uri")
+        .map_err(|_| "gst-uri|invalid utf-8 uri".to_owned())
         .and_then(Player::open);
     match result {
         Ok(player) => Box::into_raw(Box::new(player)).cast(),
         Err(value) => {
-            message(error, capacity, value);
+            message(error, capacity, &value);
             ptr::null_mut()
         }
     }
@@ -312,7 +345,7 @@ unsafe extern "C" fn libretv_media_poll(
     let player = &mut *handle.cast::<Player>();
     player.poll();
     info.write(player.info);
-    if let Some(failure) = player.failure {
+    if let Some(failure) = player.failure.as_deref() {
         message(error, capacity, failure);
     }
 }

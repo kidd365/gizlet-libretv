@@ -180,11 +180,21 @@ fn fetch_and_store(
 }
 
 fn push_candidates(out: &mut Vec<String>, url: &str) {
-    if !url.trim().is_empty() {
-        if url.ends_with(".webp") {
-            out.push(format!("{}.jpg", &url[..url.len() - 5]));
+    let trimmed = url.trim();
+    if !trimmed.is_empty() {
+        if let Ok(mut parsed) = Url::parse(trimmed) {
+            let path = parsed.path().to_owned();
+            if path.len() > 5 && path[path.len() - 5..].eq_ignore_ascii_case(".webp") {
+                let jpg_path = format!("{}.jpg", &path[..path.len() - 5]);
+                parsed.set_path(&jpg_path);
+                out.push(parsed.to_string());
+            }
+        } else if trimmed.len() > 5
+            && trimmed[trimmed.len() - 5..].eq_ignore_ascii_case(".webp")
+        {
+            out.push(format!("{}.jpg", &trimmed[..trimmed.len() - 5]));
         }
-        out.push(url.to_owned());
+        out.push(trimmed.to_owned());
     }
 }
 
@@ -193,30 +203,53 @@ fn download(
     url: &Url,
     extra_headers: &[(String, String)],
 ) -> Option<image::DynamicImage> {
-    let mut request = http
-        .get(url.as_str())
-        .header("Accept", "image/jpeg, image/png, */*;q=0.1")
-        .header("Accept-Encoding", "identity");
     let has_ua = extra_headers
         .iter()
         .any(|(name, _)| name.eq_ignore_ascii_case("user-agent"));
-    if !has_ua {
-        request = request.header("User-Agent", BROWSER_UA);
-    }
     let has_referer = extra_headers
         .iter()
         .any(|(name, _)| name.eq_ignore_ascii_case("referer"));
-    if !has_referer {
-        if let Some(host) = url.host_str() {
-            if host.ends_with("doubanio.com") || host.ends_with("douban.com") {
-                request = request.header("Referer", "https://movie.douban.com/");
+    let mut current = url.clone();
+    let mut incoming = None;
+    for _ in 0..6 {
+        let mut request = http
+            .get(current.as_str())
+            .header("Accept", "image/jpeg, image/png, */*;q=0.1")
+            .header("Accept-Encoding", "identity");
+        if !has_ua {
+            request = request.header("User-Agent", BROWSER_UA);
+        }
+        if !has_referer {
+            if let Some(host) = current.host_str() {
+                if host.ends_with("doubanio.com") || host.ends_with("douban.com") {
+                    request = request.header("Referer", "https://movie.douban.com/");
+                }
             }
         }
+        for (name, value) in extra_headers {
+            if name.eq_ignore_ascii_case("cookie")
+                && !crate::relay::cookie_allowed_for(url, &current)
+            {
+                continue;
+            }
+            request = request.header(name, value);
+        }
+        let response = request.call().ok()?;
+        let status = response.status().as_u16();
+        if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            let next = response
+                .headers()
+                .get("location")
+                .and_then(|value| value.to_str().ok())
+                .and_then(|loc| current.join(loc).ok())
+                .and_then(|next| api::http_url(next.as_str()))?;
+            current = next;
+            continue;
+        }
+        incoming = Some(response);
+        break;
     }
-    for (name, value) in extra_headers {
-        request = request.header(name, value);
-    }
-    let response = request.call().ok()?;
+    let response = incoming?;
     if !response.status().is_success() {
         return None;
     }

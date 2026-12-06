@@ -36,6 +36,26 @@ fn error_code(code: &str) -> Error {
     }
 }
 
+fn parse_error_report(raw: &str) -> (Error, Option<String>) {
+    let (code, detail) = match raw.split_once('|') {
+        Some((code, detail)) => (code.trim(), Some(detail.trim())),
+        None => (raw.trim(), None),
+    };
+    let detail = detail
+        .filter(|text| !text.is_empty())
+        .map(|text| api::display_text(text, 160));
+    (error_code(code), detail)
+}
+
+fn combine_details(relay: Option<String>, gst: Option<String>) -> Option<String> {
+    match (relay, gst) {
+        (Some(relay), Some(gst)) => Some(api::display_text(&format!("{relay} | {gst}"), 180)),
+        (Some(relay), None) => Some(relay),
+        (None, Some(gst)) => Some(gst),
+        (None, None) => None,
+    }
+}
+
 struct Media {
     open: abi::Open,
     poll: abi::Poll,
@@ -61,18 +81,25 @@ impl Media {
             std::env::consts::DLL_PREFIX,
             std::env::consts::DLL_SUFFIX
         );
-        let directory = std::env::var_os("GIZLET_APP_DIR")
-            .map(|path| PathBuf::from(path).join("lib"))
-            .or_else(|| {
-                std::env::current_exe()
-                    .ok()
-                    .and_then(|path| path.parent().map(ToOwned::to_owned))
-            })
-            .ok_or(Error::MissingPlugin)?;
-        let path = directory.join(filename);
-        if !path.is_file() {
-            return Err(Error::MissingPlugin);
+        let mut candidates = Vec::new();
+        if let Some(app_dir) = std::env::var_os("GIZLET_APP_DIR") {
+            let base = PathBuf::from(app_dir);
+            candidates.push(base.join("lib").join(&filename));
+            candidates.push(base.join(&filename));
         }
+        if let Some(exe_dir) = std::env::current_exe()
+            .ok()
+            .and_then(|path| path.parent().map(ToOwned::to_owned))
+        {
+            candidates.push(exe_dir.join(&filename));
+            if let Some(parent) = exe_dir.parent() {
+                candidates.push(parent.join("lib").join(&filename));
+            }
+        }
+        let path = candidates
+            .into_iter()
+            .find(|candidate| candidate.is_file())
+            .ok_or(Error::MissingPlugin)?;
         unsafe {
             let library = Library::new(path).map_err(|_| Error::Runtime)?;
             let version = symbol::<abi::Version>(&library, b"libretv_media_version")?;
@@ -104,6 +131,7 @@ pub struct Request {
     pub url: Url,
     pub proxy: Option<(Url, Session)>,
     pub headers: Vec<(String, String)>,
+    pub manifest: Option<String>,
 }
 
 struct Native {
@@ -115,28 +143,34 @@ struct Native {
 unsafe impl Send for Native {}
 
 impl Native {
-    fn open(request: Request) -> Result<Self, Error> {
-        let media = Media::get()?;
+    fn open(request: Request) -> Result<Self, (Error, Option<String>)> {
+        let media = Media::get().map_err(|err| (err, None))?;
         let (relay, uri) = if let Some((server, session)) = request.proxy {
             let (relay, uri) = Relay::open(server, session, &request.url).map_err(|error| {
                 if error == api::Error::LoginRequired {
-                    Error::Session
+                    (Error::Session, Some("LibreTV session required".into()))
                 } else {
-                    Error::Connection
+                    (Error::Connection, Some("Failed to start local relay".into()))
                 }
             })?;
             (Some(relay), uri)
-        } else if !request.headers.is_empty() {
+        } else if !request.headers.is_empty() || request.manifest.is_some() {
             let (relay, uri) =
-                Relay::open_headers(&request.url, request.headers).map_err(|_| Error::Connection)?;
+                Relay::open_headers_with_manifest(&request.url, request.headers, request.manifest)
+                    .map_err(|_| (Error::Connection, Some("Failed to start local relay".into())))?;
             (Some(relay), uri)
         } else {
             (None, request.url)
         };
-        let uri = CString::new(uri.as_str()).map_err(|_| Error::Format)?;
-        let mut code = [0 as c_char; 96];
+        let uri = CString::new(uri.as_str())
+            .map_err(|_| (Error::Format, Some("Invalid playback URI".into())))?;
+        let mut code = [0 as c_char; 256];
         let handle = unsafe { (media.open)(uri.as_ptr(), code.as_mut_ptr(), code.len()) };
-        let handle = NonNull::new(handle).ok_or_else(|| error_code(&read_code(&code)))?;
+        let handle = NonNull::new(handle).ok_or_else(|| {
+            let (err, gst_detail) = parse_error_report(&read_code(&code));
+            let relay_detail = relay.as_ref().and_then(Relay::last_error);
+            (err, combine_details(relay_detail, gst_detail))
+        })?;
         Ok(Self {
             media,
             handle,
@@ -148,10 +182,18 @@ impl Native {
         unsafe { (self.media.control)(self.handle.as_ptr(), command, time) }
     }
 
-    fn poll(&mut self, info: &mut Info) -> Option<Error> {
-        let mut code = [0 as c_char; 96];
+    fn poll(&mut self, info: &mut Info) -> Option<(Error, Option<String>)> {
+        let mut code = [0 as c_char; 256];
         unsafe { (self.media.poll)(self.handle.as_ptr(), info, code.as_mut_ptr(), code.len()) };
-        (info.flags & abi::FAILED != 0).then(|| error_code(&read_code(&code)))
+        (info.flags & abi::FAILED != 0).then(|| {
+            let (err, gst_detail) = parse_error_report(&read_code(&code));
+            let relay_detail = self.relay_error();
+            (err, combine_details(relay_detail, gst_detail))
+        })
+    }
+
+    fn relay_error(&self) -> Option<String> {
+        self.relay.as_ref().and_then(Relay::last_error)
     }
 
     fn next(&mut self, callback: abi::Deliver, context: *mut c_void) -> bool {
@@ -307,13 +349,14 @@ unsafe extern "C" fn upload(context: *mut c_void, frame: *const Frame) {
 }
 
 pub struct Playback {
-    opening: Option<Receiver<Result<Native, Error>>>,
+    opening: Option<Receiver<Result<Native, (Error, Option<String>)>>>,
     native: Option<Native>,
     surface: Surface,
     hold: PowerHold,
     pub info: Info,
     pub paused: bool,
     pub error: Option<Error>,
+    pub error_detail: Option<String>,
     pub seek_failed: bool,
     elapsed: Instant,
     pending_resume: Option<u64>,
@@ -341,6 +384,7 @@ impl Playback {
             info: Info::default(),
             paused: false,
             error: spawned.is_err().then_some(Error::Runtime),
+            error_detail: None,
             seek_failed: false,
             elapsed: now,
             pending_resume: (resume_ms >= 1000).then_some(resume_ms),
@@ -357,7 +401,7 @@ impl Playback {
         if let Some(receiver) = self.opening.as_ref() {
             let result = match receiver.try_recv() {
                 Ok(result) => Some(result),
-                Err(mpsc::TryRecvError::Disconnected) => Some(Err(Error::Runtime)),
+                Err(mpsc::TryRecvError::Disconnected) => Some(Err((Error::Runtime, None))),
                 Err(mpsc::TryRecvError::Empty) => None,
             };
             if let Some(result) = result {
@@ -369,13 +413,19 @@ impl Playback {
                         }
                         self.native = Some(native);
                     }
-                    Err(error) => self.error = Some(error),
+                    Err((error, detail)) => {
+                        self.error = Some(error);
+                        self.error_detail = detail;
+                    }
                 }
             }
         }
         let mut drew_frame = false;
         if let Some(native) = self.native.as_mut().filter(|_| self.error.is_none()) {
-            self.error = native.poll(&mut self.info);
+            if let Some((error, detail)) = native.poll(&mut self.info) {
+                self.error = Some(error);
+                self.error_detail = detail;
+            }
             if self.error.is_none() {
                 let was_uploaded = self.surface.frames.uploaded;
                 native.next(upload, (&mut self.surface as *mut Surface).cast());
@@ -431,16 +481,22 @@ impl Playback {
         }
         if !self.ended()
             && self.error.is_none()
-            && ((!self.decoder_ready && self.elapsed.elapsed() >= Duration::from_secs(22))
+            && ((!self.decoder_ready && self.elapsed.elapsed() >= Duration::from_secs(30))
                 || (!self.paused
                     && self.decoder_ready
-                    && self.last_motion.elapsed() >= Duration::from_secs(22)))
+                    && self.last_motion.elapsed() >= Duration::from_secs(24)))
         {
             self.error = Some(Error::Timeout);
+            if self.error_detail.is_none() {
+                self.error_detail = self.native.as_ref().and_then(Native::relay_error);
+            }
         }
         if let Some(error) = self.error {
             if previous.1 != self.error {
-                trace(format_args!("playback-error={error:?}"));
+                trace(format_args!(
+                    "playback-error={error:?} detail={}",
+                    self.error_detail.as_deref().unwrap_or("-")
+                ));
             }
             self.opening = None;
             self.close_async();
@@ -631,14 +687,22 @@ struct Stats {
 pub fn smoke(request: Request) -> Result<(), Error> {
     const SEEK_TARGET_MS: u64 = 6000;
     let started = Instant::now();
-    let mut native = Native::open(request)?;
+    let mut native = Native::open(request).map_err(|(err, detail)| {
+        if let Some(detail) = detail {
+            trace(format_args!("smoke-open-error={detail}"));
+        }
+        err
+    })?;
     let mut info = Info::default();
     let mut stats = Stats::default();
     let mut seek_started: Option<Instant> = None;
     let mut first_frame_ms = None;
     let mut seek_frame = None;
     while started.elapsed() < Duration::from_secs(24) {
-        if let Some(error) = native.poll(&mut info) {
+        if let Some((error, detail)) = native.poll(&mut info) {
+            if let Some(detail) = detail {
+                trace(format_args!("smoke-poll-error={detail}"));
+            }
             return Err(error);
         }
         let previous_frames = stats.frames;

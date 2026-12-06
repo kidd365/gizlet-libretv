@@ -52,7 +52,8 @@ pub(super) fn view(app: &App) -> Element<Msg> {
             Tab::Quark if app.cloud_pane(Provider::Quark).can_go_up() => {
                 tr(english, "返回上级", "Up")
             }
-            _ => tr(english, "退出", "Exit"),
+            Tab::Discover => tr(english, "退出", "Exit"),
+            _ => tr(english, "回发现", "Discover"),
         };
         let home_ready = match app.tab {
             Tab::Discover => !app.current_posters().is_empty(),
@@ -67,6 +68,7 @@ pub(super) fn view(app: &App) -> Element<Msg> {
                 Msg::Tab(Tab::from_index(index))
             })
             .body(body)
+            .overlay(toast_overlay(app))
             .on_back_hint(Msg::Back, back_hint)
             .into();
     }
@@ -89,25 +91,35 @@ pub(super) fn view(app: &App) -> Element<Msg> {
     page(title)
         .key(app.route)
         .body(body)
+        .overlay(toast_overlay(app))
         .on_back_hint(Msg::Back, tr(english, "返回", "Back"))
         .into()
 }
 
+fn toast_overlay(app: &App) -> Option<Element<Msg>> {
+    app.toast
+        .as_ref()
+        .map(|(id, message, _)| toast(message.clone(), ("toast", *id)))
+}
+
 fn discover(app: &App) -> Element<Msg> {
     let english = app.english;
+    let search_hint = tr(english, "搜片", "Search");
     let mut bar_items: Vec<Element<Msg>> = Category::ALL
         .iter()
         .map(|&category| {
             chip(category.label(english), category == app.category)
                 .key(("cat", category as u8))
                 .on_press(Msg::SelectCategory(category))
+                .on_secondary(Msg::Edit(Purpose::Search), search_hint)
         })
         .collect();
     bar_items.push(spacer().fill_width());
     bar_items.push(
-        button(tr(english, "搜片", "Search"))
+        button(search_hint)
             .button_style(ButtonStyle::Tonal)
-            .on_press(Msg::Edit(Purpose::Search)),
+            .on_press(Msg::Edit(Purpose::Search))
+            .on_secondary(Msg::Edit(Purpose::Search), search_hint),
     );
     let bar = row(bar_items).gap(8.0).align(Align::Center).fill_width();
 
@@ -145,15 +157,18 @@ fn discover(app: &App) -> Element<Msg> {
                 .child(
                     row([
                         primary(tr(english, "重新加载", "Retry"), Msg::RefreshDiscover)
+                            .on_secondary(Msg::Edit(Purpose::Search), search_hint)
                             .autofocus(),
                         button(tr(english, "打开百度网盘", "Baidu Netdisk"))
                             .button_style(ButtonStyle::Tonal)
                             .fill_width()
-                            .on_press(Msg::Tab(Tab::Baidu)),
+                            .on_press(Msg::Tab(Tab::Baidu))
+                            .on_secondary(Msg::Edit(Purpose::Search), search_hint),
                         button(tr(english, "打开夸克网盘", "Quark Drive"))
                             .button_style(ButtonStyle::Tonal)
                             .fill_width()
-                            .on_press(Msg::Tab(Tab::Quark)),
+                            .on_press(Msg::Tab(Tab::Quark))
+                            .on_secondary(Msg::Edit(Purpose::Search), search_hint),
                     ])
                     .gap(10.0)
                     .fill_width(),
@@ -174,7 +189,8 @@ fn discover(app: &App) -> Element<Msg> {
                 let mut card_tile = tile(short(&item.title, 18), accent_color(&item.title))
                     .key(("discover", app.category as u8, index))
                     .height(Size::Fixed(295.0))
-                    .on_press_hint(Msg::OpenPoster(index), tr(english, "查看详情", "Details"));
+                    .on_press_hint(Msg::OpenPoster(index), tr(english, "查看详情", "Details"))
+                    .on_secondary(Msg::Edit(Purpose::Search), search_hint);
                 if !item.subtitle.is_empty() {
                     card_tile = card_tile.detail(short(&item.subtitle, 16));
                 }
@@ -197,8 +213,7 @@ fn discover(app: &App) -> Element<Msg> {
         );
     }
 
-    body.on_secondary(Msg::Edit(Purpose::Search), tr(english, "搜片", "Search"))
-        .on_tertiary(Msg::RefreshDiscover, tr(english, "刷新", "Refresh"))
+    body.on_tertiary(Msg::RefreshDiscover, tr(english, "刷新", "Refresh"))
         .on_menu(Msg::OpenCompanion, tr(english, "手机配置", "Phone setup"))
 }
 
@@ -311,19 +326,26 @@ fn poster_detail(app: &App) -> Element<Msg> {
 
 fn cloud_tab(app: &App, provider: Provider) -> Element<Msg> {
     let english = app.english;
+    let search_hint = tr(english, "盘内搜索", "Search");
     let Some(account) = app.cloud_accounts.get(provider) else {
         return cloud_onboarding(provider, english);
     };
     let pane = app.cloud_pane(provider);
+    let header_title = short(
+        &format!("{}  ·  {}", account.username, pane.breadcrumb(english)),
+        36,
+    );
+    let quality_badge = match (app.library.quality, english) {
+        (cloud::Quality::Smooth480, false) => "480p 流畅",
+        (cloud::Quality::Smooth480, true) => "480p",
+        (cloud::Quality::Hd720, false) => "720p 高清",
+        (cloud::Quality::Hd720, true) => "720p",
+        (cloud::Quality::Original, false) => "原画直连",
+        (cloud::Quality::Original, true) => "Original",
+    };
     let header = row([
-        text(format!(
-            "{}  ·  {}",
-            account.username,
-            pane.breadcrumb(english)
-        ))
-        .style(Type::BodyStrong)
-        .fill_width(),
-        quiet(app.library.quality.label(english)),
+        text(header_title).style(Type::BodyStrong).fill_width(),
+        quiet(quality_badge),
     ])
     .gap(12.0)
     .align(Align::Center)
@@ -334,36 +356,41 @@ fn cloud_tab(app: &App, provider: Provider) -> Element<Msg> {
         actions.push(
             button(tr(english, "返回上级", "Up"))
                 .button_style(ButtonStyle::Tonal)
-                .on_press(Msg::CloudUp(provider)),
+                .on_press(Msg::CloudUp(provider))
+                .on_secondary(Msg::CloudEditSearch(provider), search_hint),
         );
     }
     actions.push(
-        button(tr(english, "盘内搜索", "Search"))
+        button(search_hint)
             .button_style(ButtonStyle::Tonal)
-            .on_press(Msg::CloudEditSearch(provider)),
+            .on_press(Msg::CloudEditSearch(provider))
+            .on_secondary(Msg::CloudEditSearch(provider), search_hint),
     );
     actions.push(
         button(tr(english, "刷新", "Refresh"))
             .button_style(ButtonStyle::Tonal)
-            .on_press(Msg::CloudRefresh(provider)),
+            .on_press(Msg::CloudRefresh(provider))
+            .on_secondary(Msg::CloudEditSearch(provider), search_hint),
     );
     actions.push(
         button(if app.library.cloud_grid {
-            tr(english, "列表视图", "List")
+            tr(english, "视图: 封面", "View: Grid")
         } else {
-            tr(english, "封面视图", "Grid")
+            tr(english, "视图: 列表", "View: List")
         })
         .button_style(ButtonStyle::Tonal)
-        .on_press(Msg::ToggleCloudGrid),
+        .on_press(Msg::ToggleCloudGrid)
+        .on_secondary(Msg::CloudEditSearch(provider), search_hint),
     );
     actions.push(
         button(if app.library.cloud_video_only {
-            tr(english, "仅看视频", "Videos")
+            tr(english, "筛选: 仅视频", "Filter: Video")
         } else {
-            tr(english, "全部文件", "All")
+            tr(english, "筛选: 全部", "Filter: All")
         })
         .button_style(ButtonStyle::Tonal)
-        .on_press(Msg::ToggleCloudVideoOnly),
+        .on_press(Msg::ToggleCloudVideoOnly)
+        .on_secondary(Msg::CloudEditSearch(provider), search_hint),
     );
     let toolbar = row(actions).gap(8.0).align(Align::Center).fill_width();
 
@@ -394,18 +421,40 @@ fn cloud_tab(app: &App, provider: Provider) -> Element<Msg> {
                         tr(english, "重新扫码登录", "Scan QR Again"),
                         Msg::StartQrLogin(provider),
                     )
+                    .on_secondary(Msg::CloudEditSearch(provider), search_hint)
                     .autofocus(),
                     button(tr(english, "手机网页更新 Cookie", "Update via Phone"))
                         .button_style(ButtonStyle::Tonal)
                         .fill_width()
-                        .on_press(Msg::OpenCompanion),
+                        .on_press(Msg::OpenCompanion)
+                        .on_secondary(Msg::CloudEditSearch(provider), search_hint),
+                ])
+                .gap(10.0)
+                .fill_width(),
+            );
+        } else if pane.last_failed_resolve.is_some() {
+            body = body.child(
+                row([
+                    primary(
+                        tr(english, "重试播放", "Retry Playback"),
+                        Msg::CloudRetryResolve(provider),
+                    )
+                    .on_secondary(Msg::CloudEditSearch(provider), search_hint)
+                    .autofocus(),
+                    button(tr(english, "切换画质重试", "Switch Quality"))
+                        .button_style(ButtonStyle::Tonal)
+                        .fill_width()
+                        .on_press(Msg::CloudSwitchQualityRetry(provider))
+                        .on_secondary(Msg::CloudEditSearch(provider), search_hint),
                 ])
                 .gap(10.0)
                 .fill_width(),
             );
         } else {
             body = body.child(
-                primary(tr(english, "重试", "Retry"), Msg::CloudRefresh(provider)).autofocus(),
+                primary(tr(english, "重试", "Retry"), Msg::CloudRefresh(provider))
+                    .on_secondary(Msg::CloudEditSearch(provider), search_hint)
+                    .autofocus(),
             );
         }
     }
@@ -461,7 +510,8 @@ fn cloud_tab(app: &App, provider: Provider) -> Element<Msg> {
                             .on_press_hint(
                                 Msg::CloudOpen(provider, index),
                                 tr(english, "打开", "Open"),
-                            );
+                            )
+                            .on_secondary(Msg::CloudEditSearch(provider), search_hint);
                     } else if item.is_video {
                         let badge = item
                             .duration_sec
@@ -479,7 +529,8 @@ fn cloud_tab(app: &App, provider: Provider) -> Element<Msg> {
                             .on_press_hint(
                                 Msg::CloudOpen(provider, index),
                                 tr(english, "播放", "Play"),
-                            );
+                            )
+                            .on_secondary(Msg::CloudEditSearch(provider), search_hint);
                         if let Some(thumb) = item.thumb.as_deref() {
                             if let Some(path) = app.posters.path(thumb) {
                                 item_tile = item_tile.image(ImageSource::File(path.to_path_buf()));
@@ -532,7 +583,8 @@ fn cloud_tab(app: &App, provider: Provider) -> Element<Msg> {
                             } else {
                                 tr(english, "播放", "Play")
                             },
-                        );
+                        )
+                        .on_secondary(Msg::CloudEditSearch(provider), search_hint);
                     } else {
                         row_el = row_el.disabled(true);
                     }
@@ -554,18 +606,15 @@ fn cloud_tab(app: &App, provider: Provider) -> Element<Msg> {
                 .button_style(ButtonStyle::Tonal)
                 .fill_width()
                 .disabled(pane.loading)
-                .on_press(Msg::CloudNextPage(provider)),
+                .on_press(Msg::CloudNextPage(provider))
+                .on_secondary(Msg::CloudEditSearch(provider), search_hint),
             );
         }
         body = body.child(list_content);
     }
 
-    body.on_secondary(
-        Msg::CloudEditSearch(provider),
-        tr(english, "盘内搜索", "Search"),
-    )
-    .on_tertiary(Msg::CloudRefresh(provider), tr(english, "刷新", "Refresh"))
-    .on_menu(Msg::OpenCompanion, tr(english, "手机配置", "Phone setup"))
+    body.on_tertiary(Msg::CloudRefresh(provider), tr(english, "刷新", "Refresh"))
+        .on_menu(Msg::OpenCompanion, tr(english, "手机配置", "Phone setup"))
 }
 
 fn cloud_onboarding(provider: Provider, english: bool) -> Element<Msg> {
@@ -739,7 +788,10 @@ fn qr_login(app: &App) -> Element<Msg> {
     .gap(12.0)
     .fill();
 
-    row([qr_box, info]).gap(22.0).align(Align::Center).fill()
+    row([qr_box, info.scroll()])
+        .gap(20.0)
+        .align(Align::Start)
+        .fill()
 }
 
 fn companion(app: &App) -> Element<Msg> {
@@ -803,8 +855,12 @@ fn companion(app: &App) -> Element<Msg> {
     .gap(10.0)
     .fill();
 
-    if let Some(status) = state.status.as_deref() {
-        info = info.child(text(status.to_owned()).role(Role::Success).wrap());
+    for (is_error, status) in &state.messages {
+        info = info.child(
+            text(status.clone())
+                .role(if *is_error { Role::Error } else { Role::Success })
+                .wrap(),
+        );
     }
     if !state.verifying.is_empty() {
         info = info.child(
@@ -827,7 +883,10 @@ fn companion(app: &App) -> Element<Msg> {
             primary(tr(english, "完成并返回", "Done"), Msg::Back).autofocus(),
         );
 
-    row([qr_box, info]).gap(22.0).align(Align::Center).fill()
+    row([qr_box, info.scroll()])
+        .gap(20.0)
+        .align(Align::Start)
+        .fill()
 }
 
 fn recent_tab(app: &App) -> Element<Msg> {
@@ -1101,13 +1160,13 @@ fn results(app: &App) -> Element<Msg> {
                     row([
                         primary(
                             tr(english, "在百度网盘搜索", "Search Baidu"),
-                            Msg::Tab(Tab::Baidu),
+                            Msg::SearchQueryInCloud(Provider::Baidu),
                         )
                         .autofocus(),
                         button(tr(english, "在夸克网盘搜索", "Search Quark"))
                             .button_style(ButtonStyle::Tonal)
                             .fill_width()
-                            .on_press(Msg::Tab(Tab::Quark)),
+                            .on_press(Msg::SearchQueryInCloud(Provider::Quark)),
                         button(tr(english, "手机扫码配源", "Phone Setup"))
                             .button_style(ButtonStyle::Tonal)
                             .fill_width()
@@ -1133,14 +1192,15 @@ fn results(app: &App) -> Element<Msg> {
             )))
             .child(
                 row([
-                    button(tr(english, "打开百度网盘", "Baidu Netdisk"))
+                    button(tr(english, "在百度网盘搜索", "Search Baidu"))
                         .button_style(ButtonStyle::Tonal)
                         .fill_width()
-                        .on_press(Msg::Tab(Tab::Baidu)),
-                    button(tr(english, "打开夸克网盘", "Quark Drive"))
+                        .on_press(Msg::SearchQueryInCloud(Provider::Baidu))
+                        .autofocus(),
+                    button(tr(english, "在夸克网盘搜索", "Search Quark"))
                         .button_style(ButtonStyle::Tonal)
                         .fill_width()
-                        .on_press(Msg::Tab(Tab::Quark)),
+                        .on_press(Msg::SearchQueryInCloud(Provider::Quark)),
                 ])
                 .gap(10.0)
                 .fill_width(),
@@ -1300,6 +1360,7 @@ fn pagination(
 
 fn edit(app: &App, editor: &Editor) -> Element<Msg> {
     let english = app.english;
+    let cancel_hint = tr(english, "取消输入", "Cancel");
     let title = match editor.purpose {
         Purpose::Server => tr(english, "LibreTV 服务地址", "LibreTV Server Address"),
         Purpose::Manifest => tr(english, "直连片源 JSON 地址", "Direct Source JSON URL"),
@@ -1346,7 +1407,11 @@ fn edit(app: &App, editor: &Editor) -> Element<Msg> {
                     format!("{text}  ·  继续输入以匹配汉字")
                 }
             } else {
-                text.to_owned()
+                if english {
+                    format!("Pinyin: {text}  ·  Up to pick · L/R pages · B del")
+                } else {
+                    format!("拼音：{text}  ·  按 ↑ 选字 · L/R 翻页 · B 删拼音")
+                }
             }
         };
         content = content.child(quiet(help));
@@ -1357,7 +1422,9 @@ fn edit(app: &App, editor: &Editor) -> Element<Msg> {
         let mut choices = Vec::with_capacity(CANDIDATES + 2);
         choices.push(
             button(tr(english, "前页", "Prev"))
+                .key("cand-prev")
                 .on_press(Msg::Candidates(-1))
+                .on_secondary(Msg::CancelEdit, cancel_hint)
                 .disabled(editor.page == 0),
         );
         choices.extend(
@@ -1365,18 +1432,23 @@ fn edit(app: &App, editor: &Editor) -> Element<Msg> {
                 .iter()
                 .skip(start)
                 .take(CANDIDATES)
-                .map(|character| {
+                .enumerate()
+                .map(|(offset, character)| {
                     button(character.to_string())
+                        .key(("cand-ch", offset))
                         .button_style(ButtonStyle::Tonal)
                         .on_press_hint(Msg::Commit(*character), tr(english, "选字", "Commit"))
+                        .on_secondary(Msg::CancelEdit, cancel_hint)
                 }),
         );
         choices.push(
             button(tr(english, "后页", "Next"))
+                .key("cand-next")
                 .on_press(Msg::Candidates(1))
+                .on_secondary(Msg::CancelEdit, cancel_hint)
                 .disabled(start + CANDIDATES >= candidates.len()),
         );
-        content = content.child(row(choices).gap(5.0).fill_width());
+        content = content.child(row(choices).key("kbd-cand").gap(5.0).fill_width());
     }
     let mut rows = editor.keys.rows();
     if !editor.purpose.supports_pinyin() && editor.keys.symbols {
@@ -1429,7 +1501,7 @@ fn edit(app: &App, editor: &Editor) -> Element<Msg> {
             } else {
                 ButtonStyle::Tonal
             };
-            let allow_empty = editor.purpose == Purpose::Manifest;
+            let allow_empty = matches!(editor.purpose, Purpose::Manifest | Purpose::Server);
             let disabled = (key == Key::Done
                 && ((!allow_empty && editor.keys.text.trim().is_empty())
                     || !editor.syllable.is_empty()))
@@ -1442,30 +1514,32 @@ fn edit(app: &App, editor: &Editor) -> Element<Msg> {
                 .height(Size::Fixed(60.0))
                 .disabled(disabled)
                 .key((index, offset))
-                .on_press(Msg::Type(KeyboardMsg::Key(key)));
+                .on_press(Msg::Type(KeyboardMsg::Key(key)))
+                .on_secondary(Msg::CancelEdit, cancel_hint);
             if index == 1 && offset == 0 {
                 input.autofocus()
             } else {
                 input
             }
         }))
+        .key(("kbd-row", index))
         .gap(6.0)
         .fill_width()
     });
     content = content
-        .child(column(keyboard).gap(6.0).fill_width())
+        .child(column(keyboard).key("kbd-grid").gap(6.0).fill_width())
         .on_text(|input| Msg::Type(KeyboardMsg::Text(input)))
         .on_back_hint(
             Msg::Type(KeyboardMsg::Back),
             tr(english, "删除 / 返回", "Delete / back"),
         )
-        .on_secondary(Msg::CancelEdit, tr(english, "取消输入", "Cancel"))
         .on_page(Msg::Candidates)
         .scroll();
     page(title)
         .key(("keyboard", editor.purpose as u8))
         .no_status()
         .body(content)
+        .overlay(toast_overlay(app))
         .on_back(Msg::CancelEdit)
         .into()
 }
@@ -1476,10 +1550,24 @@ fn player(app: &App) -> Element<Msg> {
         return page("LibreTV").on_back(Msg::Back).into();
     };
     let media = &active.media;
-    let title = short(&active.title(), 42);
+    let title = short(&active.title(), 38);
     let image_frame = media.texture();
+    let position = media.position().unwrap_or(0);
+    let duration = media.duration().unwrap_or(0);
+    let at = if duration == 0 {
+        time(position)
+    } else {
+        format!("{} / {}", time(position), time(duration))
+    };
+    let ratio = if duration == 0 {
+        0.0
+    } else {
+        (position as f32 / duration as f32).clamp(0.0, 1.0)
+    };
+    let has_next = active.has_next(app.detail.as_ref());
+
     let stage = custom(move |painter, rect, _| {
-        painter.rect(rect.x, rect.y, rect.w, rect.h, 0.0, rgb(0x08090b));
+        painter.rect(rect.x, rect.y, rect.w, rect.h, 0.0, rgb(0x050608));
         if let Some((texture, aspect)) = image_frame {
             let width = rect.w.min(rect.h * aspect);
             let height = width / aspect;
@@ -1493,85 +1581,18 @@ fn player(app: &App) -> Element<Msg> {
             );
         }
     })
+    .key("player-stage")
     .fill();
-    let mut surface = stack([stage]).fill();
-    if let Some(error) = media.error {
-        surface = surface.child(
-            column([text(play_error(english, error))
-                .wrap()
-                .text_align(Align::Center)])
-            .fill()
-            .center()
-            .pad(28.0),
-        );
-    } else if image_frame.is_none() {
-        surface = surface.child(
-            column([
-                spinner(),
-                text(tr(english, "正在打开视频…", "Opening video…")).style(Type::Title),
-            ])
-            .gap(12.0)
-            .fill()
-            .center(),
-        );
-    }
 
-    let position = media.position().unwrap_or(0);
-    let duration = media.duration().unwrap_or(0);
-    let state = if media.ended() {
-        tr(english, "播放完毕", "Finished").to_owned()
-    } else if media.error.is_some() {
-        tr(english, "播放中断", "Playback interrupted").to_owned()
-    } else if media.seek_failed {
-        tr(english, "无法跳到该位置", "Could not seek").to_owned()
-    } else if media.paused {
-        tr(english, "已暂停", "Paused").to_owned()
-    } else if media.error.is_none() && image_frame.is_some() && media.info.buffering < 100 {
-        if english {
-            format!("Buffering {}%", media.info.buffering)
-        } else {
-            format!("正在缓冲 {}%", media.info.buffering)
-        }
-    } else if media.seekable() {
-        format!(
-            "{}  ·  {}",
-            active.label,
-            tr(english, "左右跳转 10 秒", "Left / right to skip 10 s")
+    if let Some(error) = media.error {
+        let mut buttons = vec![primary(
+            tr(english, "重试播放", "Retry Playback"),
+            Msg::RetryPlayback,
         )
-    } else {
-        active.label.clone()
-    };
-    let at = if duration == 0 {
-        time(position)
-    } else {
-        format!("{} / {}", time(position), time(duration))
-    };
-    let ratio = if duration == 0 {
-        0.0
-    } else {
-        (position as f32 / duration as f32).clamp(0.0, 1.0)
-    };
-    let has_next = active.has_next(app.detail.as_ref());
-    let mut controls = column([
-        row([quiet(state).fill_width(), quiet(at)])
-            .align(Align::Center)
-            .gap(12.0),
-        progress(ratio).fill_width(),
-    ])
-    .gap(6.0)
-    .fill_width();
-
-    if let Some(error) = media.error {
-        let mut buttons = vec![
-            primary(
-                tr(english, "重试播放", "Retry playback"),
-                Msg::RetryPlayback,
-            )
-            .autofocus(),
-        ];
+        .autofocus()];
         if active.is_cloud() {
             buttons.push(
-                button(tr(english, "切换画质重试", "Switch Quality & Retry"))
+                button(tr(english, "切换画质重试", "Switch Quality"))
                     .button_style(ButtonStyle::Tonal)
                     .fill_width()
                     .on_press(Msg::SwitchQualityRetry),
@@ -1595,54 +1616,256 @@ fn player(app: &App) -> Element<Msg> {
                 .on_press(Msg::RetryWithProxy),
             );
         }
-        controls = controls.child(row(buttons).gap(10.0).fill_width());
-    } else if media.ended() {
+        buttons.push(
+            button(tr(english, "返回", "Back"))
+                .button_style(ButtonStyle::Tonal)
+                .fill_width()
+                .on_press(Msg::Back),
+        );
+        let mut panel_items = vec![
+            text(title).style(Type::Title).text_align(Align::Center),
+            text(play_error(english, error))
+                .role(Role::Error)
+                .wrap()
+                .text_align(Align::Center),
+        ];
+        if let Some(detail) = media.error_detail.as_deref() {
+            panel_items.push(
+                quiet(short(detail, 140))
+                    .wrap()
+                    .text_align(Align::Center),
+            );
+        }
+        panel_items.push(spacer().height(Size::Fixed(4.0)));
+        panel_items.push(row(buttons).gap(10.0).fill_width());
+        let panel = card(
+            column(panel_items)
+                .gap(10.0)
+                .align(Align::Center)
+                .fill_width(),
+        )
+        .max_width(540.0)
+        .pad(20.0);
+        let dim = custom(|painter, rect, _| {
+            painter.rect(rect.x, rect.y, rect.w, rect.h, 0.0, alpha(rgb(0x050608), 0.72));
+        })
+        .fill();
+        return stack([stage, dim, column([panel]).fill().center().pad(24.0)])
+            .key((Route::Playback, "error"))
+            .fill()
+            .on_back_hint(Msg::Back, tr(english, "返回", "Back"));
+    }
+
+    if media.ended() {
+        let status_text = if has_next {
+            if let Some(secs) = active.auto_next_remaining_secs().filter(|&s| s > 0) {
+                if english {
+                    format!("Finished  ·  Playing next in {secs}s…")
+                } else {
+                    format!("播放完毕  ·  {secs} 秒后自动连播下一集…")
+                }
+            } else {
+                tr(english, "播放完毕，即将播放下一集…", "Finished, starting next…").to_owned()
+            }
+        } else {
+            tr(english, "播放完毕", "Finished").to_owned()
+        };
+        let mut buttons = Vec::new();
         if has_next {
             let next_label = if active.is_cloud() {
                 tr(english, "下一个视频", "Next video")
             } else {
                 tr(english, "下一集", "Next episode")
             };
-            controls = controls.child(primary(next_label, Msg::NextVideo).autofocus());
-        }
-    } else {
-        let label = if media.paused {
-            tr(english, "继续播放", "Play")
+            buttons.push(primary(next_label, Msg::NextVideo).autofocus());
+            buttons.push(
+                button(tr(english, "重新播放", "Replay"))
+                    .button_style(ButtonStyle::Tonal)
+                    .fill_width()
+                    .on_press(Msg::ReplayVideo),
+            );
         } else {
-            tr(english, "暂停", "Pause")
+            buttons.push(primary(tr(english, "重新播放", "Replay"), Msg::ReplayVideo).autofocus());
+        }
+        buttons.push(
+            button(tr(english, "返回", "Back"))
+                .button_style(ButtonStyle::Tonal)
+                .fill_width()
+                .on_press(Msg::Back),
+        );
+        let panel = card(
+            column([
+                text(title).style(Type::Title).text_align(Align::Center),
+                text(status_text)
+                    .role(Role::Primary)
+                    .wrap()
+                    .text_align(Align::Center),
+                progress(1.0).fill_width(),
+                spacer().height(Size::Fixed(4.0)),
+                row(buttons).gap(10.0).fill_width(),
+            ])
+            .gap(10.0)
+            .align(Align::Center)
+            .fill_width(),
+        )
+        .max_width(520.0)
+        .pad(20.0);
+        let dim = custom(|painter, rect, _| {
+            painter.rect(rect.x, rect.y, rect.w, rect.h, 0.0, alpha(rgb(0x050608), 0.72));
+        })
+        .fill();
+        return stack([stage, dim, column([panel]).fill().center().pad(24.0)])
+            .key((Route::Playback, "ended"))
+            .fill()
+            .on_back_hint(Msg::Back, tr(english, "返回", "Back"));
+    }
+
+    let pause_label = if media.paused {
+        tr(english, "继续", "Play")
+    } else {
+        tr(english, "暂停", "Pause")
+    };
+    let mut controls = custom(|_, _, _| {})
+        .key("player-controls")
+        .fill()
+        .autofocus()
+        .on_press_hint(Msg::Pause, pause_label)
+        .on_menu(Msg::ToggleHud, tr(english, "信息栏", "HUD"))
+        .on_back_hint(Msg::Back, tr(english, "返回", "Back"));
+    if media.seekable() {
+        controls = controls.on_adjust(Msg::Skip);
+    }
+    if active.is_cloud() {
+        controls = controls.on_secondary(Msg::SwitchQualityRetry, tr(english, "切画质", "Quality"));
+    } else {
+        controls = controls.on_secondary(Msg::ToggleHud, tr(english, "信息栏", "HUD"));
+    }
+    if has_next {
+        controls = controls.on_tertiary(
+            Msg::NextVideo,
+            if active.is_cloud() {
+                tr(english, "下一个", "Next")
+            } else {
+                tr(english, "下一集", "Next ep")
+            },
+        );
+    }
+
+    let mut layers = vec![stage, controls];
+    if image_frame.is_none() {
+        layers.push(
+            column([
+                spinner(),
+                text(tr(english, "正在打开视频…", "Opening video…")).style(Type::Title),
+                quiet(active.label.clone()),
+            ])
+            .gap(10.0)
+            .fill()
+            .center(),
+        );
+    }
+
+    if active.hud_shown() {
+        let state_text = if media.seek_failed {
+            tr(english, "无法跳到该位置", "Could not seek").to_owned()
+        } else if media.paused {
+            tr(english, "已暂停", "Paused").to_owned()
+        } else if image_frame.is_some() && media.info.buffering < 100 {
+            if english {
+                format!("Buffering {}%", media.info.buffering)
+            } else {
+                format!("正在缓冲 {}%", media.info.buffering)
+            }
+        } else {
+            active.label.clone()
         };
-        let mut ctrl = button(label)
-            .button_style(ButtonStyle::Tonal)
-            .on_press_hint(Msg::Pause, label)
-            .autofocus();
+        let mut hint_parts = vec![if media.paused {
+            tr(english, "A 继续", "A Play")
+        } else {
+            tr(english, "A 暂停", "A Pause")
+        }];
         if media.seekable() {
-            ctrl = ctrl.on_adjust(Msg::Skip);
+            hint_parts.push(tr(english, "←→ 进退10秒", "L/R ±10s"));
         }
         if active.is_cloud() {
-            ctrl = ctrl.on_secondary(
-                Msg::SwitchQualityRetry,
-                tr(english, "切画质", "Quality"),
-            );
+            hint_parts.push(tr(english, "X 切画质", "X Quality"));
         }
         if has_next {
-            ctrl = ctrl.on_tertiary(
-                Msg::NextVideo,
-                if active.is_cloud() {
-                    tr(english, "下一个", "Next")
-                } else {
-                    tr(english, "下一集", "Next ep")
-                },
-            );
+            hint_parts.push(if active.is_cloud() {
+                tr(english, "Y 下一个", "Y Next")
+            } else {
+                tr(english, "Y 下一集", "Y Next ep")
+            });
         }
-        controls = controls.child(ctrl);
+        hint_parts.push(tr(english, "START 隐藏栏", "START Hide"));
+        hint_parts.push(tr(english, "B 返回", "B Back"));
+
+        let top_bg = custom(|painter, rect, _| {
+            painter.rect(
+                rect.x,
+                rect.y,
+                rect.w,
+                rect.h,
+                0.0,
+                alpha(rgb(0x06080c), 0.72),
+            );
+        })
+        .fill();
+        let top_bar = stack([
+            top_bg,
+            row([
+                text(title).style(Type::Title).fill_width(),
+                quiet(active.label.clone()),
+            ])
+            .gap(12.0)
+            .align(Align::Center)
+            .padding(Insets::xy(18.0, 12.0))
+            .fill_width(),
+        ])
+        .fill_width();
+
+        let bottom_bg = custom(|painter, rect, _| {
+            painter.rect(
+                rect.x,
+                rect.y,
+                rect.w,
+                rect.h,
+                0.0,
+                alpha(rgb(0x06080c), 0.78),
+            );
+        })
+        .fill();
+        let bottom_bar = stack([
+            bottom_bg,
+            column([
+                row([quiet(state_text).fill_width(), quiet(at)])
+                    .align(Align::Center)
+                    .gap(12.0),
+                progress(ratio).fill_width(),
+                quiet(hint_parts.join("  ·  ")),
+            ])
+            .gap(6.0)
+            .padding(Insets {
+                top: 10.0,
+                right: 18.0,
+                bottom: 12.0,
+                left: 18.0,
+            })
+            .fill_width(),
+        ])
+        .fill_width();
+
+        layers.push(
+            column([top_bar, spacer().fill(), bottom_bar])
+                .fill(),
+        );
     }
-    page(title)
-        .key(Route::Playback)
-        .margin(20.0)
-        .no_status()
-        .body(column([surface, controls]).gap(8.0).fill())
-        .on_back_hint(Msg::Back, tr(english, "返回", "Back"))
-        .into()
+
+    if let Some(t) = toast_overlay(app) {
+        layers.push(t);
+    }
+
+    stack(layers).key((Route::Playback, "live")).fill()
 }
 
 fn notice(app: &App) -> Option<Element<Msg>> {
@@ -1729,6 +1952,11 @@ fn cloud_error_text(english: bool, error: cloud::Error) -> &'static str {
             english,
             "网盘接口触发风控或限流，请稍后再试或切换画质。",
             "Rate limited by cloud drive. Wait a moment or try another quality.",
+        ),
+        cloud::Error::Transcoding => tr(
+            english,
+            "百度网盘正在转码该视频，请稍后重试或切换为「原画直连」。",
+            "Cloud drive is still transcoding this video. Retry later or switch to Original Direct.",
         ),
         cloud::Error::NotPlayable => tr(
             english,
