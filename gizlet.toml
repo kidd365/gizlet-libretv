@@ -42,8 +42,8 @@ actions = { zh-CN = "确认选择，或切换播放与暂停" }
 
 [[controls]]
 button = "b"
-action = "Go back, parent folder, delete char, or press twice on Discover to exit"
-actions = { zh-CN = "返回上一级 / 删除字符；发现页连按两次退出" }
+action = "Go back, delete char, or double-press B to exit"
+actions = { zh-CN = "返回上一级或删字；发现页连按两次退出" }
 
 [[controls]]
 button = "x"
@@ -67,8 +67,8 @@ actions = { zh-CN = "切换到下一个标签页或下一页" }
 
 [[controls]]
 button = "start"
-action = "Open phone LAN QR setup, or toggle playback HUD"
-actions = { zh-CN = "打开手机扫码配置；播放时显示/隐藏控制栏" }
+action = "Open phone QR setup, or toggle playback HUD"
+actions = { zh-CN = "打开手机扫码配置；播放时显隐控制栏" }
 
 [[packages]]
 target = "aarch64-unknown-linux-gnu"
