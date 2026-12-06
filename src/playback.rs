@@ -56,6 +56,28 @@ fn combine_details(relay: Option<String>, gst: Option<String>) -> Option<String>
     }
 }
 
+fn classify_with_relay(gst_error: Error, relay_detail: Option<&str>) -> Error {
+    if gst_error != Error::Format {
+        return gst_error;
+    }
+    let Some(detail) = relay_detail else {
+        return gst_error;
+    };
+    if detail.contains("HTTP 401") || detail.contains("code=-6") || detail.contains("code=111") {
+        return Error::Session;
+    }
+    if detail.starts_with("Timeout") {
+        return Error::Timeout;
+    }
+    if detail.starts_with("HTTP 4")
+        || detail.starts_with("HTTP 5")
+        || detail.starts_with("Network error")
+    {
+        return Error::Connection;
+    }
+    gst_error
+}
+
 struct Media {
     open: abi::Open,
     poll: abi::Poll,
@@ -169,7 +191,8 @@ impl Native {
         let handle = NonNull::new(handle).ok_or_else(|| {
             let (err, gst_detail) = parse_error_report(&read_code(&code));
             let relay_detail = relay.as_ref().and_then(Relay::last_error);
-            (err, combine_details(relay_detail, gst_detail))
+            let final_err = classify_with_relay(err, relay_detail.as_deref());
+            (final_err, combine_details(relay_detail, gst_detail))
         })?;
         Ok(Self {
             media,
@@ -188,7 +211,8 @@ impl Native {
         (info.flags & abi::FAILED != 0).then(|| {
             let (err, gst_detail) = parse_error_report(&read_code(&code));
             let relay_detail = self.relay_error();
-            (err, combine_details(relay_detail, gst_detail))
+            let final_err = classify_with_relay(err, relay_detail.as_deref());
+            (final_err, combine_details(relay_detail, gst_detail))
         })
     }
 
@@ -746,7 +770,31 @@ pub fn smoke(request: Request) -> Result<(), Error> {
 
 #[cfg(test)]
 mod tests {
-    use super::FrameMetrics;
+    use super::{classify_with_relay, Error, FrameMetrics};
+
+    #[test]
+    fn classifies_relay_http_and_auth_errors_over_generic_format() {
+        assert_eq!(
+            classify_with_relay(Error::Format, Some("HTTP 403 from bdct06.baidupcs.com")),
+            Error::Connection
+        );
+        assert_eq!(
+            classify_with_relay(Error::Format, Some("HTTP 401 from pan.baidu.com")),
+            Error::Session
+        );
+        assert_eq!(
+            classify_with_relay(Error::Format, Some("pan.baidu.com: code=-6")),
+            Error::Session
+        );
+        assert_eq!(
+            classify_with_relay(Error::Format, Some("Timeout connecting to baidupcs.com")),
+            Error::Timeout
+        );
+        assert_eq!(
+            classify_with_relay(Error::Codec, Some("HTTP 403 from cdn")),
+            Error::Codec
+        );
+    }
 
     #[test]
     fn detects_timestamp_gaps_without_counting_seek_or_duplicate_frames() {
@@ -761,5 +809,223 @@ mod tests {
         metric.track(period * 101, period, false);
         assert_eq!(metric.missing, 2);
         assert_eq!(metric.uploaded, 5);
+    }
+
+    #[test]
+    fn relay_e2e_plays_hls_and_range_mp4_when_media_dir_set() {
+        use std::io::Cursor;
+        use std::path::PathBuf;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use std::thread;
+        use std::time::{Duration, Instant};
+        use tiny_http::{Header, Method, Response, Server, StatusCode};
+        use url::Url;
+
+        let Ok(media_dir) = std::env::var("LIBRETV_E2E_MEDIA_DIR") else {
+            return;
+        };
+        let media_root = PathBuf::from(media_dir);
+        let hls_dir = media_root.join("hls480");
+        let manifest_path = hls_dir.join("index.m3u8");
+        if !manifest_path.exists() {
+            return;
+        }
+        let raw_manifest = std::fs::read_to_string(&manifest_path).expect("read hls480 manifest");
+
+        // 1. HLS through Relay with custom UA (pan.baidu.com) and HEAD -> 403.
+        let server = Arc::new(Server::http("127.0.0.1:0").unwrap());
+        let addr = server.server_addr();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = stop.clone();
+        let server_bg = server.clone();
+        let hls_bg = hls_dir.clone();
+        let handle = thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                if let Ok(Some(req)) = server_bg.recv_timeout(Duration::from_millis(40)) {
+                    let ua_ok = req.headers().iter().any(|header| {
+                        header.field.equiv("User-Agent")
+                            && header.value.as_str() == "pan.baidu.com"
+                    });
+                    if !ua_ok || *req.method() == Method::Head {
+                        let _ = req.respond(Response::empty(403));
+                        continue;
+                    }
+                    let name = req.url().trim_start_matches('/');
+                    let file_path = hls_bg.join(name);
+                    if let Ok(bytes) = std::fs::read(&file_path) {
+                        let resp = Response::new(
+                            StatusCode(200),
+                            vec![
+                                Header::from_bytes("Content-Type", "application/octet-stream")
+                                    .unwrap(),
+                            ],
+                            Cursor::new(bytes.clone()),
+                            Some(bytes.len()),
+                            None,
+                        );
+                        let _ = req.respond(resp);
+                    } else {
+                        let _ = req.respond(Response::empty(404));
+                    }
+                }
+            }
+        });
+        let entry_url = Url::parse(&format!("http://{addr}/index.m3u8")).unwrap();
+        let hls_result = super::smoke(super::Request {
+            url: entry_url,
+            proxy: None,
+            headers: vec![("User-Agent".into(), "pan.baidu.com".into())],
+            manifest: Some(raw_manifest),
+        });
+        stop.store(true, Ordering::Relaxed);
+        let _ = handle.join();
+        assert_eq!(hls_result, Ok(()), "HLS via Relay failed: {hls_result:?}");
+
+        // 2. Direct MP4 with Range -> 206 Partial Content + HEAD -> 403 + custom UA (netdisk).
+        let mp4_moov = media_root.join("480p_moov_end.mp4");
+        if mp4_moov.exists() {
+            let data = Arc::new(std::fs::read(&mp4_moov).expect("read mp4"));
+            let server = Arc::new(Server::http("127.0.0.1:0").unwrap());
+            let addr = server.server_addr();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_bg = stop.clone();
+            let server_bg = server.clone();
+            let data_bg = data.clone();
+            let handle = thread::spawn(move || {
+                while !stop_bg.load(Ordering::Relaxed) {
+                    if let Ok(Some(req)) = server_bg.recv_timeout(Duration::from_millis(40)) {
+                        let data_req = data_bg.clone();
+                        thread::spawn(move || {
+                            let ua_ok = req.headers().iter().any(|header| {
+                                header.field.equiv("User-Agent")
+                                    && header.value.as_str() == "netdisk"
+                            });
+                            if !ua_ok || *req.method() == Method::Head {
+                                let _ = req.respond(Response::empty(403));
+                                return;
+                            }
+                            let total = data_req.len();
+                            let range_hdr = req
+                                .headers()
+                                .iter()
+                                .find(|h| h.field.equiv("Range"))
+                                .map(|h| h.value.as_str().to_owned());
+                            if let Some(range) = range_hdr.and_then(|r| r.strip_prefix("bytes=").map(str::to_owned)) {
+                                let (s, e) = range.split_once('-').unwrap_or(("0", ""));
+                                let start: usize = s.parse().unwrap_or(0);
+                                let end: usize = if e.is_empty() {
+                                    total.saturating_sub(1)
+                                } else {
+                                    e.parse::<usize>().unwrap_or(total - 1).min(total - 1)
+                                };
+                                if start <= end && start < total {
+                                    let slice = data_req[start..=end].to_vec();
+                                    let len = slice.len();
+                                    let resp = Response::new(
+                                        StatusCode(206),
+                                        vec![
+                                            Header::from_bytes("Content-Type", "video/mp4").unwrap(),
+                                            Header::from_bytes("Accept-Ranges", "bytes").unwrap(),
+                                            Header::from_bytes(
+                                                "Content-Range",
+                                                format!("bytes {start}-{end}/{total}"),
+                                            )
+                                            .unwrap(),
+                                        ],
+                                        Cursor::new(slice),
+                                        Some(len),
+                                        None,
+                                )
+                                .with_chunked_threshold(usize::MAX);
+                                    let _ = req.respond(resp);
+                                    return;
+                                }
+                            }
+                            let resp = Response::new(
+                                StatusCode(200),
+                                vec![
+                                    Header::from_bytes("Content-Type", "video/mp4").unwrap(),
+                                    Header::from_bytes("Accept-Ranges", "bytes").unwrap(),
+                                ],
+                                Cursor::new(data_req.as_ref().clone()),
+                                Some(total),
+                                None,
+                        )
+                        .with_chunked_threshold(usize::MAX);
+                            let _ = req.respond(resp);
+                        });
+                    }
+                }
+            });
+            let mp4_url = Url::parse(&format!("http://{addr}/file/movie")).unwrap();
+            let mp4_result = super::smoke(super::Request {
+                url: mp4_url,
+                proxy: None,
+                headers: vec![("User-Agent".into(), "netdisk".into())],
+                manifest: None,
+            });
+            stop.store(true, Ordering::Relaxed);
+            let _ = handle.join();
+            assert_eq!(mp4_result, Ok(()), "Range MP4 via Relay failed: {mp4_result:?}");
+        }
+
+        // 3. Direct MP4 where upstream ignores Range (returns 200 + Accept-Ranges: bytes).
+        let mp4_fast = media_root.join("480p_faststart.mp4");
+        if mp4_fast.exists() {
+            let data = Arc::new(std::fs::read(&mp4_fast).expect("read faststart mp4"));
+            let server = Arc::new(Server::http("127.0.0.1:0").unwrap());
+            let addr = server.server_addr();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_bg = stop.clone();
+            let server_bg = server.clone();
+            let data_bg = data.clone();
+            let handle = thread::spawn(move || {
+                while !stop_bg.load(Ordering::Relaxed) {
+                    if let Ok(Some(req)) = server_bg.recv_timeout(Duration::from_millis(40)) {
+                        let data_req = data_bg.clone();
+                        thread::spawn(move || {
+                            if *req.method() == Method::Head {
+                                let _ = req.respond(Response::empty(403));
+                                return;
+                            }
+                            let resp = Response::new(
+                                StatusCode(200),
+                                vec![
+                                    Header::from_bytes("Content-Type", "video/mp4").unwrap(),
+                                    Header::from_bytes("Accept-Ranges", "bytes").unwrap(),
+                                ],
+                                Cursor::new(data_req.as_ref().clone()),
+                                Some(data_req.len()),
+                                None,
+                        )
+                        .with_chunked_threshold(usize::MAX);
+                            let _ = req.respond(resp);
+                        });
+                    }
+                }
+            });
+            let mp4_url = Url::parse(&format!("http://{addr}/file/nonseekable")).unwrap();
+            let mut native = super::Native::open(super::Request {
+                url: mp4_url,
+                proxy: None,
+                headers: vec![("User-Agent".into(), "netdisk".into())],
+                manifest: None,
+            })
+            .expect("open non-seekable MP4 through Relay");
+            let mut info = super::Info::default();
+            let mut stats = super::Stats::default();
+            let started = Instant::now();
+            while started.elapsed() < Duration::from_secs(12) && stats.frames < 10 {
+                if let Some((err, detail)) = native.poll(&mut info) {
+                    panic!("non-seekable MP4 failed: {err:?} detail={detail:?}");
+                }
+                native.next(super::count_frame, (&mut stats as *mut super::Stats).cast());
+                thread::sleep(Duration::from_millis(12));
+            }
+            stop.store(true, Ordering::Relaxed);
+            let _ = handle.join();
+            assert!(stats.frames >= 10, "expected >=10 frames, got {}", stats.frames);
+        }
     }
 }

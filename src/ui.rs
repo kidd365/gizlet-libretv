@@ -47,13 +47,13 @@ pub(super) fn view(app: &App) -> Element<Msg> {
         };
         let back_hint = match app.tab {
             Tab::Baidu if app.cloud_pane(Provider::Baidu).can_go_up() => {
-                tr(english, "返回上级", "Up")
+                Some(tr(english, "返回上级", "Up"))
             }
             Tab::Quark if app.cloud_pane(Provider::Quark).can_go_up() => {
-                tr(english, "返回上级", "Up")
+                Some(tr(english, "返回上级", "Up"))
             }
-            Tab::Discover => tr(english, "退出", "Exit"),
-            _ => tr(english, "回发现", "Discover"),
+            Tab::Discover => None,
+            _ => Some(tr(english, "回发现", "Discover")),
         };
         let home_ready = match app.tab {
             Tab::Discover => !app.current_posters().is_empty(),
@@ -61,16 +61,18 @@ pub(super) fn view(app: &App) -> Element<Msg> {
             Tab::Quark => !app.cloud_pane(Provider::Quark).items.is_empty(),
             Tab::Recent | Tab::Settings => true,
         };
-        return page("LibreTV")
+        let mut home = page("LibreTV")
             .brand()
             .key(("home", app.tab.index(), home_ready))
             .tabs(labels, app.tab.index(), |index| {
                 Msg::Tab(Tab::from_index(index))
             })
             .body(body)
-            .overlay(toast_overlay(app))
-            .on_back_hint(Msg::Back, back_hint)
-            .into();
+            .overlay(toast_overlay(app));
+        if let Some(hint) = back_hint {
+            home = home.on_back_hint(Msg::Back, hint);
+        }
+        return home.into();
     }
 
     let (title, body) = match app.route {
@@ -1123,7 +1125,13 @@ fn settings_tab(app: &App) -> Element<Msg> {
         };
         content = content.child(text(feedback).role(Role::Success));
     }
-    content.children(notice(app))
+    content
+        .children(notice(app))
+        .child(quiet(tr(
+            english,
+            "提示：随时按掌机 FN 键退出整个 LibreTV。",
+            "Tip: Press the handheld FN key anytime to exit LibreTV.",
+        )))
 }
 
 fn results(app: &App) -> Element<Msg> {

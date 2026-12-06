@@ -6,11 +6,14 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use url::Url;
 
 const BODY_LIMIT: u64 = 4 * 1024 * 1024;
-const MANIFEST_LIMIT: u64 = 2 * 1024 * 1024;
+const MANIFEST_LIMIT: u64 = 6 * 1024 * 1024;
 const BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
 const QUARK_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) quark-cloud-drive/2.5.20 Chrome/100.0.4896.160 Electron/18.3.5.4-b478491100 Safari/537.36 Channel/pckk_other_ch";
 const BAIDU_PAN_UA: &str = "pan.baidu.com";
+const BAIDU_NETDISK_UA: &str = "netdisk";
 const BAIDU_P2SP_UA: &str = "netdisk;P2SP;3.0.0.8";
+const BAIDU_SOFTXM_UA: &str = "softxm;netdisk";
+const BAIDU_CRACK_CHANNEL: &str = "android_15_25010PN30C_bd-netdisk_1523a";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Provider {
@@ -670,13 +673,22 @@ fn parse_baidu_list(
 }
 
 fn baidu_stream(cookie: &str, item: &Item, quality: Quality) -> Result<Stream, Error> {
-    let http = api::agent(Duration::from_secs(16));
+    let http = api::agent(Duration::from_secs(14));
+    let probe_http = api::agent(Duration::from_secs(5));
     let mut active_cookie = cookie.to_owned();
     let mut cookie_changed = false;
     let mut last_error: Option<Error> = None;
+    let item_path = normalize_baidu_path(&item.path);
 
     if quality == Quality::Original {
-        match baidu_dlink(&http, &mut active_cookie, &mut cookie_changed, &item.path) {
+        match baidu_dlink(
+            &http,
+            &probe_http,
+            &mut active_cookie,
+            &mut cookie_changed,
+            &item_path,
+            &item.id,
+        ) {
             Ok(stream) => return Ok(stream),
             Err(Error::AuthExpired) => return Err(Error::AuthExpired),
             Err(err) => last_error = Some(err),
@@ -704,106 +716,86 @@ fn baidu_stream(cookie: &str, item: &Item, quality: Quality) -> Result<Stream, E
     };
 
     let mut waited_for_ad = false;
+    let mut waited_for_transcode = false;
     let mut hit_rate_limit = false;
-    'profiles: for &(kind, label) in profiles {
-        let mut pending_ad: Option<(Url, String, u64)> = None;
-        for vip in [None, Some("2"), Some("1")] {
-            let base_url = build_baidu_streaming_url(
-                "https://pan.baidu.com/api/streaming",
-                &item.path,
-                kind,
-                vip,
-                None,
-            );
-            match resolve_baidu_streaming_url(
-                &http,
-                &base_url,
-                &mut active_cookie,
-                &mut cookie_changed,
-                false,
-            ) {
-                Ok((final_url, manifest)) => {
-                    return Ok(Stream {
-                        url: final_url,
-                        headers: baidu_web_headers(&active_cookie),
-                        manifest: Some(manifest),
-                        quality_label: label.to_owned(),
-                        updated_cookie: cookie_changed.then_some(active_cookie),
-                    });
-                }
-                Err(BaiduResolveErr::AuthExpired) => return Err(Error::AuthExpired),
-                Err(BaiduResolveErr::RateLimited) => {
-                    last_error = Some(prioritize_error(last_error, Error::RateLimited));
-                    hit_rate_limit = true;
-                    break 'profiles;
-                }
-                Err(BaiduResolveErr::Transcoding) => {
-                    last_error = Some(prioritize_error(last_error, Error::Transcoding));
-                    break 'profiles;
-                }
-                Err(BaiduResolveErr::AdWaitNeeded { token, wait_secs }) => {
-                    if pending_ad.is_none() {
-                        pending_ad = Some((base_url, token, wait_secs));
-                    }
-                }
-                Err(BaiduResolveErr::AdGateExhausted) => {}
-                Err(BaiduResolveErr::Transport(err)) => {
-                    last_error = Some(prioritize_error(last_error, err));
-                }
-                Err(BaiduResolveErr::RetryOther) => {}
+    let primary_variants: &[(Option<&str>, &str)] = &[
+        (Some("2"), "1"),
+        (Some("2"), "0"),
+        (Some("1"), "1"),
+        (Some("0"), "1"),
+        (None, "1"),
+    ];
+    let fallback_variants: &[(Option<&str>, &str)] = &[
+        (Some("2"), "1"),
+        (Some("0"), "1"),
+        (None, "1"),
+    ];
+    'profiles: for (profile_idx, &(kind, label)) in profiles.iter().enumerate() {
+        let variants = if profile_idx == 0 {
+            primary_variants
+        } else {
+            fallback_variants
+        };
+        let mut candidate_urls: Vec<Url> = variants
+            .iter()
+            .map(|&(vip, isplayer)| {
+                build_baidu_streaming_url_with_player(
+                    "https://pan.baidu.com/api/streaming",
+                    &item_path,
+                    kind,
+                    vip,
+                    isplayer,
+                    None,
+                )
+            })
+            .collect();
+        candidate_urls.push(build_baidu_pcs_streaming_url(&item_path, kind));
+
+        match resolve_baidu_profile_candidates(
+            &http,
+            &probe_http,
+            candidate_urls,
+            &mut active_cookie,
+            &mut cookie_changed,
+            label,
+            Duration::from_millis(2500),
+            &mut waited_for_transcode,
+            &mut waited_for_ad,
+            &mut last_error,
+        ) {
+            ProfileAttempt::Stream(stream) => return Ok(stream),
+            ProfileAttempt::AuthExpired => return Err(Error::AuthExpired),
+            ProfileAttempt::RateLimited => {
+                hit_rate_limit = true;
+                break 'profiles;
             }
-        }
-        if !waited_for_ad {
-            if let Some((ad_base, token, wait_secs)) = pending_ad {
-                waited_for_ad = true;
-                match finish_baidu_ad_wait(
-                    &http,
-                    &ad_base,
-                    &token,
-                    wait_secs,
-                    &mut active_cookie,
-                    &mut cookie_changed,
-                ) {
-                    Ok((final_url, manifest)) => {
-                        return Ok(Stream {
-                            url: final_url,
-                            headers: baidu_web_headers(&active_cookie),
-                            manifest: Some(manifest),
-                            quality_label: label.to_owned(),
-                            updated_cookie: cookie_changed.then_some(active_cookie),
-                        });
-                    }
-                    Err(BaiduResolveErr::AuthExpired) => return Err(Error::AuthExpired),
-                    Err(BaiduResolveErr::RateLimited) => {
-                        last_error = Some(prioritize_error(last_error, Error::RateLimited));
-                        hit_rate_limit = true;
-                        break 'profiles;
-                    }
-                    Err(BaiduResolveErr::Transcoding) => {
-                        last_error = Some(prioritize_error(last_error, Error::Transcoding));
-                        break 'profiles;
-                    }
-                    Err(BaiduResolveErr::Transport(err)) => {
-                        last_error = Some(prioritize_error(last_error, err));
-                    }
-                    Err(_) => {
-                        last_error = Some(prioritize_error(last_error, Error::NotPlayable));
-                    }
-                }
-            }
+            ProfileAttempt::Continue => {}
         }
     }
 
     if quality != Quality::Original && !hit_rate_limit {
-        match baidu_dlink(&http, &mut active_cookie, &mut cookie_changed, &item.path) {
+        match baidu_dlink(
+            &http,
+            &probe_http,
+            &mut active_cookie,
+            &mut cookie_changed,
+            &item_path,
+            &item.id,
+        ) {
             Ok(stream) => return Ok(stream),
             Err(Error::AuthExpired) => return Err(Error::AuthExpired),
             Err(err) => return Err(prioritize_error(last_error, err)),
         }
     }
     if quality != Quality::Original && hit_rate_limit {
-        if let Ok(stream) = baidu_dlink(&http, &mut active_cookie, &mut cookie_changed, &item.path)
-        {
+        if let Ok(stream) = baidu_dlink(
+            &http,
+            &probe_http,
+            &mut active_cookie,
+            &mut cookie_changed,
+            &item_path,
+            &item.id,
+        ) {
             return Ok(stream);
         }
     }
@@ -811,19 +803,257 @@ fn baidu_stream(cookie: &str, item: &Item, quality: Quality) -> Result<Stream, E
     Err(last_error.unwrap_or(Error::NotPlayable))
 }
 
-fn baidu_web_headers(cookie: &str) -> Vec<(String, String)> {
-    vec![
-        ("Cookie".into(), cookie.to_owned()),
-        ("User-Agent".into(), BROWSER_UA.into()),
-        ("Referer".into(), "https://pan.baidu.com/disk/main".into()),
-    ]
+enum ProfileAttempt {
+    Stream(Stream),
+    AuthExpired,
+    RateLimited,
+    Continue,
 }
 
+#[allow(clippy::too_many_arguments)]
+fn resolve_baidu_profile_candidates(
+    http: &ureq::Agent,
+    probe_http: &ureq::Agent,
+    candidate_urls: Vec<Url>,
+    active_cookie: &mut String,
+    cookie_changed: &mut bool,
+    label: &str,
+    transcode_wait: Duration,
+    waited_for_transcode: &mut bool,
+    waited_for_ad: &mut bool,
+    last_error: &mut Option<Error>,
+) -> ProfileAttempt {
+    let mut pending_ad: Option<(Url, String, u64)> = None;
+    let mut pending_transcode: Vec<Url> = Vec::new();
+
+    for base_url in candidate_urls {
+        match resolve_baidu_streaming_url(http, &base_url, active_cookie, cookie_changed, false) {
+            Ok((final_url, manifest)) => {
+                if let Some(stream) = finalize_baidu_hls_stream(
+                    http,
+                    probe_http,
+                    &final_url,
+                    manifest,
+                    active_cookie,
+                    cookie_changed,
+                    label,
+                ) {
+                    return ProfileAttempt::Stream(stream);
+                }
+                *last_error = Some(prioritize_error(*last_error, Error::NotPlayable));
+            }
+            Err(BaiduResolveErr::AuthExpired) => return ProfileAttempt::AuthExpired,
+            Err(BaiduResolveErr::RateLimited) => {
+                *last_error = Some(prioritize_error(*last_error, Error::RateLimited));
+                return ProfileAttempt::RateLimited;
+            }
+            Err(BaiduResolveErr::Transcoding) => {
+                *last_error = Some(prioritize_error(*last_error, Error::Transcoding));
+                let same_host = pending_transcode
+                    .iter()
+                    .any(|existing| existing.host_str() == base_url.host_str());
+                if !same_host {
+                    pending_transcode.push(base_url);
+                }
+            }
+            Err(BaiduResolveErr::AdWaitNeeded { token, wait_secs }) => {
+                if pending_ad.is_none() {
+                    pending_ad = Some((base_url, token, wait_secs));
+                }
+            }
+            Err(BaiduResolveErr::AdGateExhausted) => {}
+            Err(BaiduResolveErr::Transport(err)) => {
+                *last_error = Some(prioritize_error(*last_error, err));
+            }
+            Err(BaiduResolveErr::RetryOther) => {}
+        }
+    }
+
+    if !*waited_for_transcode && !pending_transcode.is_empty() {
+        *waited_for_transcode = true;
+        trace_cloud(format_args!(
+            "baidu-transcode waiting={}ms urls={}",
+            transcode_wait.as_millis(),
+            pending_transcode.len()
+        ));
+        if !transcode_wait.is_zero() {
+            std::thread::sleep(transcode_wait);
+        }
+        for retry_url in pending_transcode {
+            match resolve_baidu_streaming_url(
+                http,
+                &retry_url,
+                active_cookie,
+                cookie_changed,
+                false,
+            ) {
+                Ok((final_url, manifest)) => {
+                    if let Some(stream) = finalize_baidu_hls_stream(
+                        http,
+                        probe_http,
+                        &final_url,
+                        manifest,
+                        active_cookie,
+                        cookie_changed,
+                        label,
+                    ) {
+                        return ProfileAttempt::Stream(stream);
+                    }
+                    *last_error = Some(prioritize_error(*last_error, Error::NotPlayable));
+                }
+                Err(BaiduResolveErr::AuthExpired) => return ProfileAttempt::AuthExpired,
+                Err(BaiduResolveErr::RateLimited) => {
+                    *last_error = Some(prioritize_error(*last_error, Error::RateLimited));
+                    return ProfileAttempt::RateLimited;
+                }
+                Err(BaiduResolveErr::Transcoding) => {
+                    *last_error = Some(prioritize_error(*last_error, Error::Transcoding));
+                }
+                Err(BaiduResolveErr::AdWaitNeeded { token, wait_secs }) => {
+                    if pending_ad.is_none() {
+                        pending_ad = Some((retry_url, token, wait_secs));
+                    }
+                }
+                Err(BaiduResolveErr::Transport(err)) => {
+                    *last_error = Some(prioritize_error(*last_error, err));
+                }
+                Err(_) => {}
+            }
+        }
+    }
+
+    if !*waited_for_ad {
+        if let Some((ad_base, token, wait_secs)) = pending_ad {
+            *waited_for_ad = true;
+            match finish_baidu_ad_wait(
+                http,
+                &ad_base,
+                &token,
+                wait_secs,
+                active_cookie,
+                cookie_changed,
+            ) {
+                Ok((final_url, manifest)) => {
+                    if let Some(stream) = finalize_baidu_hls_stream(
+                        http,
+                        probe_http,
+                        &final_url,
+                        manifest,
+                        active_cookie,
+                        cookie_changed,
+                        label,
+                    ) {
+                        return ProfileAttempt::Stream(stream);
+                    }
+                    *last_error = Some(prioritize_error(*last_error, Error::NotPlayable));
+                }
+                Err(BaiduResolveErr::AuthExpired) => return ProfileAttempt::AuthExpired,
+                Err(BaiduResolveErr::RateLimited) => {
+                    *last_error = Some(prioritize_error(*last_error, Error::RateLimited));
+                    return ProfileAttempt::RateLimited;
+                }
+                Err(BaiduResolveErr::Transcoding) => {
+                    *last_error = Some(prioritize_error(*last_error, Error::Transcoding));
+                }
+                Err(BaiduResolveErr::Transport(err)) => {
+                    *last_error = Some(prioritize_error(*last_error, err));
+                }
+                Err(_) => {
+                    *last_error = Some(prioritize_error(*last_error, Error::NotPlayable));
+                }
+            }
+        }
+    }
+
+    ProfileAttempt::Continue
+}
+
+fn normalize_baidu_path(path: &str) -> String {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        "/".to_owned()
+    } else if trimmed.starts_with('/') {
+        trimmed.to_owned()
+    } else {
+        format!("/{trimmed}")
+    }
+}
+
+fn baidu_segment_header_candidates(cookie: &str, prefer_cookie: bool) -> Vec<Vec<(String, String)>> {
+    let with_cookie = vec![
+        vec![
+            ("Cookie".into(), cookie.to_owned()),
+            ("User-Agent".into(), BROWSER_UA.into()),
+            ("Referer".into(), "https://pan.baidu.com/".into()),
+        ],
+        vec![
+            ("Cookie".into(), cookie.to_owned()),
+            ("User-Agent".into(), BROWSER_UA.into()),
+            ("Referer".into(), "https://pan.baidu.com/disk/main".into()),
+        ],
+        vec![
+            ("Cookie".into(), cookie.to_owned()),
+            ("User-Agent".into(), BROWSER_UA.into()),
+            ("Referer".into(), "https://pan.baidu.com/play/video".into()),
+        ],
+        vec![
+            ("Cookie".into(), cookie.to_owned()),
+            ("User-Agent".into(), BAIDU_PAN_UA.into()),
+        ],
+        vec![
+            ("Cookie".into(), cookie.to_owned()),
+            ("User-Agent".into(), BAIDU_NETDISK_UA.into()),
+        ],
+        vec![
+            ("Cookie".into(), cookie.to_owned()),
+            ("User-Agent".into(), BAIDU_P2SP_UA.into()),
+        ],
+        vec![
+            ("Cookie".into(), cookie.to_owned()),
+            ("User-Agent".into(), BAIDU_SOFTXM_UA.into()),
+        ],
+    ];
+    let without_cookie = vec![
+        vec![
+            ("User-Agent".into(), BROWSER_UA.into()),
+            ("Referer".into(), "https://pan.baidu.com/".into()),
+        ],
+        vec![("User-Agent".into(), BAIDU_PAN_UA.into())],
+        vec![("User-Agent".into(), BAIDU_NETDISK_UA.into())],
+        vec![("User-Agent".into(), BROWSER_UA.into())],
+    ];
+    let mut ordered = Vec::with_capacity(with_cookie.len() + without_cookie.len());
+    if prefer_cookie {
+        ordered.extend(with_cookie);
+        ordered.extend(without_cookie);
+    } else {
+        let mut no_cookie_iter = without_cookie.into_iter();
+        if let Some(first) = no_cookie_iter.next() {
+            ordered.push(first);
+        }
+        ordered.extend(with_cookie);
+        ordered.extend(no_cookie_iter);
+    }
+    ordered
+}
+
+#[cfg(test)]
 fn build_baidu_streaming_url(
     endpoint: &str,
     path: &str,
     kind: &str,
     vip: Option<&str>,
+    ad_token: Option<&str>,
+) -> Url {
+    build_baidu_streaming_url_with_player(endpoint, path, kind, vip, "1", ad_token)
+}
+
+fn build_baidu_streaming_url_with_player(
+    endpoint: &str,
+    path: &str,
+    kind: &str,
+    vip: Option<&str>,
+    isplayer: &str,
     ad_token: Option<&str>,
 ) -> Url {
     let mut url = Url::parse(endpoint).expect("valid url");
@@ -834,7 +1064,7 @@ fn build_baidu_streaming_url(
             .append_pair("type", kind)
             .append_pair("app_id", "250528")
             .append_pair("clienttype", "0")
-            .append_pair("isplayer", "1")
+            .append_pair("isplayer", isplayer)
             .append_pair("check_blue", "1");
         if let Some(vip) = vip {
             pairs.append_pair("vip", vip);
@@ -844,6 +1074,108 @@ fn build_baidu_streaming_url(
         }
     }
     url
+}
+
+fn build_baidu_pcs_streaming_url(path: &str, kind: &str) -> Url {
+    let mut url = Url::parse("https://pcs.baidu.com/rest/2.0/pcs/file").expect("valid url");
+    url.query_pairs_mut()
+        .append_pair("method", "streaming")
+        .append_pair("path", path)
+        .append_pair("type", kind)
+        .append_pair("app_id", "250528");
+    url
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum HlsManifestKind {
+    Master {
+        variants: Vec<Url>,
+    },
+    Media {
+        first_segment: Url,
+        key_uri: Option<Url>,
+        segment_count: usize,
+    },
+    Empty,
+}
+
+fn inspect_hls_manifest(base: &Url, text: &str) -> HlsManifestKind {
+    let trimmed = text.trim_start_matches('\u{feff}').trim_start();
+    if !trimmed.starts_with("#EXTM3U") {
+        return HlsManifestKind::Empty;
+    }
+    let mut is_master = false;
+    let mut expect_variant_uri = false;
+    let mut variants = Vec::new();
+    let mut first_segment: Option<Url> = None;
+    let mut key_uri: Option<Url> = None;
+    let mut segment_count = 0usize;
+
+    for line in trimmed.lines().map(str::trim) {
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with("#EXT-X-STREAM-INF") {
+            is_master = true;
+            expect_variant_uri = true;
+            continue;
+        }
+        if line.starts_with("#EXT-X-KEY") && key_uri.is_none() {
+            if let Some(after) = line.split_once("URI=\"").map(|(_, after)| after) {
+                if let Some((raw, _)) = after.split_once('"') {
+                    if let Some(resolved) =
+                        base.join(raw.trim()).ok().and_then(|u| api::http_url(u.as_str()))
+                    {
+                        key_uri = Some(resolved);
+                    }
+                }
+            }
+            continue;
+        }
+        if line.starts_with('#') {
+            continue;
+        }
+        let Some(resolved) = base
+            .join(line)
+            .ok()
+            .and_then(|u| api::http_url(u.as_str()))
+        else {
+            expect_variant_uri = false;
+            continue;
+        };
+        if expect_variant_uri {
+            variants.push(resolved);
+            expect_variant_uri = false;
+        } else {
+            if first_segment.is_none() {
+                first_segment = Some(resolved);
+            }
+            segment_count += 1;
+        }
+    }
+
+    if is_master {
+        if variants.is_empty() {
+            HlsManifestKind::Empty
+        } else {
+            HlsManifestKind::Master { variants }
+        }
+    } else if let Some(first_segment) = first_segment {
+        HlsManifestKind::Media {
+            first_segment,
+            key_uri,
+            segment_count,
+        }
+    } else {
+        HlsManifestKind::Empty
+    }
+}
+
+fn manifest_has_entries(text: &str) -> bool {
+    text.trim_start_matches('\u{feff}')
+        .lines()
+        .map(str::trim)
+        .any(|line| !line.is_empty() && !line.starts_with('#'))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -872,6 +1204,10 @@ fn parse_baidu_streaming_body(body: &[u8]) -> BaiduStreamReply {
     let stripped = strip_bom_and_ws(body);
     if stripped.starts_with(b"#EXTM3U") {
         let text = String::from_utf8_lossy(stripped).into_owned();
+        if !manifest_has_entries(&text) {
+            trace_cloud(format_args!("baidu-streaming empty-manifest"));
+            return BaiduStreamReply::Invalid;
+        }
         return BaiduStreamReply::Manifest(text);
     }
     let Ok(value) = serde_json::from_slice::<serde_json::Value>(stripped) else {
@@ -920,9 +1256,10 @@ fn resolve_baidu_streaming_url(
     cookie_changed: &mut bool,
     allow_wait: bool,
 ) -> Result<(Url, String), BaiduResolveErr> {
-    let reply = fetch_baidu_streaming_once(http, base_url, active_cookie, cookie_changed)?;
+    let (resolved_url, reply) =
+        fetch_baidu_streaming_once(http, base_url, active_cookie, cookie_changed)?;
     match reply {
-        BaiduStreamReply::Manifest(manifest) => Ok((base_url.clone(), manifest)),
+        BaiduStreamReply::Manifest(manifest) => Ok((resolved_url, manifest)),
         BaiduStreamReply::AuthExpired => Err(BaiduResolveErr::AuthExpired),
         BaiduStreamReply::RateLimited => Err(BaiduResolveErr::RateLimited),
         BaiduStreamReply::Transcoding => Err(BaiduResolveErr::Transcoding),
@@ -930,11 +1267,11 @@ fn resolve_baidu_streaming_url(
             let mut with_token = base_url.clone();
             with_token.query_pairs_mut().append_pair("adToken", &token);
             match fetch_baidu_streaming_once(http, &with_token, active_cookie, cookie_changed)? {
-                BaiduStreamReply::Manifest(manifest) => Ok((with_token, manifest)),
-                BaiduStreamReply::AuthExpired => Err(BaiduResolveErr::AuthExpired),
-                BaiduStreamReply::RateLimited => Err(BaiduResolveErr::RateLimited),
-                BaiduStreamReply::Transcoding => Err(BaiduResolveErr::Transcoding),
-                next_reply => {
+                (token_url, BaiduStreamReply::Manifest(manifest)) => Ok((token_url, manifest)),
+                (_, BaiduStreamReply::AuthExpired) => Err(BaiduResolveErr::AuthExpired),
+                (_, BaiduStreamReply::RateLimited) => Err(BaiduResolveErr::RateLimited),
+                (_, BaiduStreamReply::Transcoding) => Err(BaiduResolveErr::Transcoding),
+                (_, next_reply) => {
                     let (retry_token, retry_wait) = match next_reply {
                         BaiduStreamReply::AdGate {
                             token: next_token,
@@ -983,10 +1320,10 @@ fn finish_baidu_ad_wait(
         .query_pairs_mut()
         .append_pair("adToken", retry_token);
     match fetch_baidu_streaming_once(http, &delayed_url, active_cookie, cookie_changed)? {
-        BaiduStreamReply::Manifest(manifest) => Ok((delayed_url, manifest)),
-        BaiduStreamReply::AuthExpired => Err(BaiduResolveErr::AuthExpired),
-        BaiduStreamReply::RateLimited => Err(BaiduResolveErr::RateLimited),
-        BaiduStreamReply::Transcoding => Err(BaiduResolveErr::Transcoding),
+        (final_url, BaiduStreamReply::Manifest(manifest)) => Ok((final_url, manifest)),
+        (_, BaiduStreamReply::AuthExpired) => Err(BaiduResolveErr::AuthExpired),
+        (_, BaiduStreamReply::RateLimited) => Err(BaiduResolveErr::RateLimited),
+        (_, BaiduStreamReply::Transcoding) => Err(BaiduResolveErr::Transcoding),
         _ => Err(BaiduResolveErr::AdGateExhausted),
     }
 }
@@ -996,48 +1333,222 @@ fn fetch_baidu_streaming_once(
     url: &Url,
     active_cookie: &mut String,
     cookie_changed: &mut bool,
-) -> Result<BaiduStreamReply, BaiduResolveErr> {
-    let response = http
-        .get(url.as_str())
-        .header("User-Agent", BROWSER_UA)
-        .header("Referer", "https://pan.baidu.com/disk/main")
-        .header("Cookie", active_cookie.as_str())
-        .header("Accept-Encoding", "identity")
-        .call()
-        .map_err(|err| BaiduResolveErr::Transport(map_ureq(err)))?;
-    let set = collect_set_cookies(&response);
-    if !set.is_empty() {
-        *active_cookie = merge_cookies(active_cookie, &set);
-        *cookie_changed = true;
+) -> Result<(Url, BaiduStreamReply), BaiduResolveErr> {
+    let mut current = url.clone();
+    for _ in 0..6 {
+        let mut call = http
+            .get(current.as_str())
+            .header("User-Agent", BROWSER_UA)
+            .header("Referer", "https://pan.baidu.com/disk/main")
+            .header("Accept-Encoding", "identity");
+        if crate::relay::cookie_allowed_for(url, &current) {
+            call = call.header("Cookie", active_cookie.as_str());
+        }
+        let response = call
+            .call()
+            .map_err(|err| BaiduResolveErr::Transport(map_ureq(err)))?;
+        let set = collect_set_cookies(&response);
+        if !set.is_empty() {
+            *active_cookie = merge_cookies(active_cookie, &set);
+            *cookie_changed = true;
+        }
+        let status = response.status().as_u16();
+        if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            let Some(next) = response
+                .headers()
+                .get("location")
+                .and_then(|value| value.to_str().ok())
+                .and_then(|loc| current.join(loc).ok())
+                .and_then(|next| api::http_url(next.as_str()))
+            else {
+                return Ok((current, BaiduStreamReply::Invalid));
+            };
+            current = next;
+            continue;
+        }
+        if status == 401 {
+            return Ok((current, BaiduStreamReply::AuthExpired));
+        }
+        let body =
+            read_body_limit(response, MANIFEST_LIMIT).map_err(BaiduResolveErr::Transport)?;
+        if !(200..=299).contains(&status) {
+            trace_cloud(format_args!("baidu-streaming http={status}"));
+            let parsed = parse_baidu_streaming_body(&body);
+            return match parsed {
+                BaiduStreamReply::AuthExpired
+                | BaiduStreamReply::RateLimited
+                | BaiduStreamReply::Transcoding
+                | BaiduStreamReply::AdGate { .. }
+                | BaiduStreamReply::OtherError(_) => Ok((current, parsed)),
+                _ => Ok((current, BaiduStreamReply::Invalid)),
+            };
+        }
+        return Ok((current, parse_baidu_streaming_body(&body)));
     }
-    let status = response.status().as_u16();
-    if status == 401 {
-        return Ok(BaiduStreamReply::AuthExpired);
-    }
-    let body = read_body_limit(response, MANIFEST_LIMIT)
-        .map_err(BaiduResolveErr::Transport)?;
-    if !(200..=299).contains(&status) {
-        trace_cloud(format_args!("baidu-streaming http={status}"));
-        let parsed = parse_baidu_streaming_body(&body);
-        return match parsed {
-            BaiduStreamReply::AuthExpired
-            | BaiduStreamReply::RateLimited
-            | BaiduStreamReply::Transcoding
-            | BaiduStreamReply::AdGate { .. }
-            | BaiduStreamReply::OtherError(_) => Ok(parsed),
-            _ => Ok(BaiduStreamReply::Invalid),
+    Ok((current, BaiduStreamReply::Invalid))
+}
+
+fn finalize_baidu_hls_stream(
+    http: &ureq::Agent,
+    probe_http: &ureq::Agent,
+    manifest_url: &Url,
+    manifest: String,
+    active_cookie: &mut String,
+    cookie_changed: &mut bool,
+    label: &str,
+) -> Option<Stream> {
+    let (media_url, media_manifest, first_segment, key_uri) =
+        match inspect_hls_manifest(manifest_url, &manifest) {
+            HlsManifestKind::Empty => return None,
+            HlsManifestKind::Media {
+                first_segment,
+                key_uri,
+                segment_count,
+            } => {
+                trace_cloud(format_args!(
+                    "baidu-hls-media segments={segment_count} host={}",
+                    first_segment.host_str().unwrap_or("unknown")
+                ));
+                (manifest_url.clone(), manifest, first_segment, key_uri)
+            }
+            HlsManifestKind::Master { variants } => {
+                let mut resolved_media = None;
+                for variant in variants.into_iter().take(3) {
+                    let Ok((var_url, BaiduStreamReply::Manifest(var_manifest))) =
+                        fetch_baidu_streaming_once(http, &variant, active_cookie, cookie_changed)
+                    else {
+                        continue;
+                    };
+                    if let HlsManifestKind::Media {
+                        first_segment,
+                        key_uri,
+                        segment_count,
+                    } = inspect_hls_manifest(&var_url, &var_manifest)
+                    {
+                        trace_cloud(format_args!(
+                            "baidu-hls-variant segments={segment_count} host={}",
+                            first_segment.host_str().unwrap_or("unknown")
+                        ));
+                        resolved_media = Some((var_url, var_manifest, first_segment, key_uri));
+                        break;
+                    }
+                }
+                resolved_media?
+            }
         };
+
+    if !crate::relay::can_rewrite_manifest(&media_url, &media_manifest) {
+        trace_cloud(format_args!("baidu-hls rewrite-rejected"));
+        return None;
     }
-    Ok(parse_baidu_streaming_body(&body))
+
+    let has_endlist = media_manifest
+        .trim_start_matches('\u{feff}')
+        .lines()
+        .any(|line| line.trim() == "#EXT-X-ENDLIST");
+    for headers in baidu_segment_header_candidates(active_cookie, !has_endlist) {
+        match probe_baidu_stream_url(probe_http, &first_segment, &headers, false) {
+            ProbeResult::Hit(hit) if !hit.is_manifest => {}
+            ProbeResult::TransportError => break,
+            _ => continue,
+        }
+        if let Some(key) = key_uri.as_ref() {
+            match probe_baidu_stream_url(probe_http, key, &headers, false) {
+                ProbeResult::Hit(hit) if !hit.is_manifest => {}
+                ProbeResult::TransportError => break,
+                _ => continue,
+            }
+        }
+        trace_cloud(format_args!(
+            "baidu-hls-probe-ok host={} ua={}",
+            first_segment.host_str().unwrap_or("unknown"),
+            headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("user-agent"))
+                .map(|(_, v)| v.as_str())
+                .unwrap_or("-")
+        ));
+        return Some(Stream {
+            url: media_url,
+            headers,
+            manifest: Some(media_manifest),
+            quality_label: label.to_owned(),
+            updated_cookie: (*cookie_changed).then(|| active_cookie.clone()),
+        });
+    }
+
+    trace_cloud(format_args!(
+        "baidu-hls-probe-failed host={}",
+        first_segment.host_str().unwrap_or("unknown")
+    ));
+    None
 }
 
 fn baidu_dlink(
     http: &ureq::Agent,
+    probe_http: &ureq::Agent,
     active_cookie: &mut String,
     cookie_changed: &mut bool,
     path: &str,
+    fs_id: &str,
 ) -> Result<Stream, Error> {
     let mut last_error: Option<Error> = None;
+    let numeric_fs_id = (!fs_id.is_empty() && fs_id.bytes().all(|b| b.is_ascii_digit()))
+        .then_some(fs_id);
+
+    let mut media_url = Url::parse("https://pan.baidu.com/api/mediainfo").expect("valid url");
+    {
+        let mut pairs = media_url.query_pairs_mut();
+        pairs
+            .append_pair("type", "VideoURL")
+            .append_pair("path", path)
+            .append_pair("devuid", "0%1")
+            .append_pair("clienttype", "1")
+            .append_pair("channel", BAIDU_CRACK_CHANNEL)
+            .append_pair("nom3u8", "1")
+            .append_pair("dlink", "1")
+            .append_pair("media", "1")
+            .append_pair("origin", "dlna");
+        if let Some(id) = numeric_fs_id {
+            pairs.append_pair("fs_id", id);
+        }
+    }
+    for media_ua in [BAIDU_NETDISK_UA, BROWSER_UA] {
+        match http
+            .get(media_url.as_str())
+            .header("User-Agent", media_ua)
+            .header("Referer", "https://pan.baidu.com/disk/main")
+            .header("Cookie", active_cookie.as_str())
+            .header("Accept-Encoding", "identity")
+            .call()
+        {
+            Ok(response) => {
+                let set = collect_set_cookies(&response);
+                if !set.is_empty() {
+                    *active_cookie = merge_cookies(active_cookie, &set);
+                    *cookie_changed = true;
+                }
+                if let Ok(body) = read_body(response) {
+                    match parse_baidu_mediainfo(&body) {
+                        Ok(candidates) => {
+                            if let Some(stream) = try_baidu_candidates(
+                                http,
+                                probe_http,
+                                &candidates,
+                                active_cookie,
+                                cookie_changed,
+                            ) {
+                                return Ok(stream);
+                            }
+                        }
+                        Err(Error::AuthExpired) => return Err(Error::AuthExpired),
+                        Err(err) => last_error = Some(prioritize_error(last_error, err)),
+                    }
+                }
+            }
+            Err(err) => last_error = Some(prioritize_error(last_error, map_ureq(err))),
+        }
+    }
 
     let mut locate_url =
         Url::parse("https://d.pcs.baidu.com/rest/2.0/pcs/file").expect("valid url");
@@ -1047,7 +1558,12 @@ fn baidu_dlink(
         .append_pair("app_id", "250528")
         .append_pair("ver", "4.0")
         .append_pair("path", path);
-    for locate_ua in [BAIDU_PAN_UA, BAIDU_P2SP_UA] {
+    for locate_ua in [
+        BAIDU_NETDISK_UA,
+        BAIDU_PAN_UA,
+        BAIDU_SOFTXM_UA,
+        BAIDU_P2SP_UA,
+    ] {
         match http
             .get(locate_url.as_str())
             .header("User-Agent", locate_ua)
@@ -1066,13 +1582,13 @@ fn baidu_dlink(
                         Ok(candidates) => {
                             if let Some(stream) = try_baidu_candidates(
                                 http,
+                                probe_http,
                                 &candidates,
                                 active_cookie,
-                                *cookie_changed,
+                                cookie_changed,
                             ) {
                                 return Ok(stream);
                             }
-                            break;
                         }
                         Err(Error::AuthExpired) => return Err(Error::AuthExpired),
                         Err(err) => last_error = Some(prioritize_error(last_error, err)),
@@ -1083,34 +1599,59 @@ fn baidu_dlink(
         }
     }
 
-    let mut media_url = Url::parse("https://pan.baidu.com/api/mediainfo").expect("valid url");
-    media_url
-        .query_pairs_mut()
-        .append_pair("type", "VideoURL")
-        .append_pair("dlink", "1")
-        .append_pair("path", path);
-    match http
-        .get(media_url.as_str())
-        .header("User-Agent", BROWSER_UA)
-        .header("Referer", "https://pan.baidu.com/disk/main")
-        .header("Cookie", active_cookie.as_str())
-        .header("Accept-Encoding", "identity")
-        .call()
+    let target = serde_json::to_string(&[path]).map_err(|_| Error::InvalidResponse)?;
+    let mut meta_urls = Vec::new();
     {
-        Ok(response) => {
-            let set = collect_set_cookies(&response);
-            if !set.is_empty() {
-                *active_cookie = merge_cookies(active_cookie, &set);
-                *cookie_changed = true;
-            }
-            if let Ok(body) = read_body(response) {
-                match parse_baidu_mediainfo(&body) {
+        let mut meta_dlna = Url::parse("https://pan.baidu.com/api/filemetas").expect("valid url");
+        meta_dlna
+            .query_pairs_mut()
+            .append_pair("target", &target)
+            .append_pair("dlink", "1")
+            .append_pair("web", "5")
+            .append_pair("origin", "dlna");
+        meta_urls.push(meta_dlna);
+    }
+    {
+        let mut meta_web = Url::parse("https://pan.baidu.com/api/filemetas").expect("valid url");
+        meta_web
+            .query_pairs_mut()
+            .append_pair("target", &target)
+            .append_pair("dlink", "1")
+            .append_pair("web", "1");
+        meta_urls.push(meta_web);
+    }
+    if let Some(id) = numeric_fs_id {
+        let mut xpan = Url::parse("https://pan.baidu.com/rest/2.0/xpan/multimedia")
+            .expect("valid url");
+        xpan.query_pairs_mut()
+            .append_pair("method", "filemetas")
+            .append_pair("fsids", &format!("[{id}]"))
+            .append_pair("dlink", "1");
+        meta_urls.push(xpan);
+    }
+    for meta_url in meta_urls {
+        match http
+            .get(meta_url.as_str())
+            .header("User-Agent", BROWSER_UA)
+            .header("Referer", "https://pan.baidu.com/disk/main")
+            .header("Cookie", active_cookie.as_str())
+            .header("Accept-Encoding", "identity")
+            .call()
+        {
+            Ok(response) => {
+                let set = collect_set_cookies(&response);
+                if !set.is_empty() {
+                    *active_cookie = merge_cookies(active_cookie, &set);
+                    *cookie_changed = true;
+                }
+                match read_body(response).and_then(|body| parse_baidu_filemetas(&body)) {
                     Ok(candidates) => {
                         if let Some(stream) = try_baidu_candidates(
                             http,
+                            probe_http,
                             &candidates,
                             active_cookie,
-                            *cookie_changed,
+                            cookie_changed,
                         ) {
                             return Ok(stream);
                         }
@@ -1119,44 +1660,8 @@ fn baidu_dlink(
                     Err(err) => last_error = Some(prioritize_error(last_error, err)),
                 }
             }
+            Err(err) => last_error = Some(prioritize_error(last_error, map_ureq(err))),
         }
-        Err(err) => last_error = Some(prioritize_error(last_error, map_ureq(err))),
-    }
-
-    let target = serde_json::to_string(&[path]).map_err(|_| Error::InvalidResponse)?;
-    let mut meta_url = Url::parse("https://pan.baidu.com/api/filemetas").expect("valid url");
-    meta_url
-        .query_pairs_mut()
-        .append_pair("target", &target)
-        .append_pair("dlink", "1")
-        .append_pair("web", "1");
-    match http
-        .get(meta_url.as_str())
-        .header("User-Agent", BROWSER_UA)
-        .header("Referer", "https://pan.baidu.com/disk/main")
-        .header("Cookie", active_cookie.as_str())
-        .header("Accept-Encoding", "identity")
-        .call()
-    {
-        Ok(response) => {
-            let set = collect_set_cookies(&response);
-            if !set.is_empty() {
-                *active_cookie = merge_cookies(active_cookie, &set);
-                *cookie_changed = true;
-            }
-            match read_body(response).and_then(|body| parse_baidu_filemetas(&body)) {
-                Ok(candidates) => {
-                    if let Some(stream) =
-                        try_baidu_candidates(http, &candidates, active_cookie, *cookie_changed)
-                    {
-                        return Ok(stream);
-                    }
-                }
-                Err(Error::AuthExpired) => return Err(Error::AuthExpired),
-                Err(err) => last_error = Some(prioritize_error(last_error, err)),
-            }
-        }
-        Err(err) => last_error = Some(prioritize_error(last_error, map_ureq(err))),
     }
 
     Err(last_error.unwrap_or(Error::NotPlayable))
@@ -1253,14 +1758,16 @@ fn parse_baidu_filemetas(body: &[u8]) -> Result<Vec<Url>, Error> {
         trace_cloud(format_args!("baidu-filemetas code={code}"));
         return Err(map_baidu_errno(code));
     }
-    let Some(dlink) = value
-        .pointer("/info/0/dlink")
-        .and_then(serde_json::Value::as_str)
-        .and_then(api::http_url)
-    else {
-        return Err(Error::NotPlayable);
-    };
-    Ok(vec![dlink])
+    for ptr in ["/info/0/dlink", "/list/0/dlink"] {
+        if let Some(dlink) = value
+            .pointer(ptr)
+            .and_then(serde_json::Value::as_str)
+            .and_then(api::http_url)
+        {
+            return Ok(vec![dlink]);
+        }
+    }
+    Err(Error::NotPlayable)
 }
 
 fn map_baidu_errno(code: i64) -> Error {
@@ -1274,22 +1781,71 @@ fn map_baidu_errno(code: i64) -> Error {
 
 fn try_baidu_candidates(
     http: &ureq::Agent,
+    probe_http: &ureq::Agent,
     candidates: &[Url],
-    cookie: &str,
-    cookie_changed: bool,
+    active_cookie: &mut String,
+    cookie_changed: &mut bool,
 ) -> Option<Stream> {
+    let profiles: [(&str, bool); 7] = [
+        (BAIDU_NETDISK_UA, true),
+        (BAIDU_PAN_UA, true),
+        (BAIDU_P2SP_UA, true),
+        (BAIDU_SOFTXM_UA, true),
+        (BAIDU_NETDISK_UA, false),
+        (BAIDU_PAN_UA, false),
+        (BROWSER_UA, true),
+    ];
     for candidate in candidates.iter().take(4) {
-        for ua in [BAIDU_PAN_UA, BAIDU_P2SP_UA] {
-            if probe_baidu_media_url(http, candidate, cookie, ua) {
+        for (ua, with_cookie) in profiles {
+            let mut headers = Vec::with_capacity(2);
+            if with_cookie {
+                headers.push(("Cookie".into(), active_cookie.clone()));
+            }
+            headers.push(("User-Agent".into(), ua.to_owned()));
+            let probe = match probe_baidu_stream_url(probe_http, candidate, &headers, true) {
+                ProbeResult::Hit(hit) => hit,
+                ProbeResult::TransportError => break,
+                ProbeResult::Rejected => continue,
+            };
+            {
+                if probe.is_manifest {
+                    if let Ok((manifest_url, BaiduStreamReply::Manifest(manifest))) =
+                        fetch_baidu_streaming_once(
+                            http,
+                            &probe.resolved_url,
+                            active_cookie,
+                            cookie_changed,
+                        )
+                    {
+                        if let Some(stream) = finalize_baidu_hls_stream(
+                            http,
+                            probe_http,
+                            &manifest_url,
+                            manifest,
+                            active_cookie,
+                            cookie_changed,
+                            "原画直连",
+                        ) {
+                            return Some(stream);
+                        }
+                    }
+                    continue;
+                }
+                let mut final_headers = Vec::with_capacity(2);
+                if with_cookie && crate::relay::cookie_allowed_for(candidate, &probe.resolved_url) {
+                    final_headers.push(("Cookie".into(), active_cookie.clone()));
+                }
+                final_headers.push(("User-Agent".into(), ua.to_owned()));
+                trace_cloud(format_args!(
+                    "baidu-dlink-probe-ok ua={ua} cookie={with_cookie} host={}",
+                    probe.resolved_url.host_str().unwrap_or("unknown")
+                ));
                 return Some(Stream {
-                    url: candidate.clone(),
-                    headers: vec![
-                        ("Cookie".into(), cookie.to_owned()),
-                        ("User-Agent".into(), ua.to_owned()),
-                    ],
+                    url: probe.resolved_url,
+                    headers: final_headers,
                     manifest: None,
                     quality_label: "原画直连".to_owned(),
-                    updated_cookie: cookie_changed.then(|| cookie.to_owned()),
+                    updated_cookie: (*cookie_changed).then(|| active_cookie.clone()),
                 });
             }
         }
@@ -1297,19 +1853,69 @@ fn try_baidu_candidates(
     None
 }
 
-fn probe_baidu_media_url(http: &ureq::Agent, candidate: &Url, cookie: &str, ua: &str) -> bool {
+struct ProbeHit {
+    resolved_url: Url,
+    is_manifest: bool,
+}
+
+enum ProbeResult {
+    Hit(ProbeHit),
+    Rejected,
+    TransportError,
+}
+
+fn probe_baidu_stream_url(
+    http: &ureq::Agent,
+    candidate: &Url,
+    headers: &[(String, String)],
+    use_range: bool,
+) -> ProbeResult {
+    if use_range {
+        match probe_baidu_once(http, candidate, headers, Some("bytes=0-")) {
+            ProbeOutcome::Hit(hit) => return ProbeResult::Hit(hit),
+            ProbeOutcome::RetryWithoutRange => {}
+            ProbeOutcome::Rejected => return ProbeResult::Rejected,
+            ProbeOutcome::TransportError => return ProbeResult::TransportError,
+        }
+    }
+    match probe_baidu_once(http, candidate, headers, None) {
+        ProbeOutcome::Hit(hit) => ProbeResult::Hit(hit),
+        ProbeOutcome::RetryWithoutRange | ProbeOutcome::Rejected => ProbeResult::Rejected,
+        ProbeOutcome::TransportError => ProbeResult::TransportError,
+    }
+}
+
+enum ProbeOutcome {
+    Hit(ProbeHit),
+    RetryWithoutRange,
+    Rejected,
+    TransportError,
+}
+
+fn probe_baidu_once(
+    http: &ureq::Agent,
+    candidate: &Url,
+    headers: &[(String, String)],
+    range: Option<&str>,
+) -> ProbeOutcome {
     let mut current = candidate.clone();
     for _ in 0..6 {
         let mut call = http
             .get(current.as_str())
-            .header("User-Agent", ua)
-            .header("Range", "bytes=0-1")
             .header("Accept-Encoding", "identity");
-        if crate::relay::cookie_allowed_for(candidate, &current) {
-            call = call.header("Cookie", cookie);
+        for (name, value) in headers {
+            if name.eq_ignore_ascii_case("cookie")
+                && !crate::relay::cookie_allowed_for(candidate, &current)
+            {
+                continue;
+            }
+            call = call.header(name.as_str(), value.as_str());
+        }
+        if let Some(range) = range {
+            call = call.header("Range", range);
         }
         let Ok(response) = call.call() else {
-            return false;
+            return ProbeOutcome::TransportError;
         };
         let status = response.status().as_u16();
         if matches!(status, 301 | 302 | 303 | 307 | 308) {
@@ -1320,17 +1926,20 @@ fn probe_baidu_media_url(http: &ureq::Agent, candidate: &Url, cookie: &str, ua: 
                 .and_then(|loc| current.join(loc).ok())
                 .and_then(|url| api::http_url(url.as_str()))
             else {
-                return false;
+                return ProbeOutcome::Rejected;
             };
             current = next;
             continue;
         }
+        if range.is_some() && matches!(status, 400 | 416) {
+            return ProbeOutcome::RetryWithoutRange;
+        }
         if !matches!(status, 200 | 206) {
             trace_cloud(format_args!(
-                "baidu-probe ua={ua} status={status} host={}",
+                "baidu-probe status={status} host={}",
                 current.host_str().unwrap_or("unknown")
             ));
-            return false;
+            return ProbeOutcome::Rejected;
         }
         let content_type = response
             .headers()
@@ -1339,7 +1948,7 @@ fn probe_baidu_media_url(http: &ureq::Agent, candidate: &Url, cookie: &str, ua: 
             .unwrap_or_default()
             .to_ascii_lowercase();
         if content_type.contains("json") || content_type.contains("html") {
-            return false;
+            return ProbeOutcome::Rejected;
         }
         let mut sample = Vec::new();
         let _ = response
@@ -1348,9 +1957,15 @@ fn probe_baidu_media_url(http: &ureq::Agent, candidate: &Url, cookie: &str, ua: 
             .take(64)
             .read_to_end(&mut sample);
         if sample.is_empty() {
-            return false;
+            return ProbeOutcome::Rejected;
         }
         let trimmed = strip_bom_and_ws(&sample);
+        if trimmed.starts_with(b"#EXTM3U") {
+            return ProbeOutcome::Hit(ProbeHit {
+                resolved_url: current,
+                is_manifest: true,
+            });
+        }
         if trimmed.starts_with(b"{")
             || (trimmed.starts_with(b"<")
                 && (trimmed.len() >= 5
@@ -1359,11 +1974,14 @@ fn probe_baidu_media_url(http: &ureq::Agent, candidate: &Url, cookie: &str, ua: 
                             .get(..9)
                             .is_some_and(|head| head.eq_ignore_ascii_case(b"<!doctype")))))
         {
-            return false;
+            return ProbeOutcome::Rejected;
         }
-        return true;
+        return ProbeOutcome::Hit(ProbeHit {
+            resolved_url: current,
+            is_manifest: false,
+        });
     }
-    false
+    ProbeOutcome::Rejected
 }
 
 fn prioritize_error(existing: Option<Error>, next: Error) -> Error {
@@ -2116,6 +2734,17 @@ mod tests {
         )
         .unwrap();
         assert_eq!(metas[0].as_str(), "https://d.pcs.baidu.com/file/meta");
+
+        let xpan_metas = parse_baidu_filemetas(
+            br#"{"errno":0,"list":[{"dlink":"https://d.pcs.baidu.com/file/xpan"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(xpan_metas[0].as_str(), "https://d.pcs.baidu.com/file/xpan");
+
+        assert_eq!(
+            parse_baidu_streaming_body(b"#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-ENDLIST\n"),
+            BaiduStreamReply::Invalid
+        );
     }
 
     #[test]
@@ -2160,5 +2789,265 @@ mod tests {
         assert!(manifest.starts_with("#EXTM3U"));
         assert!(changed);
         assert!(cookie.contains("PANPSC=fresh"));
+    }
+
+    #[test]
+    fn baidu_hls_probe_switches_to_pan_ua_when_browser_ua_gets_403() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let addr = server.server_addr().to_ip().unwrap();
+        let handle = std::thread::spawn(move || {
+            for _ in 0..16 {
+                let Ok(Some(req)) = server.recv_timeout(Duration::from_secs(2)) else {
+                    break;
+                };
+                let ua = req
+                    .headers()
+                    .iter()
+                    .find(|h| h.field.equiv("User-Agent"))
+                    .map(|h| h.value.as_str())
+                    .unwrap_or("");
+                if req.url() == "/master.m3u8" {
+                    let body = format!(
+                        "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=800000\nhttp://{addr}/media.m3u8\n"
+                    );
+                    let _ = req.respond(tiny_http::Response::from_string(body));
+                } else if req.url() == "/media.m3u8" {
+                    let body = format!(
+                        "#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:4.0,\nhttp://{addr}/seg0.ts?range=0-63\n"
+                    );
+                    let _ = req.respond(tiny_http::Response::from_string(body));
+                } else if req.url().starts_with("/seg0.ts") {
+                    if ua == BAIDU_PAN_UA {
+                        let ts = vec![0x47u8; 64];
+                        let _ = req.respond(tiny_http::Response::from_data(ts));
+                        break;
+                    } else {
+                        let _ = req.respond(tiny_http::Response::empty(403));
+                    }
+                }
+            }
+        });
+        let http = api::agent(Duration::from_secs(5));
+        let probe_http = api::agent(Duration::from_secs(5));
+        let master_url = Url::parse(&format!("http://{addr}/master.m3u8")).unwrap();
+        let mut cookie = "BDUSS=vip; STOKEN=abc".to_owned();
+        let mut changed = false;
+        let (resolved_url, manifest) =
+            resolve_baidu_streaming_url(&http, &master_url, &mut cookie, &mut changed, false)
+                .unwrap();
+        let stream = finalize_baidu_hls_stream(
+            &http,
+            &probe_http,
+            &resolved_url,
+            manifest,
+            &mut cookie,
+            &mut changed,
+            "480p 流畅",
+        )
+        .unwrap();
+        handle.join().unwrap();
+        assert_eq!(stream.url.path(), "/media.m3u8");
+        assert!(stream
+            .manifest
+            .as_deref()
+            .unwrap()
+            .contains("/seg0.ts?range=0-63"));
+        assert!(stream
+            .headers
+            .iter()
+            .any(|(k, v)| k == "User-Agent" && v == BAIDU_PAN_UA));
+        assert!(!stream.headers.iter().any(|(k, _)| k == "Referer"));
+    }
+
+    #[test]
+    fn baidu_probe_rejects_hitcode104_open_range_trap() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let addr = server.server_addr().to_ip().unwrap();
+        let handle = std::thread::spawn(move || {
+            for _ in 0..4 {
+                let Ok(Some(req)) = server.recv_timeout(Duration::from_secs(2)) else {
+                    break;
+                };
+                let range = req
+                    .headers()
+                    .iter()
+                    .find(|h| h.field.equiv("Range"))
+                    .map(|h| h.value.as_str().to_owned());
+                if req.url() == "/trap.mp4" {
+                    if range.as_deref() == Some("bytes=0-63") {
+                        let resp = tiny_http::Response::from_data(vec![0u8; 64])
+                            .with_status_code(206);
+                        let _ = req.respond(resp);
+                    } else {
+                        let resp = tiny_http::Response::from_string(
+                            r#"{"error_code":31326,"error_msg":"user is not authorized, hitcode:104"}"#,
+                        )
+                        .with_status_code(403);
+                        let _ = req.respond(resp);
+                    }
+                } else if req.url() == "/good.mp4" {
+                    if range.as_deref() == Some("bytes=0-") {
+                        let resp = tiny_http::Response::from_data(vec![0x00, 0x00, 0x00, 0x18, b'f', b't', b'y', b'p'])
+                            .with_status_code(206);
+                        let _ = req.respond(resp);
+                        break;
+                    } else {
+                        let _ = req.respond(tiny_http::Response::empty(403));
+                    }
+                }
+            }
+        });
+        let http = api::agent(Duration::from_secs(5));
+        let headers = vec![("User-Agent".into(), BAIDU_NETDISK_UA.into())];
+        let trap_url = Url::parse(&format!("http://{addr}/trap.mp4")).unwrap();
+        let good_url = Url::parse(&format!("http://{addr}/good.mp4")).unwrap();
+        assert!(matches!(
+            probe_baidu_stream_url(&http, &trap_url, &headers, true),
+            ProbeResult::Rejected
+        ));
+        assert!(matches!(
+            probe_baidu_stream_url(&http, &good_url, &headers, true),
+            ProbeResult::Hit(ProbeHit { is_manifest: false, .. })
+        ));
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn baidu_hls_non_endlist_keeps_cookie_for_live_refresh() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let addr = server.server_addr().to_ip().unwrap();
+        let handle = std::thread::spawn(move || {
+            for _ in 0..4 {
+                let Ok(Some(req)) = server.recv_timeout(Duration::from_secs(2)) else {
+                    break;
+                };
+                let _ = req.respond(tiny_http::Response::from_data(vec![0x47u8; 64]));
+            }
+        });
+        let http = api::agent(Duration::from_secs(5));
+        let probe_http = api::agent(Duration::from_secs(5));
+        let media_url = Url::parse(&format!("http://{addr}/api/streaming")).unwrap();
+        let mut cookie = "BDUSS=vip; STOKEN=abc".to_owned();
+        let mut changed = false;
+
+        let live_manifest = format!("#EXTM3U\n#EXTINF:4.0,\nhttp://{addr}/seg0.ts\n");
+        let live_stream = finalize_baidu_hls_stream(
+            &http,
+            &probe_http,
+            &media_url,
+            live_manifest,
+            &mut cookie,
+            &mut changed,
+            "720p 超清",
+        )
+        .unwrap();
+        assert!(live_stream
+            .headers
+            .iter()
+            .any(|(k, v)| k == "Cookie" && v.contains("BDUSS=vip")));
+
+        let vod_manifest =
+            format!("#EXTM3U\n#EXTINF:4.0,\nhttp://{addr}/seg0.ts\n#EXT-X-ENDLIST\n");
+        let vod_stream = finalize_baidu_hls_stream(
+            &http,
+            &probe_http,
+            &media_url,
+            vod_manifest,
+            &mut cookie,
+            &mut changed,
+            "720p 超清",
+        )
+        .unwrap();
+        assert!(!vod_stream.headers.iter().any(|(k, _)| k == "Cookie"));
+        drop(handle);
+    }
+
+    #[test]
+    fn baidu_profile_31341_continues_to_next_candidate_and_retries_after_wait() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let addr = server.server_addr().to_ip().unwrap();
+        let handle = std::thread::spawn(move || {
+            let mut slow_hits = 0usize;
+            for _ in 0..16 {
+                let Ok(Some(req)) = server.recv_timeout(Duration::from_secs(2)) else {
+                    break;
+                };
+                match req.url() {
+                    "/fast-31341" => {
+                        let resp = tiny_http::Response::from_string(
+                            r#"{"errno":31341,"errmsg":"be transcoding"}"#,
+                        )
+                        .with_status_code(400);
+                        let _ = req.respond(resp);
+                    }
+                    "/fast-ok" => {
+                        let body = format!(
+                            "#EXTM3U\n#EXTINF:4.0,\nhttp://{addr}/seg.ts\n#EXT-X-ENDLIST\n"
+                        );
+                        let _ = req.respond(tiny_http::Response::from_string(body));
+                    }
+                    "/slow-transcode" => {
+                        slow_hits += 1;
+                        if slow_hits == 1 {
+                            let resp = tiny_http::Response::from_string(
+                                r#"{"errno":31341,"errmsg":"be transcoding"}"#,
+                            )
+                            .with_status_code(400);
+                            let _ = req.respond(resp);
+                        } else {
+                            let body = format!("#EXTM3U\n#EXTINF:4.0,\nhttp://{addr}/seg.ts\n");
+                            let _ = req.respond(tiny_http::Response::from_string(body));
+                        }
+                    }
+                    "/seg.ts" => {
+                        let _ = req.respond(tiny_http::Response::from_data(vec![0x47u8; 64]));
+                    }
+                    _ => {
+                        let _ = req.respond(tiny_http::Response::empty(404));
+                    }
+                }
+            }
+        });
+        let http = api::agent(Duration::from_secs(5));
+        let probe_http = api::agent(Duration::from_secs(5));
+        let mut cookie = "BDUSS=vip".to_owned();
+        let mut changed = false;
+        let mut waited_transcode = false;
+        let mut waited_ad = false;
+        let mut last_error = None;
+
+        let fast_attempt = resolve_baidu_profile_candidates(
+            &http,
+            &probe_http,
+            vec![
+                Url::parse(&format!("http://{addr}/fast-31341")).unwrap(),
+                Url::parse(&format!("http://{addr}/fast-ok")).unwrap(),
+            ],
+            &mut cookie,
+            &mut changed,
+            "720p 超清",
+            Duration::from_millis(20),
+            &mut waited_transcode,
+            &mut waited_ad,
+            &mut last_error,
+        );
+        assert!(matches!(fast_attempt, ProfileAttempt::Stream(_)));
+        assert!(!waited_transcode);
+
+        let slow_attempt = resolve_baidu_profile_candidates(
+            &http,
+            &probe_http,
+            vec![Url::parse(&format!("http://{addr}/slow-transcode")).unwrap()],
+            &mut cookie,
+            &mut changed,
+            "720p 超清",
+            Duration::from_millis(20),
+            &mut waited_transcode,
+            &mut waited_ad,
+            &mut last_error,
+        );
+        assert!(matches!(slow_attempt, ProfileAttempt::Stream(_)));
+        assert!(waited_transcode);
+        drop(handle);
     }
 }

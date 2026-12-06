@@ -8,7 +8,7 @@ use std::time::Duration;
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 use url::Url;
 
-const MANIFEST_LIMIT: u64 = 2 * 1024 * 1024;
+const MANIFEST_LIMIT: u64 = 6 * 1024 * 1024;
 const PROXY_PATH: &str = "/api/proxy";
 const CUSTOM_PATH: &str = "/c/";
 const MAX_TARGETS: usize = 32_768;
@@ -84,6 +84,12 @@ impl TargetStore {
     }
 }
 
+struct InlineManifest {
+    key: String,
+    body: String,
+    is_vod: bool,
+}
+
 enum Mode {
     LibreTv {
         server: Url,
@@ -92,7 +98,7 @@ enum Mode {
     Custom {
         headers: Vec<(String, String)>,
         targets: Mutex<TargetStore>,
-        inline_manifest: Mutex<Option<(String, String)>>,
+        inline_manifest: Mutex<Option<InlineManifest>>,
     },
 }
 
@@ -153,6 +159,10 @@ impl Relay {
             .register_entry(target)
             .ok_or(Error::InvalidResponse)?;
         if let (Some(manifest_text), Some(key)) = (initial_manifest, entry_key) {
+            let is_vod = manifest_text
+                .trim_start_matches('\u{feff}')
+                .lines()
+                .any(|line| line.trim() == "#EXT-X-ENDLIST");
             if let Some(rewritten) = rewrite_manifest(&manifest_text, |value| {
                 let resolved = resolve_hls_uri(target, value)?;
                 route.register_url(&resolved).map(|url| url.to_string())
@@ -162,9 +172,15 @@ impl Relay {
                 } = &route.mode
                 {
                     if let Ok(mut guard) = inline_manifest.lock() {
-                        *guard = Some((key, rewritten));
+                        *guard = Some(InlineManifest {
+                            key,
+                            body: rewritten,
+                            is_vod,
+                        });
                     }
                 }
+            } else {
+                route.record_error("Manifest parse/rewrite failed");
             }
         }
         let stop = Arc::new(AtomicBool::new(false));
@@ -315,7 +331,7 @@ impl Route {
         let manifest = content_type.contains("mpegurl")
             || target.path().to_ascii_lowercase().ends_with(".m3u8");
         if is_head {
-            let headers = copy_media_headers(incoming.headers(), manifest);
+            let headers = copy_media_headers(incoming.headers(), manifest, false);
             let length = incoming
                 .headers()
                 .get("content-length")
@@ -368,7 +384,7 @@ impl Route {
             }
             return;
         }
-        let headers = copy_media_headers(incoming.headers(), false);
+        let headers = copy_media_headers(incoming.headers(), false, range.is_some() && status == 200);
         let length = incoming
             .headers()
             .get("content-length")
@@ -415,7 +431,7 @@ impl Route {
         is_head: bool,
         headers: &[(String, String)],
         targets: &Mutex<TargetStore>,
-        inline_manifest: &Mutex<Option<(String, String)>>,
+        inline_manifest: &Mutex<Option<InlineManifest>>,
     ) {
         let key = request
             .url()
@@ -426,12 +442,18 @@ impl Route {
             let _ = request.respond(Response::empty(404));
             return;
         };
-        if let Some(body) = inline_manifest.lock().ok().and_then(|guard| {
-            guard
-                .as_ref()
-                .filter(|(entry_key, _)| entry_key == key)
-                .map(|(_, content)| content.clone())
-        }) {
+        let cached_manifest = inline_manifest.lock().ok().and_then(|mut guard| {
+            let matches = guard.as_ref().is_some_and(|entry| entry.key == key);
+            if !matches {
+                return None;
+            }
+            if is_head || guard.as_ref().is_some_and(|entry| entry.is_vod) {
+                guard.as_ref().map(|entry| entry.body.clone())
+            } else {
+                guard.take().map(|entry| entry.body)
+            }
+        });
+        if let Some(body) = cached_manifest {
             let header = Header::from_bytes("Content-Type", "application/vnd.apple.mpegurl")
                 .expect("valid header");
             if is_head {
@@ -501,7 +523,8 @@ impl Route {
             .and_then(|value| value.to_str().ok())
             .unwrap_or_default()
             .to_ascii_lowercase();
-        let resp_headers = copy_media_headers(incoming.headers(), false);
+        let strip_accept_ranges = range.is_some() && status == 200;
+        let resp_headers = copy_media_headers(incoming.headers(), false, strip_accept_ranges);
         let length = incoming
             .headers()
             .get("content-length")
@@ -519,7 +542,11 @@ impl Route {
             return;
         }
 
-        if status == 206 && range.is_some() {
+        if status == 206
+            && range.is_some()
+            && !content_type.contains("json")
+            && !content_type.contains("html")
+        {
             let body = incoming.into_body().into_reader();
             let _ = request.respond(Response::new(
                 StatusCode(status),
@@ -600,7 +627,7 @@ impl Route {
     ) -> Result<(Url, ureq::http::Response<ureq::Body>), String> {
         if is_head {
             let (url, response) = self.follow_custom(target, headers, range, true)?;
-            if !matches!(response.status().as_u16(), 405 | 501) {
+            if !matches!(response.status().as_u16(), 400 | 403 | 405 | 501) {
                 return Ok((url, response));
             }
         }
@@ -673,10 +700,17 @@ impl Route {
     }
 }
 
-fn copy_media_headers(headers: &ureq::http::HeaderMap, force_m3u8: bool) -> Vec<Header> {
+fn copy_media_headers(
+    headers: &ureq::http::HeaderMap,
+    force_m3u8: bool,
+    strip_accept_ranges: bool,
+) -> Vec<Header> {
     let mut out: Vec<Header> = ["Content-Type", "Accept-Ranges", "Content-Range"]
         .into_iter()
         .filter_map(|name| {
+            if strip_accept_ranges && name.eq_ignore_ascii_case("Accept-Ranges") {
+                return Header::from_bytes("Accept-Ranges", "none").ok();
+            }
             if force_m3u8 && name.eq_ignore_ascii_case("Content-Type") {
                 return Header::from_bytes("Content-Type", "application/vnd.apple.mpegurl").ok();
             }
@@ -685,6 +719,15 @@ fn copy_media_headers(headers: &ureq::http::HeaderMap, force_m3u8: bool) -> Vec<
                 .and_then(|value| Header::from_bytes(name, value.as_bytes()).ok())
         })
         .collect();
+    if strip_accept_ranges
+        && !out
+            .iter()
+            .any(|header| header.field.equiv("Accept-Ranges"))
+    {
+        if let Ok(header) = Header::from_bytes("Accept-Ranges", "none") {
+            out.push(header);
+        }
+    }
     if force_m3u8
         && !out
             .iter()
@@ -836,6 +879,13 @@ pub(crate) fn cookie_allowed_for(initial: &Url, current: &Url) -> bool {
     let quark = [".quark.cn", ".uc.cn"];
     (same_family(a, &baidu) && same_family(b, &baidu))
         || (same_family(a, &quark) && same_family(b, &quark))
+}
+
+pub(crate) fn can_rewrite_manifest(base: &Url, text: &str) -> bool {
+    rewrite_manifest(text, |value| {
+        resolve_hls_uri(base, value).map(|url| url.to_string())
+    })
+    .is_some()
 }
 
 fn proxy_target(server: &Url, address: &str) -> Option<Url> {
@@ -996,5 +1046,161 @@ mod tests {
             classify_prefix(bom_m3u8, "application/octet-stream", "/api/streaming"),
             PrefixKind::Manifest
         );
+    }
+
+    #[test]
+    fn head_403_falls_back_to_get_and_range_200_strips_accept_ranges() {
+        let server = Arc::new(Server::http("127.0.0.1:0").unwrap());
+        let addr = server.server_addr();
+        let upstream_url = Url::parse(&format!("http://{addr}/video.ts?range=0-15")).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = stop.clone();
+        let server_bg = server.clone();
+        let handle = thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                if let Ok(Some(req)) = server_bg.recv_timeout(Duration::from_millis(50)) {
+                    if *req.method() == Method::Head {
+                        let _ = req.respond(Response::empty(403));
+                    } else {
+                        let body = vec![0x47u8; 32];
+                        let resp = Response::new(
+                            StatusCode(200),
+                            vec![
+                                Header::from_bytes("Content-Type", "application/octet-stream")
+                                    .unwrap(),
+                                Header::from_bytes("Accept-Ranges", "bytes").unwrap(),
+                            ],
+                            Cursor::new(body.clone()),
+                            Some(body.len()),
+                            None,
+                        );
+                        let _ = req.respond(resp);
+                    }
+                }
+            }
+        });
+        let (_relay, entry) = Relay::open_headers_with_manifest(
+            &upstream_url,
+            vec![("User-Agent".into(), "pan.baidu.com".into())],
+            None,
+        )
+        .unwrap();
+        let http = api::agent(Duration::from_secs(5));
+        let head = http.head(entry.as_str()).call().unwrap();
+        assert_eq!(head.status().as_u16(), 200);
+        let ranged = http
+            .get(entry.as_str())
+            .header("Range", "bytes=10-20")
+            .call()
+            .unwrap();
+        assert_eq!(ranged.status().as_u16(), 200);
+        assert_eq!(
+            ranged
+                .headers()
+                .get("accept-ranges")
+                .and_then(|v| v.to_str().ok()),
+            Some("none")
+        );
+        stop.store(true, Ordering::Relaxed);
+        let _ = handle.join();
+    }
+
+    #[test]
+    fn vod_inline_manifest_stays_cached_while_live_manifest_refreshes_upstream() {
+        let server = Arc::new(Server::http("127.0.0.1:0").unwrap());
+        let addr = server.server_addr().to_ip().unwrap();
+        let upstream_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let saw_cookie = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let server_bg = server.clone();
+        let hits_bg = upstream_hits.clone();
+        let cookie_bg = saw_cookie.clone();
+        let stop_bg = stop.clone();
+        let handle = thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                if let Ok(Some(req)) = server_bg.recv_timeout(Duration::from_millis(50)) {
+                    hits_bg.fetch_add(1, Ordering::Relaxed);
+                    if req
+                        .headers()
+                        .iter()
+                        .any(|h| h.field.equiv("Cookie") && h.value.as_str().contains("BDUSS=vip"))
+                    {
+                        cookie_bg.store(true, Ordering::Relaxed);
+                    }
+                    if req.url() == "/vod.m3u8" {
+                        let _ = req.respond(Response::empty(500));
+                    } else {
+                        let grown = format!(
+                            "#EXTM3U\n#EXTINF:4.0,\nhttp://{addr}/seg0.ts\n#EXTINF:4.0,\nhttp://{addr}/seg1.ts\n#EXTINF:4.0,\nhttp://{addr}/seg2.ts\n#EXT-X-ENDLIST\n"
+                        );
+                        let _ = req.respond(Response::from_string(grown));
+                    }
+                }
+            }
+        });
+
+        let http = api::agent(Duration::from_secs(5));
+        let vod_url = Url::parse(&format!("http://{addr}/vod.m3u8")).unwrap();
+        let vod_manifest =
+            format!("#EXTM3U\n#EXTINF:4.0,\nhttp://{addr}/seg0.ts\n#EXT-X-ENDLIST\n");
+        let (_vod_relay, vod_entry) =
+            Relay::open_headers_with_manifest(&vod_url, vec![], Some(vod_manifest)).unwrap();
+        assert_eq!(http.head(vod_entry.as_str()).call().unwrap().status().as_u16(), 200);
+        for _ in 0..2 {
+            let resp = http.get(vod_entry.as_str()).call().unwrap();
+            assert_eq!(resp.status().as_u16(), 200);
+        }
+        assert_eq!(upstream_hits.load(Ordering::Relaxed), 0);
+
+        let live_url = Url::parse(&format!("http://{addr}/live.m3u8")).unwrap();
+        let live_manifest = format!(
+            "#EXTM3U\n#EXTINF:4.0,\nhttp://{addr}/seg0.ts\n#EXTINF:4.0,\nhttp://{addr}/seg1.ts\n"
+        );
+        let (_live_relay, live_entry) = Relay::open_headers_with_manifest(
+            &live_url,
+            vec![("Cookie".into(), "BDUSS=vip".into())],
+            Some(live_manifest),
+        )
+        .unwrap();
+
+        assert_eq!(http.head(live_entry.as_str()).call().unwrap().status().as_u16(), 200);
+        assert_eq!(upstream_hits.load(Ordering::Relaxed), 0);
+
+        let mut first_body = String::new();
+        http.get(live_entry.as_str())
+            .call()
+            .unwrap()
+            .into_body()
+            .into_reader()
+            .read_to_string(&mut first_body)
+            .unwrap();
+        assert_eq!(upstream_hits.load(Ordering::Relaxed), 0);
+        let first_urls: Vec<&str> = first_body
+            .lines()
+            .filter(|line| line.starts_with("http://127.0.0.1"))
+            .collect();
+        assert_eq!(first_urls.len(), 2);
+
+        let mut second_body = String::new();
+        http.get(live_entry.as_str())
+            .call()
+            .unwrap()
+            .into_body()
+            .into_reader()
+            .read_to_string(&mut second_body)
+            .unwrap();
+        assert_eq!(upstream_hits.load(Ordering::Relaxed), 1);
+        assert!(saw_cookie.load(Ordering::Relaxed));
+        let second_urls: Vec<&str> = second_body
+            .lines()
+            .filter(|line| line.starts_with("http://127.0.0.1"))
+            .collect();
+        assert_eq!(second_urls.len(), 3);
+        assert_eq!(second_urls[0], first_urls[0]);
+        assert_eq!(second_urls[1], first_urls[1]);
+        assert_ne!(second_urls[2], first_urls[1]);
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = handle.join();
     }
 }

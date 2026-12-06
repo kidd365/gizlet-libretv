@@ -33,8 +33,169 @@ const QR_POLL_EVERY: Duration = Duration::from_secs(2);
 const HUD_TIMEOUT: Duration = Duration::from_secs(4);
 const AUTO_NEXT_DELAY: Duration = Duration::from_secs(3);
 const TOAST_TTL: Duration = Duration::from_secs(3);
-const EXIT_ARM_TTL: Duration = Duration::from_millis(2600);
 static EXIT: AtomicBool = AtomicBool::new(false);
+const BTN_MODE: usize = 0x13c;
+
+struct FnEdgeDetector {
+    was_down: bool,
+}
+
+impl FnEdgeDetector {
+    fn new(initial_down: bool) -> Self {
+        Self {
+            was_down: initial_down,
+        }
+    }
+
+    fn update(&mut self, now_down: bool) -> bool {
+        let pressed = !self.was_down && now_down;
+        self.was_down = now_down;
+        pressed
+    }
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn key_bit_is_set(bits: &[u8], code: usize) -> bool {
+    bits.get(code / 8)
+        .is_some_and(|byte| byte & (1 << (code % 8)) != 0)
+}
+
+#[cfg(target_os = "linux")]
+struct FnExitWatcher {
+    devices: std::collections::HashMap<PathBuf, fs::File>,
+    ignored: std::collections::HashSet<PathBuf>,
+    scanned: Option<Instant>,
+    edge: FnEdgeDetector,
+}
+
+#[cfg(target_os = "linux")]
+impl FnExitWatcher {
+    const EV_KEY: u16 = 0x01;
+    const KEY_BYTES: usize = 0x300 / 8;
+    const EVIOCGKEY: libc::c_ulong =
+        (2 << 30) | ((Self::KEY_BYTES as libc::c_ulong) << 16) | (0x45 << 8) | 0x18;
+    const EVIOCGBIT_KEY: libc::c_ulong =
+        (2 << 30) | ((Self::KEY_BYTES as libc::c_ulong) << 16) | (0x45 << 8) | 0x21;
+
+    fn open() -> Self {
+        let mut watcher = Self {
+            devices: std::collections::HashMap::new(),
+            ignored: std::collections::HashSet::new(),
+            scanned: None,
+            edge: FnEdgeDetector::new(false),
+        };
+        watcher.scan();
+        let (initial, _) = watcher.sample_state();
+        watcher.edge = FnEdgeDetector::new(initial);
+        watcher
+    }
+
+    fn scan(&mut self) {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        self.scanned = Some(Instant::now());
+        self.devices.retain(|path, _| path.exists());
+        self.ignored.retain(|path| path.exists());
+        let Ok(entries) = fs::read_dir("/dev/input") else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !entry.file_name().to_string_lossy().starts_with("event")
+                || self.devices.contains_key(&path)
+                || self.ignored.contains(&path)
+            {
+                continue;
+            }
+            let Ok(file) = fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+                .open(&path)
+            else {
+                continue;
+            };
+            let mut key_bits = [0u8; Self::KEY_BYTES];
+            let ok = unsafe {
+                libc::ioctl(
+                    file.as_raw_fd(),
+                    Self::EVIOCGBIT_KEY as _,
+                    key_bits.as_mut_ptr(),
+                )
+            } >= 0;
+            if ok && key_bit_is_set(&key_bits, BTN_MODE) {
+                self.devices.insert(path, file);
+            } else {
+                self.ignored.insert(path);
+            }
+        }
+    }
+
+    fn sample_state(&mut self) -> (bool, bool) {
+        use std::os::fd::AsRawFd;
+
+        let mut down = false;
+        let mut event_pressed = false;
+        let mut gone = Vec::new();
+        for (path, file) in &self.devices {
+            let fd = file.as_raw_fd();
+            let mut bits = [0u8; Self::KEY_BYTES];
+            if unsafe {
+                libc::ioctl(fd, Self::EVIOCGKEY as _, bits.as_mut_ptr())
+            } < 0
+            {
+                gone.push(path.clone());
+                continue;
+            }
+            if key_bit_is_set(&bits, BTN_MODE) {
+                down = true;
+            }
+            let mut ev: libc::input_event = unsafe { std::mem::zeroed() };
+            let ev_size = std::mem::size_of::<libc::input_event>();
+            for _ in 0..64 {
+                let read = unsafe {
+                    libc::read(fd, (&mut ev as *mut libc::input_event).cast(), ev_size)
+                };
+                if read as usize == ev_size {
+                    if ev.type_ == Self::EV_KEY && ev.code as usize == BTN_MODE && ev.value == 1 {
+                        event_pressed = true;
+                    }
+                } else {
+                    break;
+                }
+            }
+        }
+        for path in gone {
+            self.devices.remove(&path);
+        }
+        (down, event_pressed)
+    }
+
+    fn poll_pressed(&mut self) -> bool {
+        if self
+            .scanned
+            .is_none_or(|at| at.elapsed() >= Duration::from_secs(2))
+        {
+            self.scan();
+        }
+        let (down, event_pressed) = self.sample_state();
+        self.edge.update(down) || event_pressed
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+struct FnExitWatcher;
+
+#[cfg(not(target_os = "linux"))]
+impl FnExitWatcher {
+    fn open() -> Self {
+        Self
+    }
+
+    fn poll_pressed(&mut self) -> bool {
+        false
+    }
+}
 
 fn main() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -540,8 +701,7 @@ pub(crate) struct App {
     pub(crate) notice: Option<(Notice, Option<api::Error>)>,
     pub(crate) toast: Option<(u64, String, Instant)>,
     toast_seq: u64,
-    exit_armed_at: Option<Instant>,
-    exit_toast_seq: Option<u64>,
+    fn_exit: FnExitWatcher,
     startup: Option<Startup>,
 }
 
@@ -668,8 +828,7 @@ impl App {
             notice,
             toast: None,
             toast_seq: 0,
-            exit_armed_at: None,
-            exit_toast_seq: None,
+            fn_exit: FnExitWatcher::open(),
             startup: start.map(|start| Startup { start, drew: false }),
         };
         app.enqueue_discover_covers(Category::MovieWeekly);
@@ -680,15 +839,6 @@ impl App {
     fn show_toast(&mut self, message: impl Into<String>) {
         self.toast_seq += 1;
         self.toast = Some((self.toast_seq, message.into(), Instant::now()));
-    }
-
-    fn disarm_exit(&mut self) {
-        self.exit_armed_at = None;
-        if let Some(seq) = self.exit_toast_seq.take() {
-            if self.toast.as_ref().is_some_and(|(id, _, _)| *id == seq) {
-                self.toast = None;
-            }
-        }
     }
 
     pub(crate) fn current_posters(&self) -> &[PosterItem] {
@@ -1867,7 +2017,6 @@ impl App {
         }
         self.route = Route::Playback;
         self.notice = None;
-        self.disarm_exit();
         self.active = Some(Active {
             media: Playback::open(request.clone(), start_ms),
             request,
@@ -2122,43 +2271,20 @@ impl rayui::App for App {
         ui::view(self)
     }
 
-    fn update(&mut self, message: Msg, cx: &mut Cx) {
-        if !matches!(message, Msg::Back) {
-            self.disarm_exit();
-        }
+    fn update(&mut self, message: Msg, _cx: &mut Cx) {
         match message {
             Msg::Back => match self.route {
                 Route::Home => {
                     if self.tab == Tab::Baidu && self.cloud_pane(Provider::Baidu).can_go_up() {
                         self.cloud_up(Provider::Baidu);
-                        self.disarm_exit();
                     } else if self.tab == Tab::Quark
                         && self.cloud_pane(Provider::Quark).can_go_up()
                     {
                         self.cloud_up(Provider::Quark);
-                        self.disarm_exit();
                     } else if self.tab != Tab::Discover {
                         self.tab = Tab::Discover;
                         self.notice = None;
-                        self.disarm_exit();
                         self.enqueue_discover_covers(self.category);
-                    } else {
-                        let armed = self
-                            .exit_armed_at
-                            .is_some_and(|at| at.elapsed() <= EXIT_ARM_TTL);
-                        if armed {
-                            self.record();
-                            self.active = None;
-                            cx.quit();
-                        } else {
-                            self.exit_armed_at = Some(Instant::now());
-                            self.show_toast(if self.english {
-                                "Press B again to exit LibreTV"
-                            } else {
-                                "再按一次 B 退出 LibreTV"
-                            });
-                            self.exit_toast_seq = Some(self.toast_seq);
-                        }
                     }
                 }
                 Route::PosterDetail => {
@@ -2550,7 +2676,7 @@ impl rayui::App for App {
                 startup.drew = true;
             }
         }
-        if EXIT.load(AtomicOrdering::Relaxed) {
+        if EXIT.load(AtomicOrdering::Relaxed) || self.fn_exit.poll_pressed() {
             self.record();
             self.active = None;
             self.close_companion();
@@ -2771,13 +2897,6 @@ impl rayui::App for App {
             self.toast = None;
             changed = true;
         }
-        if self
-            .exit_armed_at
-            .is_some_and(|at| at.elapsed() > EXIT_ARM_TTL)
-        {
-            self.exit_armed_at = None;
-            self.exit_toast_seq = None;
-        }
         changed
     }
 }
@@ -2984,12 +3103,29 @@ impl Drop for App {
 
 #[cfg(test)]
 mod tests {
-    use super::natural_cmp;
+    use super::{key_bit_is_set, natural_cmp, FnEdgeDetector, BTN_MODE};
     use std::cmp::Ordering;
 
     #[test]
     fn natural_episode_ordering() {
         assert_eq!(natural_cmp("EP2.mp4", "EP10.mp4"), Ordering::Less);
         assert_eq!(natural_cmp("第03集.mkv", "第12集.mkv"), Ordering::Less);
+    }
+
+    #[test]
+    fn fn_key_bitmask_and_rising_edge_detector() {
+        let mut bits = [0u8; 0x300 / 8];
+        assert!(!key_bit_is_set(&bits, BTN_MODE));
+        bits[BTN_MODE / 8] |= 1 << (BTN_MODE % 8);
+        assert!(key_bit_is_set(&bits, BTN_MODE));
+        assert!(!key_bit_is_set(&bits, BTN_MODE + 1));
+
+        let mut detector = FnEdgeDetector::new(true);
+        assert!(!detector.update(true));
+        assert!(!detector.update(false));
+        assert!(detector.update(true));
+        assert!(!detector.update(true));
+        assert!(!detector.update(false));
+        assert!(detector.update(true));
     }
 }

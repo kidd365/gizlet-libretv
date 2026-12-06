@@ -61,7 +61,7 @@ impl Player {
                 if let Some(factory) = element.factory() {
                     match factory.name().as_str() {
                         "hlsdemux2" => {
-                            element.set_property("max-bitrate", 1_600_000u32);
+                            element.set_property("max-bitrate", 4_000_000u32);
                             element.set_property("start-bitrate", 1_200_000u32);
                             element.set_property(
                                 "max-buffering-time",
@@ -152,7 +152,9 @@ impl Player {
                         .filter(|character| !character.is_control())
                         .take(200)
                         .collect();
-                    self.failure = Some(format!("{category}|{compact}"));
+                    if self.failure.is_none() {
+                        self.failure = Some(format!("{category}|{compact}"));
+                    }
                     self.info.flags |= FAILED;
                 }
                 MessageView::Eos(_) => self.info.flags |= ENDED,

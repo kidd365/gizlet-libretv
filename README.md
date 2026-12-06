@@ -1,15 +1,15 @@
 # LibreTV for Gizlet OS
 
-Rust 编写的 R36S 掌机影视客户端（v0.2.1）。打开即展示热门电影/剧集/综艺封面海报墙，无需预先搭建服务端；同时支持手机扫码直接登录自己的 **百度网盘** 和 **夸克网盘** 浏览封面并流畅播放，也兼容自建 LibreTV v2 与直连片源 JSON。
+Rust 编写的 R36S 掌机影视客户端（v0.2.2）。打开即展示热门电影/剧集/综艺封面海报墙，无需预先搭建服务端；同时支持手机扫码直接登录自己的 **百度网盘** 和 **夸克网盘** 浏览封面并流畅播放，也兼容自建 LibreTV v2 与直连片源 JSON。
 
 ## 安装
 
 基准系统为 R36S V30 上的 Gizlet OS `v0.4.59` 及配套 Runtime 1。不同屏幕版本的 R36S 应先核对适用镜像。发行版与板型说明见 [Gizlet OS v0.4.59](https://github.com/gizlet/os/releases/tag/v0.4.59) 和 [R36 板级说明](https://github.com/gizlet/os/blob/v0.4.59/boards/gameconsole/r36/README.md)。
 
-支持通过 **Gizlet Store** 直接安装，也可将 `./scripts/dev.sh package` 在 `dist/` 下生成的 `io.github.kidd365.libretv-0.2.1-aarch64-unknown-linux-gnu-lite.gzl` 通过 SSH 或 TF 卡复制到掌机，然后在掌机执行以下命令：
+支持通过 **Gizlet Store** 直接安装，也可将 `./scripts/dev.sh package` 在 `dist/` 下生成的 `io.github.kidd365.libretv-0.2.2-aarch64-unknown-linux-gnu-lite.gzl` 通过 SSH 或 TF 卡复制到掌机，然后在掌机执行以下命令：
 
 ```sh
-gizlet install /home/io.github.kidd365.libretv-0.2.1-aarch64-unknown-linux-gnu-lite.gzl
+gizlet install /home/io.github.kidd365.libretv-0.2.2-aarch64-unknown-linux-gnu-lite.gzl
 gizlet start io.github.kidd365.libretv
 ```
 
@@ -35,7 +35,8 @@ gizlet start io.github.kidd365.libretv
 | L / R | 在「发现 / 百度网盘 / 夸克网盘 / 最近 / 设置」5 个标签页之间切换，或在列表/拼音中翻页 |
 | 方向键 | 在海报墙、网盘封面、剧集和屏幕键盘中移动焦点 |
 | A | 确认或切换播放与暂停 |
-| B | 返回（在网盘子目录或搜索结果中返回上一级；其他标签页返回「发现」；「发现」页 2 秒内连按两次退出；输入页删除字符） |
+| B | 返回（在网盘子目录或搜索结果中返回上一级；其他标签页返回「发现」；输入页删除字符；不会退出整个程序） |
+| FN | 随时按掌机 `FN` 键保存进度并退出整个 LibreTV |
 | X | 搜片 / 盘内搜索；网盘视频播放时快速切换画质并重试 |
 | Y | 刷新片单或网盘目录；播放时切换下一集 / 下一个视频 |
 | START | 打开「手机扫码配置」局域网页面；全屏播放时显示或隐藏控制栏 |

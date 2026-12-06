@@ -15,6 +15,7 @@ LibreTV turns your Gizlet handheld into a ready-to-watch pocket theater. Launch 
 - Press `L` and `R` to switch across **Discover**, **Baidu**, **Quark**, **Recent**, and **Settings**, or to flip pages in lists and Pinyin candidates.
 - Press `X` on Discover or inside a cloud drive to open the Chinese Pinyin / Latin search keyboard; during cloud playback, `X` cycles video quality (480p / 720p / Original).
 - Press `Y` to refresh the current catalog or folder, or skip to the next episode / video during playback.
+- `B` only navigates back or deletes text; press the handheld `FN` key anytime to save progress and exit LibreTV.
 - Your watch history, cached covers, settings, and cloud sessions (`cloud.json`, mode `0600`) stay inside `GIZLET_SAVE_DIR` and can be cleared anytime from Settings.
 
 ## Credits
