@@ -1,0 +1,238 @@
+use crate::api::{Film, Session};
+use crate::catalog::CatalogCache;
+use crate::cloud;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use url::Url;
+
+const HISTORY_LIMIT: usize = 24;
+const FILE_LIMIT: u64 = 128 * 1024;
+const CACHE_LIMIT: u64 = 512 * 1024;
+
+#[derive(Serialize, Deserialize)]
+#[serde(default)]
+pub struct Library {
+    pub server: String,
+    pub source_manifest: String,
+    pub proxy: bool,
+    pub quality: cloud::Quality,
+    pub cloud_video_only: bool,
+    pub cloud_grid: bool,
+    pub history: Vec<Watch>,
+    pub cloud_history: Vec<CloudWatch>,
+}
+
+impl Default for Library {
+    fn default() -> Self {
+        Self {
+            server: String::new(),
+            source_manifest: String::new(),
+            proxy: false,
+            quality: cloud::Quality::Smooth480,
+            cloud_video_only: true,
+            cloud_grid: true,
+            history: Vec::new(),
+            cloud_history: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Watch {
+    pub server: String,
+    pub film: Film,
+    pub episode: usize,
+    pub position_ms: u64,
+    pub duration_ms: u64,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct CloudWatch {
+    pub provider: cloud::Provider,
+    pub item: cloud::Item,
+    pub folder_path: String,
+    pub folder_name: String,
+    pub position_ms: u64,
+    pub duration_ms: u64,
+}
+
+pub struct Store {
+    directory: PathBuf,
+}
+
+impl Store {
+    pub fn discover() -> Self {
+        let directory = std::env::var_os("GIZLET_SAVE_DIR")
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("XDG_DATA_HOME")
+                    .filter(|path| !path.is_empty())
+                    .map(|path| PathBuf::from(path).join("gizlet-libretv"))
+            })
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .map(|path| Path::new(&path).join(".local/share/gizlet-libretv"))
+            })
+            .unwrap_or_else(|| PathBuf::from(".gizlet-libretv"));
+        Self { directory }
+    }
+
+    pub fn load(&self) -> io::Result<Library> {
+        let mut library: Library = self.read("library.json", FILE_LIMIT)?.unwrap_or_default();
+        library.history.truncate(HISTORY_LIMIT);
+        library.cloud_history.truncate(HISTORY_LIMIT);
+        Ok(library)
+    }
+
+    pub fn save(&self, library: &Library) -> io::Result<()> {
+        self.write("library.json", library)
+    }
+
+    pub fn poster_dir(&self) -> PathBuf {
+        self.directory.join("posters")
+    }
+
+    pub fn qr_dir(&self) -> PathBuf {
+        self.directory.join("qr")
+    }
+
+    pub fn cloud_accounts(&self) -> cloud::Accounts {
+        self.read("cloud.json", FILE_LIMIT)
+            .ok()
+            .flatten()
+            .unwrap_or_default()
+    }
+
+    pub fn save_cloud_accounts(&self, accounts: &cloud::Accounts) -> io::Result<()> {
+        self.write("cloud.json", accounts)
+    }
+
+    pub fn catalog_cache(&self) -> CatalogCache {
+        self.read("catalog_cache.json", CACHE_LIMIT)
+            .ok()
+            .flatten()
+            .unwrap_or_default()
+    }
+
+    pub fn save_catalog_cache(&self, cache: &CatalogCache) -> io::Result<()> {
+        self.write("catalog_cache.json", cache)
+    }
+
+    pub fn session(&self, origin: &Url) -> Option<Session> {
+        let session: Session = self.read("session.json", 4096).ok().flatten()?;
+        session.cookie_for(origin).ok()?;
+        Some(session)
+    }
+
+    pub fn set_session(&self, session: Option<&Session>) -> io::Result<()> {
+        if let Some(session) = session {
+            self.write("session.json", session)
+        } else {
+            match fs::remove_file(self.directory.join("session.json")) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+                result => result,
+            }
+        }
+    }
+
+    fn read<T: DeserializeOwned>(&self, name: &str, limit: u64) -> io::Result<Option<T>> {
+        let file = match File::open(self.directory.join(name)) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let mut bytes = Vec::new();
+        file.take(limit + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > limit {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "saved file too large",
+            ));
+        }
+        Ok(Some(serde_json::from_slice(&bytes)?))
+    }
+
+    fn write(&self, name: &str, value: &impl Serialize) -> io::Result<()> {
+        fs::create_dir_all(&self.directory)?;
+        let mut random = [0u8; 8];
+        getrandom::fill(&mut random).map_err(|error| io::Error::other(error.to_string()))?;
+        let suffix = u64::from_ne_bytes(random);
+        let temporary = self.directory.join(format!(".{name}.{suffix:016x}.new"));
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&temporary)?;
+        let result = (|| {
+            serde_json::to_writer(&mut file, value)?;
+            file.write_all(b"\n")?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&temporary, self.directory.join(name))
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&temporary);
+            return result;
+        }
+        #[cfg(unix)]
+        File::open(&self.directory)?.sync_all()?;
+        Ok(())
+    }
+}
+
+impl Library {
+    pub fn recent_for(&self, server_key: &str) -> Vec<&Watch> {
+        self.history
+            .iter()
+            .filter(move |watch| {
+                server_key.is_empty()
+                    || watch.server == server_key
+                    || watch.server == self.server
+            })
+            .collect()
+    }
+
+    pub fn record(&mut self, watch: Watch) {
+        self.history.retain(|old| {
+            old.server != watch.server
+                || old.film.source_key != watch.film.source_key
+                || old.film.vod_id != watch.film.vod_id
+        });
+        self.history.insert(0, watch);
+        self.history.truncate(HISTORY_LIMIT);
+    }
+
+    pub fn record_cloud(&mut self, watch: CloudWatch) {
+        self.cloud_history.retain(|old| {
+            old.provider != watch.provider || old.item.id != watch.item.id
+        });
+        self.cloud_history.insert(0, watch);
+        self.cloud_history.truncate(HISTORY_LIMIT);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Library;
+    use crate::cloud::Quality;
+
+    #[test]
+    fn deserializes_v012_library_with_handheld_defaults() {
+        let raw = r#"{"server":"https://tv.example.com","proxy":true,"history":[]}"#;
+        let lib: Library = serde_json::from_str(raw).expect("v0.1.2 library parses");
+        assert_eq!(lib.server, "https://tv.example.com");
+        assert!(lib.proxy);
+        assert_eq!(lib.quality, Quality::Smooth480);
+        assert!(lib.cloud_video_only);
+        assert!(lib.cloud_grid);
+        assert!(lib.source_manifest.is_empty());
+        assert!(lib.cloud_history.is_empty());
+    }
+}

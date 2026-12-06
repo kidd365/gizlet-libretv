@@ -1,0 +1,43 @@
+[package]
+name = "gizlet-libretv"
+version = "0.2.0"
+edition = "2021"
+rust-version = "1.88"
+publish = false
+build = "build.rs"
+
+[lib]
+name = "gizlet_libretv_media"
+crate-type = ["cdylib"]
+path = "src/media.rs"
+required-features = ["media"]
+
+[[bin]]
+name = "gizlet-libretv"
+path = "src/main.rs"
+required-features = ["client"]
+
+[features]
+default = ["client"]
+client = ["dep:getrandom", "dep:image", "dep:libc", "dep:libloading", "dep:rayui", "dep:serde", "dep:serde_json", "dep:tiny_http", "dep:ureq", "dep:url"]
+gizlet-os = ["client", "rayui/gizlet-os"]
+media = ["dep:gst", "dep:gst-app", "dep:gst-video"]
+
+[dependencies]
+getrandom = { version = "0.3", optional = true }
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png"], optional = true }
+libc = { version = "0.2", optional = true }
+libloading = { version = "0.8", optional = true }
+rayui = { git = "https://github.com/gizlet/rayui", tag = "v0.4.1", optional = true }
+serde = { version = "1", features = ["derive"], optional = true }
+serde_json = { version = "1", optional = true }
+tiny_http = { version = "0.12", optional = true }
+ureq = { version = "3", default-features = false, features = ["rustls"], optional = true }
+url = { version = "2.5", features = ["serde"], optional = true }
+gst = { package = "gstreamer", version = "0.23", features = ["v1_22"], optional = true }
+gst-app = { package = "gstreamer-app", version = "0.23", features = ["v1_22"], optional = true }
+gst-video = { package = "gstreamer-video", version = "0.23", features = ["v1_22"], optional = true }
+
+[profile.release]
+lto = "thin"
+strip = "symbols"

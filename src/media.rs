@@ -1,0 +1,380 @@
+mod media_abi;
+
+use gst::prelude::*;
+use gst_video::VideoFrameExt;
+use media_abi::*;
+use std::ffi::{c_char, c_void, CStr};
+use std::ptr;
+use std::time::{Duration, Instant};
+
+const POLL_INFO_EVERY: Duration = Duration::from_millis(200);
+
+struct Player {
+    pipeline: gst::Element,
+    bus: gst::Bus,
+    sink: gst_app::AppSink,
+    info: Info,
+    failure: Option<&'static str>,
+    pending_preroll: bool,
+    wants_playback: bool,
+    last_query: Option<Instant>,
+}
+
+impl Player {
+    fn open(uri: &str) -> Result<Self, &'static str> {
+        gst::init().map_err(|_| "gst-init")?;
+        let caps = gst::Caps::builder("video/x-raw")
+            .field("format", "RGBA")
+            .field("width", gst::IntRange::new(1, 960))
+            .field("height", gst::IntRange::new(1, 480))
+            .build();
+        let sink = gst_app::AppSink::builder()
+            .caps(&caps)
+            .max_buffers(2)
+            .drop(true)
+            .wait_on_eos(false)
+            .enable_last_sample(false)
+            .sync(true)
+            .build();
+        let pipeline = gst::ElementFactory::make("playbin3")
+            .build()
+            .map_err(|_| "gst-playbin")?;
+        pipeline.set_property("uri", uri);
+        pipeline.set_property("video-sink", &sink);
+        pipeline.set_property_from_str("flags", "soft-volume+audio+video+buffering");
+        if std::env::var_os("GIZLET_APP_DIR").is_some()
+            || std::env::var_os("LIBRETV_TEST_AUDIO").is_some()
+        {
+            let name = if std::env::var_os("LIBRETV_TEST_AUDIO").is_some() {
+                "fakesink"
+            } else {
+                "alsasink"
+            };
+            let audio = gst::ElementFactory::make(name)
+                .build()
+                .map_err(|_| "gst-audio")?;
+            audio.set_property("sync", true);
+            pipeline.set_property("audio-sink", &audio);
+        }
+        pipeline.connect("element-setup", false, |parameters| {
+            if let Ok(element) = parameters[1].get::<gst::Element>() {
+                if let Some(factory) = element.factory() {
+                    match factory.name().as_str() {
+                        "hlsdemux2" => {
+                            element.set_property("max-bitrate", 1_600_000u32);
+                            element.set_property("start-bitrate", 1_200_000u32);
+                            element.set_property(
+                                "max-buffering-time",
+                                12 * gst::ClockTime::SECOND.nseconds(),
+                            );
+                            element.set_property(
+                                "high-watermark-time",
+                                10 * gst::ClockTime::SECOND.nseconds(),
+                            );
+                        }
+                        "avdec_h264" => element.set_property("max-threads", 2i32),
+                        _ => {}
+                    }
+                    if std::env::var_os("LIBRETV_TRACE").is_some()
+                        && factory
+                            .metadata("klass")
+                            .is_some_and(|class| class.contains("Decoder"))
+                    {
+                        eprintln!("libretv decoder={}", factory.name());
+                    }
+                }
+            }
+            None
+        });
+        let bus = pipeline.bus().ok_or("gst-playbin")?;
+        let mut player = Self {
+            pipeline,
+            bus,
+            sink,
+            info: Info::default(),
+            failure: None,
+            pending_preroll: true,
+            wants_playback: true,
+            last_query: None,
+        };
+        if player.pipeline.set_state(gst::State::Playing).is_err() {
+            player.poll();
+            return Err(player.failure.unwrap_or("gst-start"));
+        }
+        Ok(player)
+    }
+
+    fn poll(&mut self) {
+        for _ in 0..256 {
+            let Some(message) = self.bus.pop() else { break };
+            use gst::MessageView;
+            match message.view() {
+                MessageView::Error(error) => {
+                    let error = error.error();
+                    self.failure = Some(if error.matches(gst::ResourceError::NotAuthorized) {
+                        "session"
+                    } else if error.matches(gst::ResourceError::OpenRead)
+                        || error.matches(gst::ResourceError::Read)
+                        || error.matches(gst::ResourceError::NotFound)
+                    {
+                        "network"
+                    } else if error.matches(gst::StreamError::CodecNotFound) {
+                        "codec"
+                    } else {
+                        "gst-stream"
+                    });
+                    self.info.flags |= FAILED;
+                }
+                MessageView::Eos(_) => self.info.flags |= ENDED,
+                MessageView::AsyncDone(_) => {
+                    self.pending_preroll = true;
+                    self.last_query = None;
+                }
+                MessageView::Buffering(message) => {
+                    let buffering = message.percent().clamp(0, 100) as u32;
+                    let crossed = (self.info.buffering == 100) != (buffering == 100);
+                    self.info.buffering = buffering;
+                    if crossed && self.info.flags & READY != 0 && self.info.flags & FAILED == 0 {
+                        self.apply_playback();
+                    }
+                }
+                _ => {}
+            }
+        }
+        if self
+            .last_query
+            .is_none_or(|last| last.elapsed() >= POLL_INFO_EVERY)
+        {
+            self.last_query = Some(Instant::now());
+            self.info.position_ms = self
+                .pipeline
+                .query_position::<gst::ClockTime>()
+                .map_or(NO_TIME, |time| time.mseconds());
+            self.info.duration_ms = self
+                .pipeline
+                .query_duration::<gst::ClockTime>()
+                .map_or(NO_TIME, |time| time.mseconds());
+            let mut seeking = gst::query::Seeking::new(gst::Format::Time);
+            if self.pipeline.query(&mut seeking) && seeking.result().0 {
+                self.info.flags |= SEEKABLE;
+            } else {
+                self.info.flags &= !SEEKABLE;
+            }
+        }
+    }
+
+    fn frame(&mut self, deliver: Deliver, context: *mut c_void) -> Option<()> {
+        let sample = self
+            .sink
+            .try_pull_sample(gst::ClockTime::ZERO)
+            .or_else(|| {
+                if self.pending_preroll {
+                    self.sink.try_pull_preroll(gst::ClockTime::ZERO)
+                } else {
+                    None
+                }
+            })?;
+        self.pending_preroll = false;
+        let caps = sample.caps()?;
+        let format = gst_video::VideoInfo::from_caps(caps).ok()?;
+        let buffer = sample.buffer()?;
+        let mapped = gst_video::VideoFrameRef::from_buffer_ref_readable(buffer, &format).ok()?;
+        let width = format.width();
+        let height = format.height();
+        let row_bytes = width as usize * 4;
+        let stride = usize::try_from(mapped.plane_stride()[0]).ok()?;
+        let packet = mapped.plane_data(0).ok()?;
+        if width == 0 || height == 0 || stride < row_bytes {
+            return None;
+        }
+        if self.info.flags & READY == 0 && self.info.buffering == 0 {
+            self.info.buffering = 100;
+        }
+        let ratio = format.par();
+        let aspect = (width as f32 * ratio.numer() as f32 / (height as f32 * ratio.denom() as f32))
+            .clamp(0.2, 5.0);
+        self.info.width = width;
+        self.info.height = height;
+        self.info.flags |= READY;
+        let fps = format.fps();
+        let pts = buffer.pts();
+        let position = sample
+            .segment()
+            .and_then(|segment| segment.downcast_ref::<gst::ClockTime>())
+            .and_then(|segment| segment.to_stream_time(pts));
+        let frame = Frame {
+            pixels: packet.as_ptr(),
+            len: packet.len(),
+            stride,
+            width,
+            height,
+            aspect,
+            pts_ns: pts.map_or(NO_TIME, |pts| pts.nseconds()),
+            position_ms: position.map_or(NO_TIME, |time| time.mseconds()),
+            period_ns: if fps.numer() > 0 && fps.denom() > 0 {
+                gst::ClockTime::SECOND.nseconds() * fps.denom() as u64 / fps.numer() as u64
+            } else {
+                0
+            },
+            discontinuity: buffer.flags().contains(gst::BufferFlags::DISCONT),
+        };
+        unsafe { deliver(context, &frame) };
+        Some(())
+    }
+
+    fn apply_playback(&self) -> bool {
+        let state = if self.wants_playback
+            && (self.info.buffering == 100 || self.info.flags & READY == 0)
+        {
+            gst::State::Playing
+        } else {
+            gst::State::Paused
+        };
+        self.pipeline.set_state(state).is_ok()
+    }
+
+    fn control(&mut self, command: u32, position: u64) -> bool {
+        match command {
+            PAUSE | PLAY => {
+                self.wants_playback = command == PLAY;
+                self.apply_playback()
+            }
+            SEEK | SEEK_EXACT if self.info.flags & SEEKABLE != 0 => {
+                let flags = if command == SEEK_EXACT {
+                    gst::SeekFlags::ACCURATE
+                } else {
+                    gst::SeekFlags::KEY_UNIT
+                };
+                let result = self.pipeline.seek_simple(
+                    gst::SeekFlags::FLUSH | flags,
+                    gst::ClockTime::from_mseconds(position),
+                );
+                if result.is_ok() {
+                    self.info.flags &= !ENDED;
+                    self.pending_preroll = false;
+                    self.last_query = None;
+                }
+                result.is_ok()
+            }
+            _ => false,
+        }
+    }
+}
+
+impl Drop for Player {
+    fn drop(&mut self) {
+        let _ = self.pipeline.set_state(gst::State::Null);
+    }
+}
+
+fn message(output: *mut c_char, capacity: usize, value: &str) {
+    if capacity == 0 || output.is_null() {
+        return;
+    }
+    let size = value.len().min(capacity - 1);
+    unsafe {
+        ptr::copy_nonoverlapping(value.as_ptr(), output.cast::<u8>(), size);
+        *output.add(size) = 0;
+    }
+}
+
+#[no_mangle]
+extern "C" fn libretv_media_version() -> u32 {
+    ABI
+}
+
+#[no_mangle]
+unsafe extern "C" fn libretv_media_open(
+    uri: *const c_char,
+    error: *mut c_char,
+    capacity: usize,
+) -> *mut c_void {
+    let result = CStr::from_ptr(uri)
+        .to_str()
+        .map_err(|_| "gst-uri")
+        .and_then(Player::open);
+    match result {
+        Ok(player) => Box::into_raw(Box::new(player)).cast(),
+        Err(value) => {
+            message(error, capacity, value);
+            ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+unsafe extern "C" fn libretv_media_poll(
+    handle: *mut c_void,
+    info: *mut Info,
+    error: *mut c_char,
+    capacity: usize,
+) {
+    let player = &mut *handle.cast::<Player>();
+    player.poll();
+    info.write(player.info);
+    if let Some(failure) = player.failure {
+        message(error, capacity, failure);
+    }
+}
+
+#[no_mangle]
+unsafe extern "C" fn libretv_media_next(
+    handle: *mut c_void,
+    deliver: Deliver,
+    context: *mut c_void,
+) -> bool {
+    (&mut *handle.cast::<Player>())
+        .frame(deliver, context)
+        .is_some()
+}
+
+#[no_mangle]
+unsafe extern "C" fn libretv_media_control(handle: *mut c_void, command: u32, value: u64) -> bool {
+    (&mut *handle.cast::<Player>()).control(command, value)
+}
+
+#[no_mangle]
+unsafe extern "C" fn libretv_media_close(handle: *mut c_void) {
+    drop(Box::from_raw(handle.cast::<Player>()));
+}
+
+#[no_mangle]
+extern "C" fn libretv_media_probe(output: *mut c_char, capacity: usize) -> bool {
+    if gst::init().is_err() {
+        message(output, capacity, "gst-init");
+        return false;
+    }
+    let names = [
+        "playbin3",
+        "appsink",
+        "souphttpsrc",
+        "hlsdemux2",
+        "v4l2slh264dec",
+        "openh264dec",
+        "avdec_h264",
+        "avdec_aac",
+        "faad",
+        "alsasink",
+    ];
+    let found: Vec<_> = names
+        .iter()
+        .map(|name| gst::ElementFactory::find(name).is_some())
+        .collect();
+    let mut result = gst::version_string().to_string();
+    for (name, present) in names.iter().zip(&found) {
+        result.push_str(&format!("\n{name}={}", if *present { "yes" } else { "no" }));
+    }
+    message(output, capacity, &result);
+    found[..4].iter().all(|found| *found)
+        && found[4..7].iter().any(|found| *found)
+        && found[7..9].iter().any(|found| *found)
+        && (std::env::var_os("GIZLET_APP_DIR").is_none() || found[9])
+}
+
+const _: Version = libretv_media_version;
+const _: Open = libretv_media_open;
+const _: Poll = libretv_media_poll;
+const _: Next = libretv_media_next;
+const _: Control = libretv_media_control;
+const _: Close = libretv_media_close;
+const _: Probe = libretv_media_probe;

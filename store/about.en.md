@@ -1,0 +1,24 @@
+# LibreTV
+
+LibreTV turns your Gizlet handheld into a ready-to-watch pocket theater. Launch straight into a live 4-column poster wall, sign in to your own Baidu Netdisk or Quark Drive by scanning a QR code on your phone, or connect a self-hosted LibreTV v2 server and direct JSON catalogs.
+
+## Main Features
+
+- **Instant Discover Poster Wall**: Browse *Hot Movies*, *Chinese Dramas*, *Overseas Series*, *Variety Shows*, and *Trending TV* with cached cover art and ratings right from launch. Open any poster to inspect its synopsis, search across online sources, or jump straight into your personal cloud drives.
+- **Baidu Netdisk & Quark Drive**: Scan the on-screen QR code with the Baidu Netdisk or Quark phone app to browse your folders in poster-grid or list view, search files with built-in Chinese Pinyin input, auto-play the next episode in natural order, and resume from where you left off.
+- **Handheld-Friendly Streaming**: Defaults to smooth 480p transcoded streams suited for the 640×480 screen and handheld Wi-Fi, with instant `X` switching to 720p or original-quality direct playback.
+- **Phone LAN Companion**: Press `START` (or open Settings) to display a local-network QR code and paste cloud cookies, a self-hosted LibreTV server URL, or a direct MacCMS/LibreTV JSON manifest from your phone browser.
+- **Self-Hosted LibreTV & Direct Sources**: Works seamlessly with self-hosted LibreTV v2 instances (including proxy playback) as well as direct JSON video feeds.
+
+## Tips
+
+- Press `L` and `R` to switch across **Discover**, **Baidu**, **Quark**, **Recent**, and **Settings**, or to flip pages in lists and Pinyin candidates.
+- Press `X` on Discover or inside a cloud drive to open the Chinese Pinyin / Latin search keyboard; during cloud playback, `X` cycles video quality (480p / 720p / Original).
+- Press `Y` to refresh the current catalog or folder, or skip to the next episode / video during playback.
+- Your watch history, cached covers, settings, and cloud sessions (`cloud.json`, mode `0600`) stay inside `GIZLET_SAVE_DIR` and can be cleared anytime from Settings.
+
+## Credits
+
+- Built with Rust, [rayui](https://github.com/gizlet/rayui), and Gizlet OS Runtime 1 GStreamer.
+- Chinese Pinyin dictionary generated from [mozillazg/pinyin-data](https://github.com/mozillazg/pinyin-data) (MIT).
+- Compatible with [LibreTV v2](https://github.com/LibreSpark/LibreTV).

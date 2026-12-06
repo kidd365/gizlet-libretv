@@ -1,0 +1,123 @@
+# LibreTV for Gizlet OS
+
+Rust 编写的 R36S 掌机影视客户端（v0.2.0）。打开即展示热门电影/剧集/综艺封面海报墙，无需预先搭建服务端；同时支持手机扫码直接登录自己的 **百度网盘** 和 **夸克网盘** 浏览封面并流畅播放，也兼容自建 LibreTV v2 与直连片源 JSON。
+
+## 安装
+
+基准系统为 R36S V30 上的 Gizlet OS `v0.4.59` 及配套 Runtime 1。不同屏幕版本的 R36S 应先核对适用镜像。发行版与板型说明见 [Gizlet OS v0.4.59](https://github.com/gizlet/os/releases/tag/v0.4.59) 和 [R36 板级说明](https://github.com/gizlet/os/blob/v0.4.59/boards/gameconsole/r36/README.md)。
+
+支持通过 **Gizlet Store** 直接安装，也可将 `./scripts/dev.sh package` 在 `dist/` 下生成的 `io.github.kidd365.libretv-0.2.0-aarch64-unknown-linux-gnu-lite.gzl` 通过 SSH 或 TF 卡复制到掌机，然后在掌机执行以下命令：
+
+```sh
+gizlet install /home/io.github.kidd365.libretv-0.2.0-aarch64-unknown-linux-gnu-lite.gzl
+gizlet start io.github.kidd365.libretv
+```
+
+也可以安装后从 Launcher 选择 **LibreTV**。
+
+## 支持平台与限制
+
+- **Gizlet OS (`aarch64-unknown-linux-gnu`, `lite`)**：完整支持海报墙发现、百度/夸克网盘扫码登录、局域网伴侣页与 GStreamer 视频解码播放。
+- **为何不提供 Windows / macOS 桌面商店包**：LibreTV 的视频解码管线在运行时按需加载 Linux 共享库 `libgizlet_libretv_media.so`，并依赖 Gizlet OS Runtime 1 预置的 GStreamer 1.22（含 HLS / H.264 / AAC / ALSA 插件）与 `libraylib.so.600`，未在桌面端打包数百 MB 的 Windows/macOS GStreamer 运行时依赖，因此商店仅发布 Gizlet OS 掌机包。Linux 桌面仅用于开发预览与回归测试。
+
+## 核心功能
+
+- **开屏海报墙（发现）**：一打开即可按「热门电影 / 华语剧集 / 海外剧集 / 热门综艺 / 热播剧」浏览带评分与封面的 4 列海报墙；点击海报可直接查看简介、在线聚合搜片或一键到自己的百度/夸克网盘查找。
+- **百度网盘 / 夸克网盘**：用手机对应 App 扫一扫即可直接登录，支持目录浏览、封面墙/列表切换、盘内中文拼音搜索、文件夹内自动连播下一集和播放进度断点续播。默认优先 480p 流畅转码流（最适合 R36S 640×480 屏幕与 Wi-Fi），可在设置或播放中按 `X` 一键切换 720p / 原画直连。
+- **手机扫码配置（局域网网页）**：在设置页或按 `START` 打开局域网二维码，手机连同一 Wi-Fi 扫码后即可一次性填入百度/夸克 Cookie（扫码受限时的备用方式）、自建 LibreTV 地址或直连片源 JSON 地址。
+- **LibreTV v2 与直连片源**：继续完整支持自建 [LibreTV v2.24.1](https://github.com/LibreSpark/LibreTV/tree/v2.24.1) 服务及代理播放，也支持不搭服务端直接配置 MacCMS / LibreTV 格式片源 JSON。
+
+## 操作
+
+| 按键 | 操作 |
+| --- | --- |
+| L / R | 在「发现 / 百度网盘 / 夸克网盘 / 最近 / 设置」5 个标签页之间切换，或在列表/拼音中翻页 |
+| 方向键 | 在海报墙、网盘封面、剧集和屏幕键盘中移动焦点 |
+| A | 确认或切换播放与暂停 |
+| B | 返回（在网盘子目录或搜索结果中返回上一级；在输入页删除字符） |
+| X | 搜片 / 盘内搜索；网盘视频播放时快速切换画质并重试 |
+| Y | 刷新片单或网盘目录；播放时切换下一集 / 下一个视频 |
+| START | 打开「手机扫码配置」局域网页面 |
+| 左右方向键 | 在支持跳转的视频中后退或前进约 10 秒 |
+
+拼音键盘按音节输入，支持全局搜片及百度/夸克盘内搜索。设置、观看进度、封面缓存和网盘凭证（`cloud.json`，权限 `0600`）均保存在 `$GIZLET_SAVE_DIR`，设置中可随时清除登录状态。
+
+## 构建
+
+Linux 或 WSL 上准备 Rust 1.88 或更高版本、Python 3.11、C/C++ 编译工具、Clang、CMake 和 `pkg-config`。桌面预览还需要 X11/OpenGL 开发库及 GStreamer 的开发库和 HLS/H.264/AAC 插件。
+
+```sh
+./scripts/dev.sh test
+./scripts/dev.sh build
+./scripts/dev.sh run
+```
+
+打包 `.gzl` 需要 `aarch64-unknown-linux-gnu` Rust 目标、AArch64 C 编译器（在 ARM64 主机上使用系统 `cc`，在 x86_64 主机上使用 `aarch64-linux-gnu-gcc`）、`squashfs-tools` 以及 Gizlet OS Runtime 1。未设置 `GIZLET_RUNTIME_DIR` 时，`./scripts/dev.sh package` 会自动下载并校验 `v0.4.59` 官方 Runtime 镜像并输出到 `dist/`：
+
+```sh
+rustup target add aarch64-unknown-linux-gnu
+./scripts/dev.sh package
+# 或显式传入已解包的 Runtime 目录：
+GIZLET_RUNTIME_DIR=/absolute/path/to/extracted-runtime ./scripts/dev.sh package
+```
+
+打包器生成带 SHA-256 `CHECKSUMS` 与 `icon.png` 的 `.gzl`，并附 Rust 依赖、字体和拼音数据的许可文件。运行时的 `libraylib.so.600` 和 GStreamer 由 Gizlet OS 提供。
+
+## 验证
+
+在 Linux 桌面用 `ffmpeg` 生成一段 22 秒的 H.264/AAC 样片，关键帧间隔为 2 秒。桌面回归还依赖 `xvfb-run`、`xdotool` 和 Python Pillow。
+
+```sh
+mkdir -p build/sample
+ffmpeg -hide_banner -loglevel error -f lavfi -i 'testsrc2=size=640x480:rate=30' \
+  -f lavfi -i 'sine=frequency=440:sample_rate=48000' -t 22 \
+  -c:v libx264 -pix_fmt yuv420p -g 60 -sc_threshold 0 -b:v 750k -c:a aac \
+  -hls_time 2 -hls_playlist_type vod \
+  -hls_segment_filename 'build/sample/segment%02d.ts' build/sample/vod.m3u8
+xvfb-run -a -s '-screen 0 640x480x24 -noreset' python3 tools/desktop-check.py \
+  target/release/gizlet-libretv build/sample build/review
+```
+
+将样片时长改为 1806 秒，输出到单独的目录，即可先开关播放器十次，再测连续播放 30 分钟。测试记录帧数和进程 PSS。
+
+```sh
+LP_NUM_THREADS=2 xvfb-run -a -s '-screen 0 640x480x24 -noreset' \
+  python3 tools/desktop-check.py target/release/gizlet-libretv build/soak-sample \
+  build/review/soak-30min --soak-seconds 1800
+```
+
+掌机上可用如下命令检查 Runtime 发行标记和 GStreamer 组件，或针对局域网样片进行无界面解码与跳转测试。`--smoke` 需要至少 9 秒的可跳转点播视频。跳转耗时从提交跳转开始，计到目标附近的视频帧解码出来。
+
+```sh
+gizlet run io.github.kidd365.libretv --probe
+LIBRETV_TRACE=1 gizlet run io.github.kidd365.libretv --smoke http://HOST:PORT/vod.m3u8
+```
+
+安装 `0.1.2` 后，把 `tools/handheld-check.sh` 和 `tools/sample-pss.sh` 一起复制到掌机的 `/home`。退出正在运行的 LibreTV，在掌机执行下方命令。`HOST:PORT` 填运行样片 HTTP 服务的电脑地址和端口。开发机可在样片目录运行 `python3 -m http.server 8000`。
+
+```sh
+cd /home
+sh handheld-check.sh http://HOST:8000/vod.m3u8
+```
+
+默认执行 20 次，每轮重开进程。命令打印报告目录，其中包括机型、内核、Runtime、解码器、首帧和跳转中位数及 P95，以及 CLI 与解码相关进程的 PSS 采样。诊断 PSS 统计使用无界面测试。首页和完整播放器的预算按下方真机流程验收。
+
+真机验收按开发计划记录。用录像测量 Launcher 到首页可操作和按播放到首帧的时间。从恢复 shell 执行 `LIBRETV_TRACE=1 gizlet run io.github.kidd365.libretv`，应用日志会记录读档、屏幕就绪、首帧渲染、解码器、跳转耗时和帧统计。稳定播放恒定帧率样片时，用缺失时间戳帧数估算掉帧，并用录像检查画面、音画同步、退出和唤醒。[当前验证结果](VALIDATION.md)
+
+开始测量前，把 `tools/sample-pss.sh` 复制到掌机的 `/home`。应用打开后，在另一个 SSH 会话中记录进程树的 PSS 和系统可用内存。
+
+```sh
+pid=$(pgrep -n -x gizlet-libretv)
+sh /home/sample-pss.sh "$pid" 60 > /home/libretv-home.csv
+sh /home/sample-pss.sh "$pid" 1800 > /home/libretv-playback.csv
+```
+
+首页安静显示 30 秒后取样。播放测试保留每秒样本和峰值，同时记录片源、OS 与 Runtime 版本。
+
+## 性能设计
+
+首页读取有上限的观看记录，使用 rayui 自带的字体和按需生成的字形。搜索后按页请求缩略图，解码和下载都在后台执行。播放器共享库随点播才加载，视频由 GStreamer 解码，在原有 raylib 窗口更新同一张纹理。画面输出上限为 960×480，帧队列最多两帧。软件 H.264 解码最多使用两个工作线程。关闭播放器后，应用尝试将已释放的堆页交还系统。
+
+## 许可与素材说明
+
+本项目源代码采用 [MIT License](LICENSE)。第三方字体许可、拼音词库与商店素材来源记录见 [ASSETS.md](ASSETS.md)。

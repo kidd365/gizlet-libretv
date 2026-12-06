@@ -1,0 +1,76 @@
+id = "io.github.kidd365.libretv"
+name = "LibreTV"
+version = "0.2.0"
+description = "Browse a live poster wall on launch and stream from your own Baidu Netdisk, Quark Drive, or LibreTV server on Gizlet OS. Sign in by phone QR code with Chinese Pinyin search, auto-next episodes, and 480p/720p/original playback."
+runtime = 1
+color = "#34B6FF"
+kind = "app"
+category = "app"
+subcategories = ["media"]
+license = "MIT"
+icon = "store/icon.png"
+cover = "store/cover.png"
+screenshots = [
+  "store/screenshots/01-discover.png",
+  "store/screenshots/02-detail.png",
+  "store/screenshots/03-baidu-qr.png",
+  "store/screenshots/04-quark-qr.png",
+  "store/screenshots/05-settings.png",
+]
+
+[names]
+zh-CN = "LibreTV"
+en = "LibreTV"
+
+[descriptions]
+zh-CN = "开屏即享热门电影剧集海报墙，支持手机扫码登录自己的百度网盘、夸克网盘，以及自建 LibreTV 与直连片源播放。"
+en = "Browse a live poster wall on launch and stream from your own Baidu Netdisk, Quark Drive, or LibreTV server on Gizlet OS."
+
+[about]
+en = "store/about.en.md"
+zh-CN = "store/about.zh-CN.md"
+
+[[controls]]
+button = "dpad"
+action = "Move focus; Left/Right seeks 10s during playback"
+actions = { zh-CN = "移动焦点；播放时左右快退/快进 10 秒" }
+
+[[controls]]
+button = "a"
+action = "Confirm selection or play/pause video"
+actions = { zh-CN = "确认选择，或切换播放与暂停" }
+
+[[controls]]
+button = "b"
+action = "Go back, parent folder, or delete character"
+actions = { zh-CN = "返回上一级，或在输入页删除字符" }
+
+[[controls]]
+button = "x"
+action = "Search catalog/drive, or cycle stream quality"
+actions = { zh-CN = "搜片 / 盘内搜索；播放网盘视频时切换画质" }
+
+[[controls]]
+button = "y"
+action = "Refresh list, or skip to next episode/video"
+actions = { zh-CN = "刷新列表；播放时切换下一集 / 下一个视频" }
+
+[[controls]]
+button = "l"
+action = "Previous tab or previous page"
+actions = { zh-CN = "切换到上一个标签页或上一页" }
+
+[[controls]]
+button = "r"
+action = "Next tab or next page"
+actions = { zh-CN = "切换到下一个标签页或下一页" }
+
+[[controls]]
+button = "start"
+action = "Open phone LAN companion QR setup"
+actions = { zh-CN = "打开手机扫码配置局域网页面" }
+
+[[packages]]
+target = "aarch64-unknown-linux-gnu"
+tier = "lite"
+entry = "bin/gizlet-libretv"

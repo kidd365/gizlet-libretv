@@ -1,0 +1,26 @@
+# LibreTV
+
+Handheld media discovery and personal cloud-drive video player for Gizlet OS (`640×480` R36S screen), combining an instant poster wall, QR login for Baidu Netdisk and Quark Drive, and LibreTV v2 / direct-source playback. Setup, controls, and key files are in [README.md](README.md).
+
+## Commands
+
+Run these from the repository root. `./scripts/dev.sh test` must pass before each commit. Also run `./scripts/dev.sh package` after changing the build, packaging, assets, or `gizlet.toml`.
+
+| Command | Does |
+| --- | --- |
+| `./scripts/dev.sh run` | Builds the desktop media preview and opens LibreTV in a `640×480` window |
+| `./scripts/dev.sh build` | Compiles the host binary and `libgizlet_libretv_media.so` with `--locked --features media` |
+| `./scripts/dev.sh test` | Runs Rust unit tests (`cargo test --locked --features media`) |
+| `./scripts/dev.sh package` | Writes the `.gzl` packages declared in `gizlet.toml` to `dist/` |
+
+## Gizlet rules
+
+- `gizlet.toml` describes the app for the Store and devices, as the [format specification](https://github.com/gizlet/gizlet/blob/main/docs/gizlet-toml.md) defines. Keep `id`, the package targets, and the save layout compatible with released versions.
+- Every push to `main` publishes the development release `<version>-dev.<run number>` through CI, to the Store's dev channel. The tag `v<version>` on a commit in `main` publishes the stable release; after it, open a pull request that raises `version`. Keep `version` plain, without a `-` or `+` suffix, and change it only after a stable release or for an agreed release.
+- Design for the R36S: a `640×480` screen, every screen usable with the D-pad, A, and B, and keyboard equivalents on desktop. Confirm and back follow the Launcher's A/B setting in `GIZLET_SWAP_AB`.
+- Read the keyboard and controllers through `rayui` (`v0.4.1`, which integrates `gizlet-device-input`), applying the player's mapping everywhere without adding a custom key table.
+- Keep saves, poster cache, and cloud session files (`cloud.json`, mode `0600`) under `GIZLET_SAVE_DIR`. Choose localized text from `GIZLET_LANG`.
+- Ship only code and assets the project may redistribute. Record each third-party asset in `ASSETS.md` and keep the license notices of copied code and fonts under `licenses/`.
+- Keep `README.md` and this file current when commands, controls, structure, or rules change.
+
+Started with [gizlet/skill](https://github.com/gizlet/skill) at `2f76ee12acfa84d75ff9385fe3c80b717067f6e2`. Use its migration guide to adopt newer conventions.

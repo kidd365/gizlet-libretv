@@ -1,0 +1,267 @@
+use crate::api;
+use image::{ImageFormat, ImageReader, Limits};
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::io::{Cursor, Read};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, SystemTime};
+use url::Url;
+
+const MAX_BODY: u64 = 1536 * 1024;
+const MAX_CACHE_FILES: usize = 120;
+const KEEP_CACHE_FILES: usize = 96;
+const BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
+
+#[derive(Clone)]
+pub struct CoverJob {
+    pub url: String,
+    pub fallback: Option<String>,
+    pub headers: Vec<(String, String)>,
+    pub portrait: bool,
+}
+
+pub struct Posters {
+    dir: PathBuf,
+    ready: HashMap<String, PathBuf>,
+    pending: HashSet<String>,
+    failed: HashSet<String>,
+    sender: Option<Sender<CoverJob>>,
+    receiver: Receiver<(String, Option<PathBuf>)>,
+    _workers: Vec<JoinHandle<()>>,
+}
+
+impl Posters {
+    pub fn new(dir: PathBuf) -> Self {
+        let _ = fs::create_dir_all(&dir);
+        prune_cache(&dir);
+        let (job_tx, job_rx) = mpsc::channel::<CoverJob>();
+        let (done_tx, done_rx) = mpsc::channel::<(String, Option<PathBuf>)>();
+        let shared_rx = Arc::new(Mutex::new(job_rx));
+        let mut workers = Vec::new();
+        for index in 0..2 {
+            let rx = shared_rx.clone();
+            let tx = done_tx.clone();
+            let out_dir = dir.clone();
+            if let Ok(handle) = std::thread::Builder::new()
+                .name(format!("libretv-cover-{index}"))
+                .spawn(move || {
+                    let http = api::agent(Duration::from_secs(7));
+                    let mut saved_count = 0usize;
+                    loop {
+                        let job = match rx.lock() {
+                            Ok(guard) => guard.recv().ok(),
+                            Err(_) => None,
+                        };
+                        let Some(job) = job else {
+                            break;
+                        };
+                        let result = fetch_and_store(&http, &out_dir, &job, index);
+                        if result.is_some() {
+                            saved_count += 1;
+                            if saved_count % 20 == 0 {
+                                prune_cache(&out_dir);
+                            }
+                        }
+                        if tx.send((job.url, result)).is_err() {
+                            break;
+                        }
+                    }
+                })
+            {
+                workers.push(handle);
+            }
+        }
+        Self {
+            dir,
+            ready: HashMap::new(),
+            pending: HashSet::new(),
+            failed: HashSet::new(),
+            sender: (!workers.is_empty()).then_some(job_tx),
+            receiver: done_rx,
+            _workers: workers,
+        }
+    }
+
+    pub fn request(&mut self, job: CoverJob) {
+        if job.url.trim().is_empty()
+            || self.ready.contains_key(&job.url)
+            || self.pending.contains(&job.url)
+            || self.failed.contains(&job.url)
+        {
+            return;
+        }
+        let path = self.dir.join(cache_filename(&job.url));
+        if path.is_file() {
+            self.ready.insert(job.url, path);
+            return;
+        }
+        if let Some(sender) = self.sender.as_ref() {
+            self.pending.insert(job.url.clone());
+            let _ = sender.send(job);
+        }
+    }
+
+    pub fn poll(&mut self) -> bool {
+        let mut changed = false;
+        while let Ok((url, path)) = self.receiver.try_recv() {
+            self.pending.remove(&url);
+            if let Some(path) = path {
+                self.ready.insert(url, path);
+                changed = true;
+            } else {
+                self.failed.insert(url);
+            }
+        }
+        changed
+    }
+
+    pub fn path(&self, url: &str) -> Option<&Path> {
+        self.ready.get(url).map(PathBuf::as_path)
+    }
+
+    pub fn clear_failed(&mut self) {
+        self.failed.clear();
+    }
+}
+
+fn cache_filename(url: &str) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in url.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{hash:016x}.png")
+}
+
+fn fetch_and_store(
+    http: &ureq::Agent,
+    dir: &Path,
+    job: &CoverJob,
+    worker_id: usize,
+) -> Option<PathBuf> {
+    let final_path = dir.join(cache_filename(&job.url));
+    if final_path.is_file() {
+        return Some(final_path);
+    }
+    let mut candidates = Vec::new();
+    push_candidates(&mut candidates, &job.url);
+    if let Some(fallback) = job.fallback.as_deref() {
+        push_candidates(&mut candidates, fallback);
+    }
+    let mut decoded = None;
+    for candidate in candidates {
+        if let Some(url) = api::http_url(&candidate) {
+            if let Some(image) = download(http, &url, &job.headers) {
+                decoded = Some(image);
+                break;
+            }
+        }
+    }
+    let image = decoded?;
+    let (max_w, max_h) = if job.portrait { (240, 340) } else { (320, 200) };
+    let resized = image.thumbnail(max_w, max_h);
+    let _ = fs::create_dir_all(dir);
+    let temp_path = dir.join(format!(".tmp-{worker_id}-{}", cache_filename(&job.url)));
+    if resized
+        .save_with_format(&temp_path, ImageFormat::Png)
+        .is_err()
+    {
+        let _ = fs::remove_file(&temp_path);
+        return None;
+    }
+    if fs::rename(&temp_path, &final_path).is_err() {
+        let _ = fs::remove_file(&temp_path);
+        return None;
+    }
+    Some(final_path)
+}
+
+fn push_candidates(out: &mut Vec<String>, url: &str) {
+    if !url.trim().is_empty() {
+        if url.ends_with(".webp") {
+            out.push(format!("{}.jpg", &url[..url.len() - 5]));
+        }
+        out.push(url.to_owned());
+    }
+}
+
+fn download(
+    http: &ureq::Agent,
+    url: &Url,
+    extra_headers: &[(String, String)],
+) -> Option<image::DynamicImage> {
+    let mut request = http
+        .get(url.as_str())
+        .header("Accept", "image/jpeg, image/png, */*;q=0.1")
+        .header("Accept-Encoding", "identity");
+    let has_ua = extra_headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("user-agent"));
+    if !has_ua {
+        request = request.header("User-Agent", BROWSER_UA);
+    }
+    let has_referer = extra_headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("referer"));
+    if !has_referer {
+        if let Some(host) = url.host_str() {
+            if host.ends_with("doubanio.com") || host.ends_with("douban.com") {
+                request = request.header("Referer", "https://movie.douban.com/");
+            }
+        }
+    }
+    for (name, value) in extra_headers {
+        request = request.header(name, value);
+    }
+    let response = request.call().ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    response
+        .into_body()
+        .into_reader()
+        .take(MAX_BODY + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_BODY {
+        return None;
+    }
+    let mut reader = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(4096);
+    limits.max_image_height = Some(4096);
+    limits.max_alloc = Some(32 * 1024 * 1024);
+    reader.limits(limits);
+    reader.decode().ok()
+}
+
+fn prune_cache(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<(SystemTime, PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("png") {
+                return None;
+            }
+            let modified = entry.metadata().ok()?.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+            Some((modified, path))
+        })
+        .collect();
+    if files.len() <= MAX_CACHE_FILES {
+        return;
+    }
+    files.sort_by_key(|(modified, _)| *modified);
+    let remove_count = files.len().saturating_sub(KEEP_CACHE_FILES);
+    for (_, path) in files.into_iter().take(remove_count) {
+        let _ = fs::remove_file(path);
+    }
+}

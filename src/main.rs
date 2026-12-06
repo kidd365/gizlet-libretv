@@ -1,0 +1,2599 @@
+mod api;
+mod catalog;
+mod cloud;
+mod companion;
+mod input;
+mod media_abi;
+mod playback;
+mod posters;
+mod qr;
+mod relay;
+mod store;
+mod ui;
+
+use crate::api::{Client, Detail, Episode, Film, Session, Source};
+use crate::catalog::{CatalogCache, Category, PosterItem};
+use crate::cloud::{Account, Accounts, Item as CloudItem, Listing, Provider, QrStart, QrStatus, Stream};
+use crate::companion::{Companion, ConfigUpdate};
+use crate::input::{Dictionary, Editor, Purpose};
+use crate::playback::{Playback, Request};
+use crate::posters::{CoverJob, Posters};
+use crate::store::{CloudWatch, Library, Store, Watch};
+use rayui::prelude::{Cx, KeyboardEvent, KeyboardMsg};
+use std::cmp::Ordering;
+use std::collections::HashSet;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::mpsc::{self, Receiver};
+use std::time::{Duration, Instant};
+
+const SAVE_EVERY: Duration = Duration::from_secs(15);
+const QR_POLL_EVERY: Duration = Duration::from_secs(2);
+static EXIT: AtomicBool = AtomicBool::new(false);
+
+fn main() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        libc::mallopt(libc::M_ARENA_MAX, 2);
+        libc::mallopt(libc::M_TRIM_THRESHOLD, 128 * 1024);
+    }
+    let mut arguments = std::env::args().skip(1);
+    let result = match arguments.next().as_deref() {
+        None => {
+            std::env::remove_var("GIZLET_FONT_DIR");
+            #[cfg(target_os = "linux")]
+            unsafe {
+                libc::prctl(
+                    libc::PR_SET_NAME,
+                    c"gizlet-libretv".as_ptr() as libc::c_ulong,
+                    0 as libc::c_ulong,
+                    0 as libc::c_ulong,
+                    0 as libc::c_ulong,
+                );
+            }
+            install_exit();
+            let start = std::env::var_os("LIBRETV_TRACE").map(|_| Instant::now());
+            rayui::run(App::new(start));
+            return;
+        }
+        Some("--probe") if arguments.next().is_none() => playback::probe(),
+        Some("--smoke") => {
+            let url = arguments.next();
+            if arguments.next().is_some() {
+                usage();
+            }
+            url.as_deref()
+                .and_then(api::http_url)
+                .ok_or(playback::Error::Format)
+                .and_then(|url| {
+                    playback::smoke(Request {
+                        url,
+                        proxy: None,
+                        headers: Vec::new(),
+                    })
+                })
+        }
+        _ => {
+            usage();
+        }
+    };
+    if let Err(error) = result {
+        eprintln!("libretv media: {error:?}");
+        std::process::exit(1);
+    }
+}
+
+fn usage() -> ! {
+    eprintln!("usage: gizlet-libretv [--probe | --smoke HTTP_URL]");
+    std::process::exit(2);
+}
+
+#[cfg(unix)]
+extern "C" fn signal(_: libc::c_int) {
+    EXIT.store(true, AtomicOrdering::Relaxed);
+}
+
+fn install_exit() {
+    #[cfg(unix)]
+    unsafe {
+        let mut action = std::mem::zeroed::<libc::sigaction>();
+        action.sa_sigaction = signal as *const () as usize;
+        libc::sigemptyset(&mut action.sa_mask);
+        libc::sigaction(libc::SIGTERM, &action, std::ptr::null_mut());
+        libc::sigaction(libc::SIGINT, &action, std::ptr::null_mut());
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Tab {
+    Discover = 0,
+    Baidu = 1,
+    Quark = 2,
+    Recent = 3,
+    Settings = 4,
+}
+
+impl Tab {
+    pub(crate) fn index(self) -> usize {
+        self as usize
+    }
+
+    pub(crate) fn from_index(index: usize) -> Self {
+        match index {
+            0 => Tab::Discover,
+            1 => Tab::Baidu,
+            2 => Tab::Quark,
+            3 => Tab::Recent,
+            _ => Tab::Settings,
+        }
+    }
+
+    fn for_provider(provider: Provider) -> Self {
+        match provider {
+            Provider::Baidu => Tab::Baidu,
+            Provider::Quark => Tab::Quark,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Route {
+    Home,
+    PosterDetail,
+    QrLogin,
+    Companion,
+    Results,
+    Details,
+    Playback,
+}
+
+#[derive(Clone)]
+pub(crate) struct CloudFolder {
+    pub id_or_path: String,
+    pub label: String,
+}
+
+pub(crate) struct CloudPane {
+    pub provider: Provider,
+    pub stack: Vec<CloudFolder>,
+    pub search_query: Option<String>,
+    pub items: Vec<CloudItem>,
+    pub page: usize,
+    pub has_more: bool,
+    pub loaded: bool,
+    pub loading: bool,
+    pub resolving: Option<String>,
+    pub error: Option<cloud::Error>,
+}
+
+impl CloudPane {
+    fn new(provider: Provider, english: bool) -> Self {
+        Self {
+            provider,
+            stack: vec![root_folder(provider, english)],
+            search_query: None,
+            items: Vec::new(),
+            page: 1,
+            has_more: false,
+            loaded: false,
+            loading: false,
+            resolving: None,
+            error: None,
+        }
+    }
+
+    fn reset(&mut self, english: bool) {
+        self.stack = vec![root_folder(self.provider, english)];
+        self.search_query = None;
+        self.items.clear();
+        self.page = 1;
+        self.has_more = false;
+        self.loaded = false;
+        self.loading = false;
+        self.resolving = None;
+        self.error = None;
+    }
+
+    pub(crate) fn can_go_up(&self) -> bool {
+        self.search_query.is_some() || self.stack.len() > 1
+    }
+
+    pub(crate) fn current_folder(&self) -> &CloudFolder {
+        self.stack.last().expect("cloud folder stack is non-empty")
+    }
+
+    pub(crate) fn breadcrumb(&self, english: bool) -> String {
+        if let Some(query) = self.search_query.as_deref() {
+            return if english {
+                format!("Search: {query}")
+            } else {
+                format!("搜索：{query}")
+            };
+        }
+        self.stack
+            .iter()
+            .map(|folder| folder.label.as_str())
+            .collect::<Vec<_>>()
+            .join(" / ")
+    }
+
+    fn video_siblings(&self) -> Vec<CloudItem> {
+        self.items
+            .iter()
+            .filter(|item| !item.is_dir && item.is_video)
+            .cloned()
+            .collect()
+    }
+}
+
+fn root_folder(provider: Provider, english: bool) -> CloudFolder {
+    CloudFolder {
+        id_or_path: match provider {
+            Provider::Baidu => "/".to_owned(),
+            Provider::Quark => "0".to_owned(),
+        },
+        label: if english {
+            "Root".to_owned()
+        } else {
+            "根目录".to_owned()
+        },
+    }
+}
+
+fn provider_index(provider: Provider) -> usize {
+    match provider {
+        Provider::Baidu => 0,
+        Provider::Quark => 1,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum QrPhase {
+    Starting,
+    Waiting,
+    Scanned,
+    Finishing,
+    Expired,
+    Canceled,
+    Failed,
+}
+
+pub(crate) struct QrState {
+    pub provider: Provider,
+    pub token: Option<String>,
+    pub initial_cookie: String,
+    pub png_path: Option<PathBuf>,
+    pub phase: QrPhase,
+    pub error: Option<cloud::Error>,
+    pub last_poll: Instant,
+    pub poll_inflight: bool,
+}
+
+pub(crate) struct CompanionState {
+    pub server: Companion,
+    pub png_path: Option<PathBuf>,
+    pub status: Option<String>,
+    pub verifying: Vec<Provider>,
+}
+
+#[derive(Clone)]
+enum MediaIntent {
+    Connect,
+    LoadManifest,
+    Search(String),
+    Details(Film, Option<(usize, u64)>),
+}
+
+enum MediaData {
+    Connected(usize),
+    ManifestLoaded(Vec<Source>),
+    Results {
+        search: api::Search,
+        sources: Option<Vec<Source>>,
+    },
+    Details {
+        detail: Detail,
+        sources: Option<Vec<Source>>,
+    },
+}
+
+struct MediaRemote {
+    session: Option<Session>,
+    data: Result<MediaData, api::Error>,
+}
+
+struct MediaTask {
+    generation: u64,
+    intent: MediaIntent,
+    receiver: Receiver<MediaRemote>,
+}
+
+enum CloudIntent {
+    List {
+        append: bool,
+        page: usize,
+    },
+    Search,
+    Resolve {
+        item: CloudItem,
+        folder_path: String,
+        folder_name: String,
+        siblings: Vec<CloudItem>,
+        resume_ms: u64,
+    },
+}
+
+enum CloudOutcome {
+    Listing(Result<Listing, cloud::Error>),
+    Stream(Result<Stream, cloud::Error>),
+}
+
+struct CloudTask {
+    generation: u64,
+    intent: CloudIntent,
+    receiver: Receiver<CloudOutcome>,
+}
+
+enum QrTaskKind {
+    Start,
+    Poll,
+    Finish,
+}
+
+enum QrOutcome {
+    Started(Result<QrStart, cloud::Error>),
+    Polled(Result<QrStatus, cloud::Error>),
+    Finished(Result<Account, cloud::Error>),
+}
+
+struct QrTask {
+    generation: u64,
+    kind: QrTaskKind,
+    receiver: Receiver<QrOutcome>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Notice {
+    Api,
+    Save,
+    BadUrl,
+    ProxyWithoutSession,
+    EpisodeMissing,
+    AllSourcesFailed,
+    SignedOut,
+    NoMediaSource,
+    ManifestUpdated,
+    CloudSignedOut(Provider),
+}
+
+pub(crate) enum PlaybackSource {
+    Direct,
+    Film {
+        server_key: String,
+        film: Film,
+        episode: usize,
+    },
+    Cloud {
+        provider: Provider,
+        item: CloudItem,
+        folder_path: String,
+        folder_name: String,
+        siblings: Vec<CloudItem>,
+    },
+}
+
+pub(crate) struct Active {
+    pub media: Playback,
+    pub request: Request,
+    pub source: PlaybackSource,
+    pub label: String,
+    pub last_saved: Instant,
+}
+
+impl Active {
+    pub(crate) fn is_film(&self) -> bool {
+        matches!(self.source, PlaybackSource::Film { .. })
+    }
+
+    pub(crate) fn is_cloud(&self) -> bool {
+        matches!(self.source, PlaybackSource::Cloud { .. })
+    }
+
+    pub(crate) fn title(&self) -> String {
+        match &self.source {
+            PlaybackSource::Film { film, .. } => film.name.clone(),
+            PlaybackSource::Cloud { item, .. } => item.name.clone(),
+            PlaybackSource::Direct => self.label.clone(),
+        }
+    }
+
+    pub(crate) fn has_next(&self, detail: Option<&Detail>) -> bool {
+        match &self.source {
+            PlaybackSource::Film { episode, .. } => detail.is_some_and(|detail| {
+                detail.episodes.iter().any(|candidate| candidate.key > *episode)
+            }),
+            PlaybackSource::Cloud { item, siblings, .. } => siblings
+                .iter()
+                .position(|candidate| candidate.id == item.id)
+                .is_some_and(|pos| pos + 1 < siblings.len()),
+            PlaybackSource::Direct => false,
+        }
+    }
+}
+
+struct Startup {
+    start: Instant,
+    drew: bool,
+}
+
+pub(crate) struct App {
+    store: Store,
+    pub(crate) library: Library,
+    pub(crate) cloud_accounts: Accounts,
+    pub(crate) route: Route,
+    pub(crate) tab: Tab,
+    detail_origin: Route,
+    play_origin: Route,
+    qr_origin: Route,
+    companion_origin: Route,
+    pub(crate) english: bool,
+    // Discover
+    pub(crate) category: Category,
+    pub(crate) catalog_cache: CatalogCache,
+    discover_fetched: HashSet<Category>,
+    pub(crate) discover_loading: bool,
+    pub(crate) discover_error: Option<api::Error>,
+    discover_gen: u64,
+    discover_task: Option<(u64, Category, Receiver<Result<Vec<PosterItem>, api::Error>>)>,
+    pub(crate) selected_poster: Option<PosterItem>,
+    // Cloud drives
+    pub(crate) cloud_panes: [CloudPane; 2],
+    cloud_gen: [u64; 2],
+    cloud_tasks: [Option<CloudTask>; 2],
+    pending_cloud_search: Option<(Provider, String)>,
+    // QR Login & Companion
+    pub(crate) qr_state: Option<QrState>,
+    qr_gen: u64,
+    qr_task: Option<QrTask>,
+    qr_seq: u64,
+    pub(crate) companion: Option<CompanionState>,
+    verify_tasks: Vec<(Provider, Receiver<Result<Account, cloud::Error>>)>,
+    // Media / LibreTV / Direct sources
+    media_gen: u64,
+    pub(crate) media_task_busy: bool,
+    media_task: Option<MediaTask>,
+    pub(crate) retry: Option<MediaIntent>,
+    pub(crate) session: Option<Session>,
+    pub(crate) direct_sources: Vec<Source>,
+    pub(crate) connected_sources: Option<usize>,
+    pub(crate) editor: Option<Editor>,
+    pub(crate) dictionary: Option<Dictionary>,
+    pub(crate) query: String,
+    pub(crate) results: Vec<Film>,
+    pub(crate) result_page: usize,
+    pub(crate) failures: usize,
+    pub(crate) film: Option<Film>,
+    pub(crate) detail: Option<Detail>,
+    pub(crate) episode_page: usize,
+    // Covers, Playback, Status
+    pub(crate) posters: Posters,
+    pub(crate) active: Option<Active>,
+    pub(crate) notice: Option<(Notice, Option<api::Error>)>,
+    startup: Option<Startup>,
+}
+
+#[derive(Clone)]
+pub(crate) enum Msg {
+    Back,
+    Tab(Tab),
+    SelectCategory(Category),
+    RefreshDiscover,
+    OpenPoster(usize),
+    SearchPosterMedia,
+    SearchPosterCloud(Provider),
+    StartQrLogin(Provider),
+    RefreshQr,
+    CloudOpen(Provider, usize),
+    CloudUp(Provider),
+    CloudRefresh(Provider),
+    CloudNextPage(Provider),
+    CloudEditSearch(Provider),
+    CloudSignOut(Provider),
+    ToggleCloudGrid,
+    ToggleCloudVideoOnly,
+    CycleQuality,
+    OpenCompanion,
+    Edit(Purpose),
+    Type(KeyboardMsg),
+    Commit(char),
+    Candidates(i8),
+    CancelEdit,
+    TestConnection,
+    SignOut,
+    ToggleProxy,
+    Retry,
+    Film(usize),
+    ResultPage(i8),
+    EpisodePage(i8),
+    ContinueFilm(usize),
+    ContinueCloud(usize),
+    Play(usize),
+    Pause,
+    Skip(i8),
+    RetryPlayback,
+    RetryWithProxy,
+    SwitchQualityRetry,
+    NextVideo,
+}
+
+impl App {
+    fn new(start: Option<Instant>) -> Self {
+        let store = Store::discover();
+        let read_start = Instant::now();
+        let (library, notice) = match store.load() {
+            Ok(library) => (library, None),
+            Err(_) => (Library::default(), Some((Notice::Save, None))),
+        };
+        let session = api::server_url(&library.server)
+            .ok()
+            .and_then(|origin| store.session(&origin));
+        let cloud_accounts = store.cloud_accounts();
+        let catalog_cache = store.catalog_cache();
+        let posters = Posters::new(store.poster_dir());
+        let english = std::env::var("GIZLET_LANG")
+            .ok()
+            .is_some_and(|language| language.starts_with("en"));
+        playback::trace(format_args!(
+            "store-read-ms={}",
+            read_start.elapsed().as_millis()
+        ));
+        let mut app = Self {
+            store,
+            library,
+            cloud_accounts,
+            route: Route::Home,
+            tab: Tab::Discover,
+            detail_origin: Route::Home,
+            play_origin: Route::Home,
+            qr_origin: Route::Home,
+            companion_origin: Route::Home,
+            english,
+            category: Category::MovieWeekly,
+            catalog_cache,
+            discover_fetched: HashSet::new(),
+            discover_loading: false,
+            discover_error: None,
+            discover_gen: 0,
+            discover_task: None,
+            selected_poster: None,
+            cloud_panes: [
+                CloudPane::new(Provider::Baidu, english),
+                CloudPane::new(Provider::Quark, english),
+            ],
+            cloud_gen: [0, 0],
+            cloud_tasks: [None, None],
+            pending_cloud_search: None,
+            qr_state: None,
+            qr_gen: 0,
+            qr_task: None,
+            qr_seq: 0,
+            companion: None,
+            verify_tasks: Vec::new(),
+            media_gen: 0,
+            media_task_busy: false,
+            media_task: None,
+            retry: None,
+            session,
+            direct_sources: Vec::new(),
+            connected_sources: None,
+            editor: None,
+            dictionary: None,
+            query: String::new(),
+            results: Vec::new(),
+            result_page: 0,
+            failures: 0,
+            film: None,
+            detail: None,
+            episode_page: 0,
+            posters,
+            active: None,
+            notice,
+            startup: start.map(|start| Startup { start, drew: false }),
+        };
+        app.enqueue_discover_covers(Category::MovieWeekly);
+        app.load_discover(Category::MovieWeekly);
+        app
+    }
+
+    pub(crate) fn current_posters(&self) -> &[PosterItem] {
+        self.catalog_cache.get(self.category)
+    }
+
+    pub(crate) fn cloud_pane(&self, provider: Provider) -> &CloudPane {
+        &self.cloud_panes[provider_index(provider)]
+    }
+
+    fn cloud_pane_mut(&mut self, provider: Provider) -> &mut CloudPane {
+        &mut self.cloud_panes[provider_index(provider)]
+    }
+
+    pub(crate) fn has_media_source(&self) -> bool {
+        !self.library.server.is_empty() || !self.library.source_manifest.is_empty()
+    }
+
+    pub(crate) fn active_server_key(&self) -> String {
+        if !self.library.server.is_empty() {
+            self.library.server.clone()
+        } else if !self.library.source_manifest.is_empty() {
+            format!("manifest:{}", self.library.source_manifest)
+        } else {
+            String::new()
+        }
+    }
+
+    pub(crate) fn recent_films(&self) -> Vec<&Watch> {
+        let key = self.active_server_key();
+        self.library.recent_for(&key)
+    }
+
+    fn save(&mut self) -> bool {
+        if self.store.save(&self.library).is_err() {
+            self.notice = Some((Notice::Save, None));
+            false
+        } else {
+            true
+        }
+    }
+
+    fn save_cloud_accounts(&mut self) -> bool {
+        if self.store.save_cloud_accounts(&self.cloud_accounts).is_err() {
+            self.notice = Some((Notice::Save, None));
+            false
+        } else {
+            true
+        }
+    }
+
+    // -------------------- Discover --------------------
+
+    fn enqueue_discover_covers(&mut self, category: Category) {
+        let items: Vec<(String, Option<String>)> = self
+            .catalog_cache
+            .get(category)
+            .iter()
+            .map(|item| (item.cover.clone(), item.cover_fallback.clone()))
+            .collect();
+        for (url, fallback) in items {
+            self.posters.request(CoverJob {
+                url,
+                fallback,
+                headers: Vec::new(),
+                portrait: true,
+            });
+        }
+    }
+
+    fn load_discover(&mut self, category: Category) {
+        self.discover_gen += 1;
+        let generation = self.discover_gen;
+        self.discover_loading = true;
+        self.discover_error = None;
+        let server = api::server_url(&self.library.server).ok();
+        let session = self.session.clone();
+        let (sender, receiver) = mpsc::channel();
+        let spawn = std::thread::Builder::new()
+            .name("libretv-discover".into())
+            .spawn(move || {
+                let server_arg = server.as_ref().map(|origin| (origin, session.as_ref()));
+                let _ = sender.send(catalog::fetch_category(category, server_arg));
+            });
+        if spawn.is_ok() {
+            self.discover_task = Some((generation, category, receiver));
+        } else {
+            self.discover_loading = false;
+            self.discover_error = Some(api::Error::Network);
+        }
+    }
+
+    fn finish_discover(&mut self, category: Category, result: Result<Vec<PosterItem>, api::Error>) {
+        self.discover_loading = false;
+        match result {
+            Ok(items) if !items.is_empty() => {
+                self.discover_error = None;
+                self.discover_fetched.insert(category);
+                self.catalog_cache.set(category, items);
+                let _ = self.store.save_catalog_cache(&self.catalog_cache);
+                if self.category == category {
+                    self.enqueue_discover_covers(category);
+                }
+            }
+            Ok(_) => {
+                if self.catalog_cache.get(category).is_empty() {
+                    self.discover_error = Some(api::Error::InvalidResponse);
+                }
+            }
+            Err(error) => {
+                if self.catalog_cache.get(category).is_empty() {
+                    self.discover_error = Some(error);
+                }
+            }
+        }
+    }
+
+    // -------------------- Cloud Drives --------------------
+
+    fn ensure_cloud_loaded(&mut self, provider: Provider) {
+        if self.cloud_accounts.get(provider).is_none() {
+            return;
+        }
+        let pane = self.cloud_pane(provider);
+        if !pane.loaded && !pane.loading {
+            self.load_cloud_dir(provider, false);
+        }
+    }
+
+    fn load_cloud_dir(&mut self, provider: Provider, append: bool) {
+        let Some(cookie) = self.cloud_accounts.get(provider).map(|acc| acc.cookie.clone()) else {
+            return;
+        };
+        let idx = provider_index(provider);
+        let next_page = if append {
+            self.cloud_panes[idx].page + 1
+        } else {
+            1
+        };
+        let folder_id = self.cloud_panes[idx].current_folder().id_or_path.clone();
+        let video_only = self.library.cloud_video_only;
+        self.cloud_gen[idx] += 1;
+        let generation = self.cloud_gen[idx];
+        self.cloud_panes[idx].loading = true;
+        self.cloud_panes[idx].error = None;
+        if !append {
+            self.cloud_panes[idx].search_query = None;
+        }
+        let (sender, receiver) = mpsc::channel();
+        let spawn = std::thread::Builder::new()
+            .name(format!("libretv-cloud-{idx}"))
+            .spawn(move || {
+                let result = cloud::list_dir(provider, &cookie, &folder_id, next_page, video_only);
+                let _ = sender.send(CloudOutcome::Listing(result));
+            });
+        if spawn.is_ok() {
+            self.cloud_tasks[idx] = Some(CloudTask {
+                generation,
+                intent: CloudIntent::List {
+                    append,
+                    page: next_page,
+                },
+                receiver,
+            });
+        } else {
+            self.cloud_panes[idx].loading = false;
+            self.cloud_panes[idx].error = Some(cloud::Error::Network);
+        }
+    }
+
+    fn search_cloud(&mut self, provider: Provider, keyword: String) {
+        let trimmed = keyword.trim().to_owned();
+        if trimmed.is_empty() {
+            return;
+        }
+        let Some(cookie) = self.cloud_accounts.get(provider).map(|acc| acc.cookie.clone()) else {
+            self.pending_cloud_search = Some((provider, trimmed));
+            self.start_qr_login(provider);
+            return;
+        };
+        let idx = provider_index(provider);
+        let video_only = self.library.cloud_video_only;
+        self.cloud_gen[idx] += 1;
+        let generation = self.cloud_gen[idx];
+        self.cloud_panes[idx].search_query = Some(trimmed.clone());
+        self.cloud_panes[idx].items.clear();
+        self.cloud_panes[idx].page = 1;
+        self.cloud_panes[idx].has_more = false;
+        self.cloud_panes[idx].loading = true;
+        self.cloud_panes[idx].error = None;
+        let (sender, receiver) = mpsc::channel();
+        let spawn = std::thread::Builder::new()
+            .name(format!("libretv-cloud-search-{idx}"))
+            .spawn(move || {
+                let result = cloud::search(provider, &cookie, &trimmed, video_only);
+                let _ = sender.send(CloudOutcome::Listing(result));
+            });
+        if spawn.is_ok() {
+            self.cloud_tasks[idx] = Some(CloudTask {
+                generation,
+                intent: CloudIntent::Search,
+                receiver,
+            });
+        } else {
+            self.cloud_panes[idx].loading = false;
+            self.cloud_panes[idx].error = Some(cloud::Error::Network);
+        }
+    }
+
+    fn cloud_up(&mut self, provider: Provider) {
+        let pane = self.cloud_pane_mut(provider);
+        if pane.search_query.take().is_some() {
+            pane.items.clear();
+            pane.loaded = false;
+            self.load_cloud_dir(provider, false);
+            return;
+        }
+        if pane.stack.len() > 1 {
+            pane.stack.pop();
+            pane.items.clear();
+            pane.loaded = false;
+            self.load_cloud_dir(provider, false);
+        }
+    }
+
+    fn resolve_cloud_video(
+        &mut self,
+        provider: Provider,
+        item: CloudItem,
+        folder_path: String,
+        folder_name: String,
+        siblings: Vec<CloudItem>,
+        resume_ms: u64,
+    ) {
+        let Some(cookie) = self.cloud_accounts.get(provider).map(|acc| acc.cookie.clone()) else {
+            self.start_qr_login(provider);
+            return;
+        };
+        let idx = provider_index(provider);
+        let quality = self.library.quality;
+        self.cloud_gen[idx] += 1;
+        let generation = self.cloud_gen[idx];
+        self.cloud_panes[idx].resolving = Some(item.name.clone());
+        self.cloud_panes[idx].error = None;
+        let item_for_thread = item.clone();
+        let (sender, receiver) = mpsc::channel();
+        let spawn = std::thread::Builder::new()
+            .name(format!("libretv-cloud-play-{idx}"))
+            .spawn(move || {
+                let result = cloud::resolve_stream(provider, &cookie, &item_for_thread, quality);
+                let _ = sender.send(CloudOutcome::Stream(result));
+            });
+        if spawn.is_ok() {
+            self.cloud_tasks[idx] = Some(CloudTask {
+                generation,
+                intent: CloudIntent::Resolve {
+                    item,
+                    folder_path,
+                    folder_name,
+                    siblings,
+                    resume_ms,
+                },
+                receiver,
+            });
+        } else {
+            self.cloud_panes[idx].resolving = None;
+            self.cloud_panes[idx].error = Some(cloud::Error::Network);
+        }
+    }
+
+    fn update_cloud_cookie(&mut self, provider: Provider, updated: Option<String>) {
+        let Some(updated) = updated else {
+            return;
+        };
+        if let Some(account) = match provider {
+            Provider::Baidu => self.cloud_accounts.baidu.as_mut(),
+            Provider::Quark => self.cloud_accounts.quark.as_mut(),
+        } {
+            if account.cookie != updated {
+                account.cookie = updated;
+                let _ = self.store.save_cloud_accounts(&self.cloud_accounts);
+            }
+        }
+    }
+
+    fn enqueue_cloud_thumbs(&mut self, provider: Provider) {
+        let Some(cookie) = self.cloud_accounts.get(provider).map(|acc| acc.cookie.clone()) else {
+            return;
+        };
+        let headers = cloud::thumb_headers(provider, &cookie);
+        let thumbs: Vec<String> = self
+            .cloud_pane(provider)
+            .items
+            .iter()
+            .filter_map(|item| item.thumb.clone())
+            .collect();
+        for url in thumbs {
+            self.posters.request(CoverJob {
+                url,
+                fallback: None,
+                headers: headers.clone(),
+                portrait: false,
+            });
+        }
+    }
+
+    fn finish_cloud(&mut self, provider: Provider, intent: CloudIntent, outcome: CloudOutcome) {
+        let idx = provider_index(provider);
+        match (intent, outcome) {
+            (CloudIntent::List { append, page }, CloudOutcome::Listing(result)) => {
+                self.cloud_panes[idx].loading = false;
+                match result {
+                    Ok(mut listing) => {
+                        self.update_cloud_cookie(provider, listing.updated_cookie);
+                        sort_cloud_items(&mut listing.items);
+                        if append {
+                            for item in listing.items {
+                                if !self.cloud_panes[idx]
+                                    .items
+                                    .iter()
+                                    .any(|existing| existing.id == item.id)
+                                {
+                                    self.cloud_panes[idx].items.push(item);
+                                }
+                            }
+                        } else {
+                            self.cloud_panes[idx].items = listing.items;
+                        }
+                        self.cloud_panes[idx].page = page;
+                        self.cloud_panes[idx].has_more = listing.has_more;
+                        self.cloud_panes[idx].loaded = true;
+                        self.cloud_panes[idx].error = None;
+                        self.enqueue_cloud_thumbs(provider);
+                    }
+                    Err(error) => {
+                        self.cloud_panes[idx].error = Some(error);
+                    }
+                }
+            }
+            (CloudIntent::Search, CloudOutcome::Listing(result)) => {
+                self.cloud_panes[idx].loading = false;
+                match result {
+                    Ok(mut listing) => {
+                        self.update_cloud_cookie(provider, listing.updated_cookie);
+                        sort_cloud_items(&mut listing.items);
+                        self.cloud_panes[idx].items = listing.items;
+                        self.cloud_panes[idx].has_more = false;
+                        self.cloud_panes[idx].loaded = true;
+                        self.cloud_panes[idx].error = None;
+                        self.enqueue_cloud_thumbs(provider);
+                    }
+                    Err(error) => {
+                        self.cloud_panes[idx].error = Some(error);
+                    }
+                }
+            }
+            (
+                CloudIntent::Resolve {
+                    item,
+                    folder_path,
+                    folder_name,
+                    siblings,
+                    resume_ms,
+                },
+                CloudOutcome::Stream(result),
+            ) => {
+                self.cloud_panes[idx].resolving = None;
+                match result {
+                    Ok(stream) => {
+                        self.update_cloud_cookie(provider, stream.updated_cookie);
+                        let label = format!(
+                            "{} · {}",
+                            provider.label(self.english),
+                            stream.quality_label
+                        );
+                        let request = Request {
+                            url: stream.url,
+                            proxy: None,
+                            headers: stream.headers,
+                        };
+                        let source = PlaybackSource::Cloud {
+                            provider,
+                            item,
+                            folder_path,
+                            folder_name,
+                            siblings,
+                        };
+                        self.open_media(request, source, label, resume_ms);
+                    }
+                    Err(error) => {
+                        self.cloud_panes[idx].error = Some(error);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // -------------------- QR Login --------------------
+
+    fn write_qr_png(&mut self, prefix: &str, bytes: &[u8]) -> Option<PathBuf> {
+        let dir = self.store.qr_dir();
+        let _ = fs::create_dir_all(&dir);
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                if name.to_string_lossy().starts_with(prefix) {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
+        }
+        self.qr_seq += 1;
+        let seq = self.qr_seq;
+        let temp = dir.join(format!(".tmp-{prefix}-{seq}.png"));
+        let final_path = dir.join(format!("{prefix}-{seq}.png"));
+        if fs::write(&temp, bytes).is_err() {
+            let _ = fs::remove_file(&temp);
+            return None;
+        }
+        if fs::rename(&temp, &final_path).is_err() {
+            let _ = fs::remove_file(&temp);
+            return None;
+        }
+        Some(final_path)
+    }
+
+    fn start_qr_login(&mut self, provider: Provider) {
+        if self.route != Route::QrLogin {
+            self.qr_origin = self.route;
+        }
+        self.route = Route::QrLogin;
+        self.qr_gen += 1;
+        let generation = self.qr_gen;
+        self.qr_state = Some(QrState {
+            provider,
+            token: None,
+            initial_cookie: String::new(),
+            png_path: None,
+            phase: QrPhase::Starting,
+            error: None,
+            last_poll: Instant::now(),
+            poll_inflight: false,
+        });
+        let (sender, receiver) = mpsc::channel();
+        let spawn = std::thread::Builder::new()
+            .name("libretv-qr-start".into())
+            .spawn(move || {
+                let _ = sender.send(QrOutcome::Started(cloud::qr_start(provider)));
+            });
+        if spawn.is_ok() {
+            self.qr_task = Some(QrTask {
+                generation,
+                kind: QrTaskKind::Start,
+                receiver,
+            });
+        } else if let Some(state) = self.qr_state.as_mut() {
+            state.phase = QrPhase::Failed;
+            state.error = Some(cloud::Error::Network);
+        }
+    }
+
+    fn poll_qr_status(&mut self) {
+        let Some(state) = self.qr_state.as_mut() else {
+            return;
+        };
+        let Some(token) = state.token.clone() else {
+            return;
+        };
+        let provider = state.provider;
+        let initial_cookie = state.initial_cookie.clone();
+        state.poll_inflight = true;
+        state.last_poll = Instant::now();
+        let generation = self.qr_gen;
+        let (sender, receiver) = mpsc::channel();
+        let spawn = std::thread::Builder::new()
+            .name("libretv-qr-poll".into())
+            .spawn(move || {
+                let _ = sender.send(QrOutcome::Polled(cloud::qr_poll(
+                    provider,
+                    &token,
+                    &initial_cookie,
+                )));
+            });
+        if spawn.is_ok() {
+            self.qr_task = Some(QrTask {
+                generation,
+                kind: QrTaskKind::Poll,
+                receiver,
+            });
+        } else if let Some(state) = self.qr_state.as_mut() {
+            state.poll_inflight = false;
+        }
+    }
+
+    fn finish_qr_login(&mut self, secret: String) {
+        let Some(state) = self.qr_state.as_mut() else {
+            return;
+        };
+        let provider = state.provider;
+        let initial_cookie = state.initial_cookie.clone();
+        state.phase = QrPhase::Finishing;
+        state.poll_inflight = false;
+        let generation = self.qr_gen;
+        let (sender, receiver) = mpsc::channel();
+        let spawn = std::thread::Builder::new()
+            .name("libretv-qr-finish".into())
+            .spawn(move || {
+                let _ = sender.send(QrOutcome::Finished(cloud::qr_finish(
+                    provider,
+                    &secret,
+                    &initial_cookie,
+                )));
+            });
+        if spawn.is_ok() {
+            self.qr_task = Some(QrTask {
+                generation,
+                kind: QrTaskKind::Finish,
+                receiver,
+            });
+        } else if let Some(state) = self.qr_state.as_mut() {
+            state.phase = QrPhase::Failed;
+            state.error = Some(cloud::Error::Network);
+        }
+    }
+
+    fn handle_qr_outcome(&mut self, kind: QrTaskKind, outcome: QrOutcome) {
+        match (kind, outcome) {
+            (QrTaskKind::Start, QrOutcome::Started(Ok(started))) => {
+                let png_path = self.write_qr_png("qr", &started.qr_png);
+                if let Some(state) = self.qr_state.as_mut() {
+                    state.token = Some(started.token);
+                    state.initial_cookie = started.initial_cookie;
+                    state.png_path = png_path;
+                    state.phase = QrPhase::Waiting;
+                    state.error = None;
+                    state.last_poll = Instant::now();
+                    state.poll_inflight = false;
+                }
+            }
+            (QrTaskKind::Start, QrOutcome::Started(Err(error))) => {
+                if let Some(state) = self.qr_state.as_mut() {
+                    state.phase = QrPhase::Failed;
+                    state.error = Some(error);
+                }
+            }
+            (QrTaskKind::Poll, QrOutcome::Polled(result)) => {
+                if let Some(state) = self.qr_state.as_mut() {
+                    state.poll_inflight = false;
+                    state.last_poll = Instant::now();
+                }
+                match result {
+                    Ok(QrStatus::Waiting) => {}
+                    Ok(QrStatus::Scanned) => {
+                        if let Some(state) = self.qr_state.as_mut() {
+                            state.phase = QrPhase::Scanned;
+                        }
+                    }
+                    Ok(QrStatus::Expired) => {
+                        if let Some(state) = self.qr_state.as_mut() {
+                            state.phase = QrPhase::Expired;
+                        }
+                    }
+                    Ok(QrStatus::Canceled) => {
+                        if let Some(state) = self.qr_state.as_mut() {
+                            state.phase = QrPhase::Canceled;
+                        }
+                    }
+                    Ok(QrStatus::Confirmed(secret)) => {
+                        self.finish_qr_login(secret);
+                    }
+                    Err(cloud::Error::Timeout | cloud::Error::Network) => {}
+                    Err(error) => {
+                        if let Some(state) = self.qr_state.as_mut() {
+                            state.phase = QrPhase::Failed;
+                            state.error = Some(error);
+                        }
+                    }
+                }
+            }
+            (QrTaskKind::Finish, QrOutcome::Finished(Ok(account))) => {
+                let Some(provider) = self.qr_state.as_ref().map(|state| state.provider) else {
+                    return;
+                };
+                self.cloud_accounts.set(provider, Some(account));
+                self.save_cloud_accounts();
+                self.qr_state = None;
+                self.qr_task = None;
+                let english = self.english;
+                self.cloud_pane_mut(provider).reset(english);
+                self.tab = Tab::for_provider(provider);
+                self.route = Route::Home;
+                let pending = self
+                    .pending_cloud_search
+                    .take_if(|(target, _)| *target == provider);
+                if let Some((_, query)) = pending {
+                    self.search_cloud(provider, query);
+                } else {
+                    self.load_cloud_dir(provider, false);
+                }
+            }
+            (QrTaskKind::Finish, QrOutcome::Finished(Err(error))) => {
+                if let Some(state) = self.qr_state.as_mut() {
+                    state.phase = QrPhase::Failed;
+                    state.error = Some(error);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // -------------------- Companion --------------------
+
+    fn open_companion(&mut self) {
+        if self.route != Route::Companion {
+            self.companion_origin = self.route;
+        }
+        self.route = Route::Companion;
+        if self.companion.is_some() {
+            return;
+        }
+        let has_baidu = self.cloud_accounts.baidu.is_some();
+        let has_quark = self.cloud_accounts.quark.is_some();
+        if let Some(server) = Companion::start(
+            self.library.server.clone(),
+            self.library.source_manifest.clone(),
+            has_baidu,
+            has_quark,
+        ) {
+            let png_path = self.write_qr_png("companion", &server.qr_png);
+            self.companion = Some(CompanionState {
+                server,
+                png_path,
+                status: None,
+                verifying: Vec::new(),
+            });
+        }
+    }
+
+    fn close_companion(&mut self) {
+        self.companion = None;
+        self.verify_tasks.clear();
+    }
+
+    fn apply_companion_update(&mut self, update: ConfigUpdate) {
+        let mut notes = Vec::new();
+        if let Some(server) = update.server {
+            if server.is_empty() {
+                self.library.server.clear();
+                self.session = None;
+                let _ = self.store.set_session(None);
+                self.save();
+            } else if let Ok(origin) = api::server_url(&server) {
+                if origin.as_str() != self.library.server {
+                    self.session = None;
+                    self.connected_sources = None;
+                    let _ = self.store.set_session(None);
+                }
+                self.library.server = origin.to_string();
+                self.save();
+                notes.push(if self.english {
+                    "LibreTV server saved".to_owned()
+                } else {
+                    "已保存 LibreTV 服务地址".to_owned()
+                });
+            } else {
+                notes.push(if self.english {
+                    "Invalid LibreTV server URL".to_owned()
+                } else {
+                    "LibreTV 服务地址格式无效".to_owned()
+                });
+            }
+        }
+        if let Some(manifest) = update.source_manifest {
+            if manifest.is_empty() {
+                self.library.source_manifest.clear();
+                self.direct_sources.clear();
+                self.save();
+            } else if let Some(url) = api::http_url(&manifest) {
+                self.library.source_manifest = url.to_string();
+                self.direct_sources.clear();
+                self.save();
+                self.start_media(MediaIntent::LoadManifest, None);
+                notes.push(if self.english {
+                    "Source JSON URL saved".to_owned()
+                } else {
+                    "已保存直连片源地址".to_owned()
+                });
+            } else {
+                notes.push(if self.english {
+                    "Invalid source JSON URL".to_owned()
+                } else {
+                    "片源 JSON 地址格式无效".to_owned()
+                });
+            }
+        }
+        if let Some(cookie) = update.baidu_cookie {
+            self.spawn_cookie_verify(Provider::Baidu, cookie);
+            notes.push(if self.english {
+                "Verifying Baidu cookie…".to_owned()
+            } else {
+                "正在校验百度网盘 Cookie…".to_owned()
+            });
+        }
+        if let Some(cookie) = update.quark_cookie {
+            self.spawn_cookie_verify(Provider::Quark, cookie);
+            notes.push(if self.english {
+                "Verifying Quark cookie…".to_owned()
+            } else {
+                "正在校验夸克网盘 Cookie…".to_owned()
+            });
+        }
+        if let Some(state) = self.companion.as_mut() {
+            if !notes.is_empty() {
+                state.status = Some(notes.join(" · "));
+            }
+        }
+    }
+
+    fn spawn_cookie_verify(&mut self, provider: Provider, cookie: String) {
+        let (sender, receiver) = mpsc::channel();
+        if std::thread::Builder::new()
+            .name("libretv-verify".into())
+            .spawn(move || {
+                let _ = sender.send(cloud::verify_cookie(provider, &cookie));
+            })
+            .is_ok()
+        {
+            self.verify_tasks.push((provider, receiver));
+            if let Some(state) = self.companion.as_mut() {
+                if !state.verifying.contains(&provider) {
+                    state.verifying.push(provider);
+                }
+            }
+        }
+    }
+
+    // -------------------- LibreTV & Direct Sources --------------------
+
+    fn start_media(&mut self, intent: MediaIntent, password: Option<String>) {
+        self.notice = None;
+        self.retry = None;
+        self.media_gen += 1;
+        let generation = self.media_gen;
+        let server = self.library.server.clone();
+        let manifest = self.library.source_manifest.clone();
+        let cached_sources = self.direct_sources.clone();
+        let session = self.session.clone();
+        let intent_for_thread = intent.clone();
+
+        if matches!(intent, MediaIntent::Connect) {
+            if api::server_url(&server).is_err() {
+                self.set_error(api::Error::InvalidServer);
+                return;
+            }
+        }
+        if matches!(intent, MediaIntent::LoadManifest) {
+            if api::http_url(&manifest).is_none() {
+                self.set_error(api::Error::InvalidServer);
+                return;
+            }
+        }
+
+        let (sender, receiver) = mpsc::channel();
+        let spawn = std::thread::Builder::new()
+            .name("libretv-media-api".into())
+            .spawn(move || {
+                let remote = run_media_intent(
+                    &server,
+                    &manifest,
+                    cached_sources,
+                    session,
+                    password,
+                    intent_for_thread,
+                );
+                let _ = sender.send(remote);
+            });
+        if spawn.is_ok() {
+            self.media_task_busy = true;
+            self.media_task = Some(MediaTask {
+                generation,
+                intent,
+                receiver,
+            });
+        } else {
+            self.set_error(api::Error::Network);
+        }
+    }
+
+    fn finish_media(&mut self, intent: MediaIntent, remote: MediaRemote) {
+        self.media_task_busy = false;
+        if remote.session != self.session {
+            self.session = remote.session;
+            if self.store.set_session(self.session.as_ref()).is_err() {
+                self.notice = Some((Notice::Save, None));
+            }
+        }
+        match remote.data {
+            Ok(MediaData::Connected(sources)) => {
+                self.connected_sources = Some(sources);
+            }
+            Ok(MediaData::ManifestLoaded(sources)) => {
+                let count = sources.len();
+                self.direct_sources = sources;
+                self.connected_sources = Some(count);
+                self.notice = Some((Notice::ManifestUpdated, None));
+            }
+            Ok(MediaData::Results { search, sources }) => {
+                if let Some(sources) = sources {
+                    self.direct_sources = sources;
+                }
+                self.failures = search.failures.len();
+                self.results = search.list;
+                self.result_page = 0;
+                if self.results.is_empty() && self.failures > 0 {
+                    self.retry = Some(intent);
+                    self.notice = Some((Notice::AllSourcesFailed, None));
+                }
+                self.enqueue_result_posters();
+            }
+            Ok(MediaData::Details { detail, sources }) => {
+                if let Some(sources) = sources {
+                    self.direct_sources = sources;
+                }
+                if let MediaIntent::Details(film, resume) = intent {
+                    if let Some(url) = film.poster.as_deref() {
+                        self.posters.request(CoverJob {
+                            url: url.to_owned(),
+                            fallback: None,
+                            headers: Vec::new(),
+                            portrait: true,
+                        });
+                    }
+                    self.film = Some(film);
+                    self.detail = Some(detail);
+                    if let Some((key, position)) = resume {
+                        if self.episode(key).is_some() {
+                            self.play_episode(key, position);
+                        } else {
+                            self.notice = Some((Notice::EpisodeMissing, None));
+                        }
+                    }
+                }
+            }
+            Err(error @ (api::Error::LoginRequired | api::Error::PasswordRejected)) => {
+                self.retry = Some(intent);
+                self.set_error(error);
+                self.edit(Purpose::Password);
+            }
+            Err(error) => {
+                self.retry = Some(intent);
+                self.connected_sources = None;
+                self.set_error(error);
+            }
+        }
+    }
+
+    fn enqueue_result_posters(&mut self) {
+        let first = self.result_page * ui::RESULT_ROWS;
+        let end = (first + ui::RESULT_ROWS).min(self.results.len());
+        let urls: Vec<String> = self.results[first..end]
+            .iter()
+            .filter_map(|film| film.poster.clone())
+            .collect();
+        for url in urls {
+            self.posters.request(CoverJob {
+                url,
+                fallback: None,
+                headers: Vec::new(),
+                portrait: true,
+            });
+        }
+    }
+
+    fn set_error(&mut self, error: api::Error) {
+        self.notice = Some((Notice::Api, Some(error)));
+    }
+
+    fn edit(&mut self, purpose: Purpose) {
+        let value = match purpose {
+            Purpose::Server => self.library.server.clone(),
+            Purpose::Manifest => self.library.source_manifest.clone(),
+            Purpose::Search => self.query.clone(),
+            Purpose::BaiduSearch => self
+                .cloud_pane(Provider::Baidu)
+                .search_query
+                .clone()
+                .unwrap_or_default(),
+            Purpose::QuarkSearch => self
+                .cloud_pane(Provider::Quark)
+                .search_query
+                .clone()
+                .unwrap_or_default(),
+            _ => String::new(),
+        };
+        if purpose.supports_pinyin() && self.dictionary.is_none() {
+            self.dictionary = Dictionary::load().ok();
+        }
+        let chinese = !self.english && self.dictionary.is_some();
+        self.editor = Some(Editor::new(purpose, value, chinese));
+    }
+
+    fn trigger_media_search(&mut self, query: String) {
+        let query = query.trim().to_owned();
+        if query.is_empty() {
+            return;
+        }
+        self.query = query.clone();
+        self.route = Route::Results;
+        self.results.clear();
+        self.failures = 0;
+        if !self.has_media_source() {
+            self.notice = Some((Notice::NoMediaSource, None));
+            return;
+        }
+        self.start_media(MediaIntent::Search(query), None);
+    }
+
+    fn submit(&mut self, purpose: Purpose, value: String) -> bool {
+        match purpose {
+            Purpose::Server => match api::server_url(&value) {
+                Ok(origin) => {
+                    if origin.as_str() != self.library.server {
+                        self.session = None;
+                        self.connected_sources = None;
+                        let _ = self.store.set_session(None);
+                    }
+                    self.library.server = origin.to_string();
+                    self.notice = None;
+                    if self.save() {
+                        let intent = self.retry.take().unwrap_or(MediaIntent::Connect);
+                        match intent {
+                            MediaIntent::Connect => {
+                                self.route = Route::Home;
+                                self.tab = Tab::Settings;
+                            }
+                            MediaIntent::Search(_) => self.route = Route::Results,
+                            MediaIntent::Details(_, _) => self.route = Route::Details,
+                            MediaIntent::LoadManifest => {}
+                        }
+                        self.start_media(intent, None);
+                    }
+                }
+                Err(error) => {
+                    self.set_error(error);
+                    return false;
+                }
+            },
+            Purpose::Manifest => {
+                let trimmed = value.trim();
+                if trimmed.is_empty() {
+                    self.library.source_manifest.clear();
+                    self.direct_sources.clear();
+                    self.save();
+                    return true;
+                }
+                let Some(url) = api::http_url(trimmed) else {
+                    self.notice = Some((Notice::BadUrl, None));
+                    return false;
+                };
+                self.library.source_manifest = url.to_string();
+                self.direct_sources.clear();
+                self.notice = None;
+                if self.save() {
+                    self.start_media(MediaIntent::LoadManifest, None);
+                }
+            }
+            Purpose::Password => {
+                if value.is_empty() {
+                    return false;
+                }
+                let intent = self.retry.take().unwrap_or(MediaIntent::Connect);
+                self.start_media(intent, Some(value));
+            }
+            Purpose::Search => {
+                let query = value.trim();
+                if query.is_empty() || query.chars().count() > 80 {
+                    return false;
+                }
+                self.trigger_media_search(query.to_owned());
+            }
+            Purpose::BaiduSearch => {
+                let query = value.trim();
+                if query.is_empty() || query.chars().count() > 80 {
+                    return false;
+                }
+                self.route = Route::Home;
+                self.tab = Tab::Baidu;
+                self.search_cloud(Provider::Baidu, query.to_owned());
+            }
+            Purpose::QuarkSearch => {
+                let query = value.trim();
+                if query.is_empty() || query.chars().count() > 80 {
+                    return false;
+                }
+                self.route = Route::Home;
+                self.tab = Tab::Quark;
+                self.search_cloud(Provider::Quark, query.to_owned());
+            }
+            Purpose::Address => {
+                let Some(url) = api::http_url(&value) else {
+                    self.notice = Some((Notice::BadUrl, None));
+                    return false;
+                };
+                let label = if self.english {
+                    "Direct stream"
+                } else {
+                    "直连视频"
+                };
+                self.open_media(
+                    Request {
+                        url,
+                        proxy: None,
+                        headers: Vec::new(),
+                    },
+                    PlaybackSource::Direct,
+                    label.to_owned(),
+                    0,
+                );
+            }
+        }
+        true
+    }
+
+    fn look_up(&mut self, film: Film, resume: Option<(usize, u64)>) {
+        self.detail_origin = self.route;
+        self.route = Route::Details;
+        if let Some(url) = film.poster.as_deref() {
+            self.posters.request(CoverJob {
+                url: url.to_owned(),
+                fallback: None,
+                headers: Vec::new(),
+                portrait: true,
+            });
+        }
+        self.film = Some(film.clone());
+        self.detail = None;
+        self.episode_page = 0;
+        self.start_media(MediaIntent::Details(film, resume), None);
+    }
+
+    fn episode(&self, key: usize) -> Option<&Episode> {
+        self.detail
+            .as_ref()?
+            .episodes
+            .iter()
+            .find(|episode| episode.key == key)
+    }
+
+    fn play_episode(&mut self, key: usize, start_ms: u64) {
+        let Some(film) = self.film.clone() else {
+            return;
+        };
+        let Some(episode) = self.episode(key).cloned() else {
+            self.notice = Some((Notice::EpisodeMissing, None));
+            return;
+        };
+        let url = episode.url.clone();
+        let proxy = if self.library.proxy && !self.library.server.is_empty() {
+            let Ok(server) = api::server_url(&self.library.server) else {
+                self.set_error(api::Error::InvalidServer);
+                return;
+            };
+            let Some(session) = self.session.clone() else {
+                self.notice = Some((Notice::ProxyWithoutSession, None));
+                return;
+            };
+            Some((server, session))
+        } else {
+            None
+        };
+        let label = ui::episode_title(&episode, self.english);
+        let source = PlaybackSource::Film {
+            server_key: self.active_server_key(),
+            film,
+            episode: episode.key,
+        };
+        self.open_media(
+            Request {
+                url,
+                proxy,
+                headers: Vec::new(),
+            },
+            source,
+            label,
+            start_ms,
+        );
+    }
+
+    fn open_media(
+        &mut self,
+        request: Request,
+        source: PlaybackSource,
+        label: String,
+        start_ms: u64,
+    ) {
+        if self.route != Route::Playback {
+            self.play_origin = self.route;
+        }
+        self.route = Route::Playback;
+        self.notice = None;
+        self.active = Some(Active {
+            media: Playback::open(request.clone(), start_ms),
+            request,
+            source,
+            label,
+            last_saved: Instant::now(),
+        });
+    }
+
+    fn retry_playback(&mut self, with_proxy: bool) {
+        let Some(active) = self.active.as_ref() else {
+            return;
+        };
+        let mut request = active.request.clone();
+        if with_proxy {
+            let Ok(server) = api::server_url(&self.library.server) else {
+                self.set_error(api::Error::InvalidServer);
+                return;
+            };
+            let Some(session) = self.session.clone() else {
+                self.notice = Some((Notice::ProxyWithoutSession, None));
+                return;
+            };
+            request.proxy = Some((server, session));
+        }
+        let start_ms = active.media.retry_position();
+        if let Some(active) = self.active.as_mut() {
+            active.request = request.clone();
+            active.media = Playback::open(request, start_ms);
+            active.last_saved = Instant::now();
+        }
+    }
+
+    fn switch_quality_retry(&mut self) {
+        let cloud_info = self.active.as_ref().and_then(|active| match &active.source {
+            PlaybackSource::Cloud {
+                provider,
+                item,
+                folder_path,
+                folder_name,
+                siblings,
+                ..
+            } => Some((
+                *provider,
+                item.clone(),
+                folder_path.clone(),
+                folder_name.clone(),
+                siblings.clone(),
+                active.media.retry_position(),
+            )),
+            _ => None,
+        });
+        let Some((provider, item, folder_path, folder_name, siblings, position_ms)) = cloud_info
+        else {
+            return;
+        };
+        self.record();
+        self.library.quality = self.library.quality.next();
+        self.save();
+        self.active = None;
+        self.route = Route::Home;
+        self.tab = Tab::for_provider(provider);
+        self.resolve_cloud_video(
+            provider,
+            item,
+            folder_path,
+            folder_name,
+            siblings,
+            position_ms,
+        );
+    }
+
+    fn play_next_video(&mut self) {
+        let Some(active) = self.active.as_ref() else {
+            return;
+        };
+        match &active.source {
+            PlaybackSource::Film { episode, .. } => {
+                let next = self
+                    .detail
+                    .as_ref()
+                    .and_then(|detail| detail.episodes.iter().find(|cand| cand.key > *episode))
+                    .map(|cand| cand.key);
+                if let Some(key) = next {
+                    self.record();
+                    self.active = None;
+                    self.play_episode(key, 0);
+                }
+            }
+            PlaybackSource::Cloud {
+                provider,
+                item,
+                folder_path,
+                folder_name,
+                siblings,
+                ..
+            } => {
+                let next = siblings
+                    .iter()
+                    .position(|cand| cand.id == item.id)
+                    .and_then(|pos| siblings.get(pos + 1))
+                    .cloned();
+                if let Some(next_item) = next {
+                    let provider = *provider;
+                    let folder_path = folder_path.clone();
+                    let folder_name = folder_name.clone();
+                    let siblings = siblings.clone();
+                    self.record();
+                    self.active = None;
+                    self.route = Route::Home;
+                    self.tab = Tab::for_provider(provider);
+                    self.resolve_cloud_video(
+                        provider,
+                        next_item,
+                        folder_path,
+                        folder_name,
+                        siblings,
+                        0,
+                    );
+                }
+            }
+            PlaybackSource::Direct => {}
+        }
+    }
+
+    fn record(&mut self) {
+        let Some(active) = self.active.as_mut() else {
+            return;
+        };
+        if !active.media.can_persist() {
+            return;
+        }
+        let duration_ms = active.media.duration().unwrap_or(0);
+        let position_ms = if active.media.ended() {
+            0
+        } else {
+            active.media.position().unwrap_or(0)
+        };
+        active.last_saved = Instant::now();
+        match &active.source {
+            PlaybackSource::Film {
+                server_key,
+                film,
+                episode,
+            } => {
+                self.library.record(Watch {
+                    server: server_key.clone(),
+                    film: film.clone(),
+                    episode: *episode,
+                    position_ms,
+                    duration_ms,
+                });
+                let _ = self.store.save(&self.library);
+            }
+            PlaybackSource::Cloud {
+                provider,
+                item,
+                folder_path,
+                folder_name,
+                ..
+            } => {
+                self.library.record_cloud(CloudWatch {
+                    provider: *provider,
+                    item: item.clone(),
+                    folder_path: folder_path.clone(),
+                    folder_name: folder_name.clone(),
+                    position_ms,
+                    duration_ms,
+                });
+                let _ = self.store.save(&self.library);
+            }
+            PlaybackSource::Direct => {}
+        }
+    }
+}
+
+impl rayui::App for App {
+    type Msg = Msg;
+
+    fn view(&self) -> rayui::prelude::Element<Msg> {
+        ui::view(self)
+    }
+
+    fn update(&mut self, message: Msg, cx: &mut Cx) {
+        match message {
+            Msg::Back => match self.route {
+                Route::Home => {
+                    if self.tab == Tab::Baidu && self.cloud_pane(Provider::Baidu).can_go_up() {
+                        self.cloud_up(Provider::Baidu);
+                    } else if self.tab == Tab::Quark
+                        && self.cloud_pane(Provider::Quark).can_go_up()
+                    {
+                        self.cloud_up(Provider::Quark);
+                    } else {
+                        self.record();
+                        self.active = None;
+                        cx.quit();
+                    }
+                }
+                Route::PosterDetail => {
+                    self.route = Route::Home;
+                    self.notice = None;
+                }
+                Route::QrLogin => {
+                    self.qr_gen += 1;
+                    self.qr_state = None;
+                    self.qr_task = None;
+                    self.pending_cloud_search = None;
+                    self.route = self.qr_origin;
+                }
+                Route::Companion => {
+                    self.close_companion();
+                    self.route = self.companion_origin;
+                }
+                Route::Results => {
+                    self.media_task = None;
+                    self.media_task_busy = false;
+                    self.route = Route::Home;
+                    self.notice = None;
+                }
+                Route::Details => {
+                    self.media_task = None;
+                    self.media_task_busy = false;
+                    self.route = self.detail_origin;
+                    self.notice = None;
+                }
+                Route::Playback => {
+                    self.record();
+                    self.active = None;
+                    self.route = self.play_origin;
+                }
+            },
+            Msg::Tab(tab) => {
+                self.tab = tab;
+                self.route = Route::Home;
+                self.notice = None;
+                match tab {
+                    Tab::Discover => {
+                        self.enqueue_discover_covers(self.category);
+                        if !self.discover_fetched.contains(&self.category) && !self.discover_loading
+                        {
+                            self.load_discover(self.category);
+                        }
+                    }
+                    Tab::Baidu => self.ensure_cloud_loaded(Provider::Baidu),
+                    Tab::Quark => self.ensure_cloud_loaded(Provider::Quark),
+                    Tab::Recent | Tab::Settings => {}
+                }
+            }
+            Msg::SelectCategory(category) => {
+                self.category = category;
+                self.discover_error = None;
+                self.enqueue_discover_covers(category);
+                if !self.discover_fetched.contains(&category) {
+                    self.load_discover(category);
+                }
+            }
+            Msg::RefreshDiscover => {
+                self.posters.clear_failed();
+                self.discover_fetched.remove(&self.category);
+                self.load_discover(self.category);
+            }
+            Msg::OpenPoster(index) => {
+                if let Some(poster) = self.current_posters().get(index).cloned() {
+                    self.posters.request(CoverJob {
+                        url: poster.cover.clone(),
+                        fallback: poster.cover_fallback.clone(),
+                        headers: Vec::new(),
+                        portrait: true,
+                    });
+                    self.selected_poster = Some(poster);
+                    self.notice = None;
+                    self.route = Route::PosterDetail;
+                }
+            }
+            Msg::SearchPosterMedia => {
+                if let Some(poster) = self.selected_poster.as_ref() {
+                    let title = poster.title.clone();
+                    self.trigger_media_search(title);
+                }
+            }
+            Msg::SearchPosterCloud(provider) => {
+                if let Some(poster) = self.selected_poster.as_ref() {
+                    let title = poster.title.clone();
+                    if self.cloud_accounts.get(provider).is_some() {
+                        self.route = Route::Home;
+                        self.tab = Tab::for_provider(provider);
+                        self.search_cloud(provider, title);
+                    } else {
+                        self.pending_cloud_search = Some((provider, title));
+                        self.start_qr_login(provider);
+                    }
+                }
+            }
+            Msg::StartQrLogin(provider) => self.start_qr_login(provider),
+            Msg::RefreshQr => {
+                if let Some(provider) = self.qr_state.as_ref().map(|state| state.provider) {
+                    self.start_qr_login(provider);
+                }
+            }
+            Msg::CloudOpen(provider, index) => {
+                let item = self.cloud_pane(provider).items.get(index).cloned();
+                let Some(item) = item else {
+                    return;
+                };
+                if item.is_dir {
+                    let pane = self.cloud_pane_mut(provider);
+                    let folder_id = match provider {
+                        Provider::Baidu => item.path.clone(),
+                        Provider::Quark => item.id.clone(),
+                    };
+                    pane.search_query = None;
+                    pane.stack.push(CloudFolder {
+                        id_or_path: folder_id,
+                        label: item.name,
+                    });
+                    pane.items.clear();
+                    pane.loaded = false;
+                    self.load_cloud_dir(provider, false);
+                } else if item.is_video {
+                    let pane = self.cloud_pane(provider);
+                    let folder = pane.current_folder().clone();
+                    let siblings = pane.video_siblings();
+                    self.resolve_cloud_video(
+                        provider,
+                        item,
+                        folder.id_or_path,
+                        folder.label,
+                        siblings,
+                        0,
+                    );
+                }
+            }
+            Msg::CloudUp(provider) => self.cloud_up(provider),
+            Msg::CloudRefresh(provider) => {
+                self.posters.clear_failed();
+                let query = self.cloud_pane(provider).search_query.clone();
+                if let Some(query) = query {
+                    self.search_cloud(provider, query);
+                } else {
+                    self.load_cloud_dir(provider, false);
+                }
+            }
+            Msg::CloudNextPage(provider) => {
+                if self.cloud_pane(provider).has_more && !self.cloud_pane(provider).loading {
+                    self.load_cloud_dir(provider, true);
+                }
+            }
+            Msg::CloudEditSearch(provider) => {
+                let purpose = match provider {
+                    Provider::Baidu => Purpose::BaiduSearch,
+                    Provider::Quark => Purpose::QuarkSearch,
+                };
+                self.edit(purpose);
+            }
+            Msg::CloudSignOut(provider) => {
+                self.cloud_accounts.set(provider, None);
+                self.save_cloud_accounts();
+                let english = self.english;
+                self.cloud_pane_mut(provider).reset(english);
+                self.notice = Some((Notice::CloudSignedOut(provider), None));
+            }
+            Msg::ToggleCloudGrid => {
+                self.library.cloud_grid = !self.library.cloud_grid;
+                self.save();
+            }
+            Msg::ToggleCloudVideoOnly => {
+                self.library.cloud_video_only = !self.library.cloud_video_only;
+                self.save();
+                for provider in [Provider::Baidu, Provider::Quark] {
+                    if self.cloud_pane(provider).loaded {
+                        self.load_cloud_dir(provider, false);
+                    }
+                }
+            }
+            Msg::CycleQuality => {
+                self.library.quality = self.library.quality.next();
+                self.save();
+            }
+            Msg::OpenCompanion => self.open_companion(),
+            Msg::Edit(purpose) => {
+                self.notice = None;
+                self.edit(purpose);
+            }
+            Msg::Type(message) => {
+                let event = self
+                    .editor
+                    .as_mut()
+                    .and_then(|editor| editor.key(message, self.dictionary.as_ref()));
+                match event {
+                    Some(KeyboardEvent::Submit(value)) => {
+                        if let Some(purpose) = self.editor.as_ref().map(|editor| editor.purpose) {
+                            if self.submit(purpose, value) {
+                                self.editor = None;
+                            }
+                        }
+                    }
+                    Some(KeyboardEvent::Cancel) => {
+                        self.editor = None;
+                    }
+                    None => {}
+                }
+            }
+            Msg::Commit(character) => {
+                if let Some(editor) = self.editor.as_mut() {
+                    editor.commit(character);
+                }
+            }
+            Msg::Candidates(delta) => {
+                if let Some(editor) = self.editor.as_mut() {
+                    let count = editor.candidates(self.dictionary.as_ref()).len();
+                    let pages = count.div_ceil(ui::CANDIDATES);
+                    editor.page = change_page(editor.page, delta, pages);
+                }
+            }
+            Msg::CancelEdit => {
+                self.editor = None;
+            }
+            Msg::TestConnection => {
+                if !self.library.server.is_empty() {
+                    self.start_media(MediaIntent::Connect, None);
+                } else if !self.library.source_manifest.is_empty() {
+                    self.start_media(MediaIntent::LoadManifest, None);
+                }
+            }
+            Msg::SignOut => {
+                self.session = None;
+                self.connected_sources = None;
+                let _ = self.store.set_session(None);
+                self.notice = Some((Notice::SignedOut, None));
+            }
+            Msg::ToggleProxy => {
+                self.library.proxy = !self.library.proxy;
+                self.save();
+            }
+            Msg::Retry => {
+                if let Some(intent) = self.retry.take() {
+                    self.start_media(intent, None);
+                }
+            }
+            Msg::Film(index) => {
+                if let Some(film) = self.results.get(index).cloned() {
+                    self.look_up(film, None);
+                }
+            }
+            Msg::ResultPage(delta) => {
+                let pages = self.results.len().div_ceil(ui::RESULT_ROWS);
+                let page = change_page(self.result_page, delta, pages);
+                if self.result_page != page {
+                    self.result_page = page;
+                    self.enqueue_result_posters();
+                }
+            }
+            Msg::EpisodePage(delta) => {
+                if let Some(detail) = self.detail.as_ref() {
+                    let pages = detail.episodes.len().div_ceil(ui::EPISODE_ROWS);
+                    self.episode_page = change_page(self.episode_page, delta, pages);
+                }
+            }
+            Msg::ContinueFilm(index) => {
+                let watch = self.recent_films().get(index).copied().cloned();
+                if let Some(watch) = watch {
+                    self.look_up(watch.film, Some((watch.episode, watch.position_ms)));
+                }
+            }
+            Msg::ContinueCloud(index) => {
+                let watch = self.library.cloud_history.get(index).cloned();
+                if let Some(watch) = watch {
+                    let provider = watch.provider;
+                    self.route = Route::Home;
+                    self.tab = Tab::for_provider(provider);
+                    self.resolve_cloud_video(
+                        provider,
+                        watch.item,
+                        watch.folder_path,
+                        watch.folder_name,
+                        Vec::new(),
+                        watch.position_ms,
+                    );
+                }
+            }
+            Msg::Play(key) => self.play_episode(key, 0),
+            Msg::Pause => {
+                if let Some(active) = self.active.as_mut() {
+                    active.media.toggle();
+                }
+                self.record();
+            }
+            Msg::Skip(direction) => {
+                if let Some(active) = self.active.as_mut() {
+                    active.media.skip(i64::from(direction) * 10_000);
+                }
+            }
+            Msg::RetryPlayback => self.retry_playback(false),
+            Msg::RetryWithProxy => self.retry_playback(true),
+            Msg::SwitchQualityRetry => self.switch_quality_retry(),
+            Msg::NextVideo => self.play_next_video(),
+        }
+    }
+
+    fn tick(&mut self, cx: &mut Cx) -> bool {
+        if let Some(startup) = self.startup.as_mut() {
+            if startup.drew {
+                playback::trace(format_args!(
+                    "first-ui-frame-ms={}",
+                    startup.start.elapsed().as_millis()
+                ));
+                self.startup = None;
+            } else {
+                startup.drew = true;
+            }
+        }
+        if EXIT.load(AtomicOrdering::Relaxed) {
+            self.record();
+            self.active = None;
+            self.close_companion();
+            cx.quit();
+            return true;
+        }
+        let mut changed = self.posters.poll();
+
+        // Discover task
+        if let Some((generation, category, receiver)) = self.discover_task.as_ref() {
+            let done = match receiver.try_recv() {
+                Ok(result) => Some((*generation, *category, result)),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    Some((*generation, *category, Err(api::Error::Network)))
+                }
+                Err(mpsc::TryRecvError::Empty) => None,
+            };
+            if let Some((generation, category, result)) = done {
+                self.discover_task = None;
+                if generation == self.discover_gen {
+                    self.finish_discover(category, result);
+                    changed = true;
+                }
+            }
+        }
+
+        // Media (LibreTV / direct source) task
+        if let Some(task) = self.media_task.as_ref() {
+            let done = match task.receiver.try_recv() {
+                Ok(result) => Some(result),
+                Err(mpsc::TryRecvError::Disconnected) => Some(MediaRemote {
+                    session: self.session.clone(),
+                    data: Err(api::Error::Network),
+                }),
+                Err(mpsc::TryRecvError::Empty) => None,
+            };
+            if let Some(result) = done {
+                if let Some(task) = self.media_task.take() {
+                    if task.generation == self.media_gen {
+                        self.finish_media(task.intent, result);
+                        changed = true;
+                    }
+                }
+            }
+        }
+
+        // Cloud drive tasks
+        for idx in 0..2 {
+            let provider = if idx == 0 {
+                Provider::Baidu
+            } else {
+                Provider::Quark
+            };
+            if let Some(task) = self.cloud_tasks[idx].as_ref() {
+                let done = match task.receiver.try_recv() {
+                    Ok(outcome) => Some(outcome),
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        Some(CloudOutcome::Listing(Err(cloud::Error::Network)))
+                    }
+                    Err(mpsc::TryRecvError::Empty) => None,
+                };
+                if let Some(outcome) = done {
+                    if let Some(task) = self.cloud_tasks[idx].take() {
+                        if task.generation == self.cloud_gen[idx] {
+                            self.finish_cloud(provider, task.intent, outcome);
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        // QR Login task & polling timer
+        if let Some(task) = self.qr_task.as_ref() {
+            let done = match task.receiver.try_recv() {
+                Ok(outcome) => Some(outcome),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    Some(QrOutcome::Polled(Err(cloud::Error::Network)))
+                }
+                Err(mpsc::TryRecvError::Empty) => None,
+            };
+            if let Some(outcome) = done {
+                if let Some(task) = self.qr_task.take() {
+                    if task.generation == self.qr_gen {
+                        self.handle_qr_outcome(task.kind, outcome);
+                        changed = true;
+                    }
+                }
+            }
+        } else if self.route == Route::QrLogin {
+            let should_poll = self.qr_state.as_ref().is_some_and(|state| {
+                matches!(state.phase, QrPhase::Waiting | QrPhase::Scanned)
+                    && !state.poll_inflight
+                    && state.token.is_some()
+                    && state.last_poll.elapsed() >= QR_POLL_EVERY
+            });
+            if should_poll {
+                self.poll_qr_status();
+            }
+        }
+
+        // Phone LAN Companion polling & cookie verification
+        if let Some(update) = self.companion.as_ref().and_then(|state| state.server.poll()) {
+            self.apply_companion_update(update);
+            changed = true;
+        }
+        if !self.verify_tasks.is_empty() {
+            let mut completed = Vec::new();
+            let mut pending = Vec::new();
+            for (provider, receiver) in std::mem::take(&mut self.verify_tasks) {
+                match receiver.try_recv() {
+                    Ok(result) => completed.push((provider, result)),
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        completed.push((provider, Err(cloud::Error::Network)))
+                    }
+                    Err(mpsc::TryRecvError::Empty) => pending.push((provider, receiver)),
+                }
+            }
+            self.verify_tasks = pending;
+            for (provider, result) in completed {
+                let label = provider.label(self.english);
+                let message = match result {
+                    Ok(account) => {
+                        let username = account.username.clone();
+                        self.cloud_accounts.set(provider, Some(account));
+                        self.save_cloud_accounts();
+                        let english = self.english;
+                        self.cloud_pane_mut(provider).reset(english);
+                        if self.english {
+                            format!("{label} connected ({username})")
+                        } else {
+                            format!("已连接 {label}（{username}）")
+                        }
+                    }
+                    Err(_) => {
+                        if self.english {
+                            format!("{label} cookie invalid or expired")
+                        } else {
+                            format!("{label} Cookie 无效或已过期")
+                        }
+                    }
+                };
+                if let Some(state) = self.companion.as_mut() {
+                    state.verifying.retain(|item| *item != provider);
+                    state.status = Some(message);
+                }
+                changed = true;
+            }
+        }
+
+        // Active video playback tick & resume persistence
+        if let Some(active) = self.active.as_mut() {
+            let ended = active.media.ended();
+            changed |= active.media.tick();
+            if (!ended && active.media.ended())
+                || (active.media.can_persist()
+                    && !active.media.paused
+                    && !active.media.ended()
+                    && active.media.error.is_none()
+                    && active.last_saved.elapsed() >= SAVE_EVERY)
+            {
+                self.record();
+                changed = true;
+            }
+        }
+        changed
+    }
+}
+
+fn run_media_intent(
+    server: &str,
+    manifest: &str,
+    mut cached_sources: Vec<Source>,
+    mut session: Option<Session>,
+    password: Option<String>,
+    intent: MediaIntent,
+) -> MediaRemote {
+    if matches!(intent, MediaIntent::LoadManifest) {
+        return MediaRemote {
+            session,
+            data: catalog::fetch_direct_sources(manifest).map(MediaData::ManifestLoaded),
+        };
+    }
+
+    if !server.is_empty() {
+        let Ok(origin) = api::server_url(server) else {
+            return MediaRemote {
+                session,
+                data: Err(api::Error::InvalidServer),
+            };
+        };
+        let client = Client::new(origin);
+        if let Some(password) = password {
+            match client.login(&password) {
+                Ok(fresh) => session = Some(fresh),
+                Err(error) => {
+                    return MediaRemote {
+                        session,
+                        data: Err(error),
+                    };
+                }
+            }
+        }
+        let status = match client.status(session.as_ref()) {
+            Ok(status) => status,
+            Err(error) => {
+                return MediaRemote {
+                    session,
+                    data: Err(error),
+                };
+            }
+        };
+        if !status.password_required {
+            return MediaRemote {
+                session,
+                data: Err(api::Error::ServerNotConfigured),
+            };
+        }
+        if !status.verified {
+            return MediaRemote {
+                session,
+                data: Err(api::Error::LoginRequired),
+            };
+        }
+        let Some(active_session) = session.as_ref() else {
+            return MediaRemote {
+                session,
+                data: Err(api::Error::LoginRequired),
+            };
+        };
+        let data = match intent {
+            MediaIntent::Connect => {
+                if status.default_sources.is_empty() {
+                    Err(api::Error::EmptySources)
+                } else {
+                    Ok(MediaData::Connected(status.default_sources.len()))
+                }
+            }
+            MediaIntent::Search(query) => client
+                .search(active_session, &query, &status.default_sources)
+                .map(|search| MediaData::Results {
+                    search,
+                    sources: None,
+                }),
+            MediaIntent::Details(film, _) => {
+                match status
+                    .default_sources
+                    .iter()
+                    .find(|source| source.key == film.source_key)
+                {
+                    Some(source) => client
+                        .detail(active_session, &film, source)
+                        .map(|detail| MediaData::Details {
+                            detail,
+                            sources: None,
+                        }),
+                    None => Err(api::Error::NoEpisodes),
+                }
+            }
+            MediaIntent::LoadManifest => unreachable!(),
+        };
+        return MediaRemote { session, data };
+    }
+
+    if !manifest.is_empty() {
+        let mut updated_sources = None;
+        if cached_sources.is_empty() {
+            match catalog::fetch_direct_sources(manifest) {
+                Ok(sources) => {
+                    cached_sources = sources.clone();
+                    updated_sources = Some(sources);
+                }
+                Err(error) => {
+                    return MediaRemote {
+                        session,
+                        data: Err(error),
+                    };
+                }
+            }
+        }
+        let data = match intent {
+            MediaIntent::Connect => Ok(MediaData::Connected(cached_sources.len())),
+            MediaIntent::Search(query) => catalog::search_direct_sources(&cached_sources, &query)
+                .map(|search| MediaData::Results {
+                    search,
+                    sources: updated_sources,
+                }),
+            MediaIntent::Details(film, _) => {
+                let source = cached_sources
+                    .iter()
+                    .find(|src| src.key == film.source_key);
+                match source {
+                    Some(source) => catalog::detail_direct_source(&film, source).map(|detail| {
+                        MediaData::Details {
+                            detail,
+                            sources: updated_sources,
+                        }
+                    }),
+                    None => Err(api::Error::NoEpisodes),
+                }
+            }
+            MediaIntent::LoadManifest => unreachable!(),
+        };
+        return MediaRemote { session, data };
+    }
+
+    MediaRemote {
+        session,
+        data: Err(api::Error::EmptySources),
+    }
+}
+
+fn sort_cloud_items(items: &mut [CloudItem]) {
+    items.sort_by(|left, right| {
+        right
+            .is_dir
+            .cmp(&left.is_dir)
+            .then_with(|| natural_cmp(&left.name, &right.name))
+    });
+}
+
+fn natural_cmp(left: &str, right: &str) -> Ordering {
+    let mut li = left.chars().peekable();
+    let mut ri = right.chars().peekable();
+    loop {
+        match (li.peek().copied(), ri.peek().copied()) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(lc), Some(rc)) if lc.is_ascii_digit() && rc.is_ascii_digit() => {
+                let mut ln: u64 = 0;
+                while let Some(d) = li.peek().copied().filter(char::is_ascii_digit) {
+                    ln = ln.saturating_mul(10).saturating_add((d as u8 - b'0') as u64);
+                    li.next();
+                }
+                let mut rn: u64 = 0;
+                while let Some(d) = ri.peek().copied().filter(char::is_ascii_digit) {
+                    rn = rn.saturating_mul(10).saturating_add((d as u8 - b'0') as u64);
+                    ri.next();
+                }
+                match ln.cmp(&rn) {
+                    Ordering::Equal => {}
+                    other => return other,
+                }
+            }
+            (Some(lc), Some(rc)) => {
+                li.next();
+                ri.next();
+                match lc.to_ascii_lowercase().cmp(&rc.to_ascii_lowercase()) {
+                    Ordering::Equal => {}
+                    other => return other,
+                }
+            }
+        }
+    }
+}
+
+fn change_page(page: usize, delta: i8, count: usize) -> usize {
+    page.saturating_add_signed(delta as isize)
+        .min(count.saturating_sub(1))
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        self.record();
+        self.close_companion();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::natural_cmp;
+    use std::cmp::Ordering;
+
+    #[test]
+    fn natural_episode_ordering() {
+        assert_eq!(natural_cmp("EP2.mp4", "EP10.mp4"), Ordering::Less);
+        assert_eq!(natural_cmp("第03集.mkv", "第12集.mkv"), Ordering::Less);
+    }
+}
