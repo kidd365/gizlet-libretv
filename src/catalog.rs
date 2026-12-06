@@ -16,6 +16,9 @@ const DOUBAN_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/5
 const PROBE_WORKERS: usize = 6;
 const SEARCH_SOURCE_LIMIT: usize = 12;
 const SEARCH_WORKERS: usize = 6;
+const VOD_CATEGORY_LIMIT: usize = 24;
+const VOD_PAGE_ITEM_LIMIT: usize = 30;
+const CACHED_PLAY_URL_MAX_BYTES: usize = 8192;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Category {
@@ -102,9 +105,41 @@ pub struct PosterItem {
     pub is_tv: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VodCategory {
+    pub id: String,
+    #[serde(default)]
+    pub parent_id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VodCard {
+    pub film: Film,
+    #[serde(default)]
+    pub type_name: Option<String>,
+    #[serde(default)]
+    pub synopsis: Option<String>,
+    #[serde(default)]
+    pub raw_play_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct VodCatalogPage {
+    pub page: usize,
+    pub page_count: usize,
+    pub total: usize,
+    pub categories: Vec<VodCategory>,
+    pub items: Vec<VodCard>,
+}
+
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct CatalogCache {
     pub categories: HashMap<String, Vec<PosterItem>>,
+    pub source_key: String,
+    pub source_categories: Vec<VodCategory>,
+    pub source_items: Vec<VodCard>,
 }
 
 impl CatalogCache {
@@ -118,6 +153,36 @@ impl CatalogCache {
     pub fn set(&mut self, category: Category, items: Vec<PosterItem>) {
         self.categories
             .insert(category.hot_list_id().to_owned(), items);
+    }
+
+    pub fn set_source_catalog(
+        &mut self,
+        source_key: String,
+        categories: Option<Vec<VodCategory>>,
+        items: &[VodCard],
+    ) {
+        let changed_source = self.source_key != source_key;
+        self.source_key = source_key;
+        if let Some(categories) = categories {
+            self.source_categories = categories;
+        } else if changed_source {
+            self.source_categories.clear();
+        }
+        self.source_items = items
+            .iter()
+            .take(VOD_PAGE_ITEM_LIMIT)
+            .cloned()
+            .map(|mut card| {
+                if card
+                    .raw_play_url
+                    .as_ref()
+                    .is_some_and(|raw| raw.len() > CACHED_PLAY_URL_MAX_BYTES)
+                {
+                    card.raw_play_url = None;
+                }
+                card
+            })
+            .collect();
     }
 }
 
@@ -974,7 +1039,12 @@ fn normalize_maccms_path(parsed: &mut Url) {
     }
     let kept_pairs: Vec<(String, String)> = parsed
         .query_pairs()
-        .filter(|(key, _)| !matches!(key.to_ascii_lowercase().as_str(), "ac" | "wd" | "pg" | "ids"))
+        .filter(|(key, _)| {
+            !matches!(
+                key.to_ascii_lowercase().as_str(),
+                "ac" | "wd" | "pg" | "ids" | "t"
+            )
+        })
         .map(|(key, value)| (key.into_owned(), value.into_owned()))
         .collect();
     if kept_pairs.is_empty() {
@@ -1086,7 +1156,12 @@ fn build_maccms_url(raw_url: &str, pairs: &[(&str, &str)]) -> Result<Url, api::E
     let mut url = Url::parse(raw_url).map_err(|_| api::Error::InvalidServer)?;
     let kept_pairs: Vec<(String, String)> = url
         .query_pairs()
-        .filter(|(key, _)| !matches!(key.to_ascii_lowercase().as_str(), "ac" | "wd" | "pg" | "ids"))
+        .filter(|(key, _)| {
+            !matches!(
+                key.to_ascii_lowercase().as_str(),
+                "ac" | "wd" | "pg" | "ids" | "t"
+            )
+        })
         .map(|(key, value)| (key.into_owned(), value.into_owned()))
         .collect();
     {
@@ -1186,12 +1261,268 @@ fn search_single_direct_source(
             source_name: source.name.clone(),
             vod_id,
             name: api::display_text(&item.vod_name, 120),
-            poster: item.vod_pic.filter(|url| api::http_url(url).is_some()),
-            year: item.vod_year.map(|year| api::display_text(&year, 12)),
+            poster: item
+                .vod_pic
+                .as_deref()
+                .and_then(|raw| resolve_poster_url(&source.url, raw)),
+            year: json_string(item.vod_year.as_ref()).map(|year| api::display_text(&year, 12)),
             remarks: item.vod_remarks.map(|text| api::display_text(&text, 36)),
         });
     }
     Ok(films)
+}
+
+pub fn fetch_source_catalog(
+    source: &Source,
+    type_id: Option<&str>,
+    page: usize,
+    need_categories: bool,
+) -> Result<VodCatalogPage, api::Error> {
+    let page_num = page.max(1);
+    let page_text = page_num.to_string();
+    let mut query_pairs = vec![("ac", "videolist"), ("pg", page_text.as_str())];
+    if let Some(category_id) = type_id.map(str::trim).filter(|value| !value.is_empty()) {
+        query_pairs.push(("t", category_id));
+    }
+    let url = build_maccms_url(&source.url, &query_pairs)?;
+    let http = api::redirect_agent(Duration::from_secs(10), 5);
+    let response = http
+        .get(url.as_str())
+        .header("User-Agent", DOUBAN_UA)
+        .header("Accept", "application/json")
+        .header("Accept-Encoding", "identity")
+        .call()
+        .map_err(|error| {
+            if matches!(error, ureq::Error::Timeout(_)) {
+                api::Error::Timeout
+            } else {
+                api::Error::Network
+            }
+        })?;
+    if !response.status().is_success() {
+        return Err(api::Error::InvalidResponse);
+    }
+    let body = read_limited(response, FEED_LIMIT)?;
+    let parsed: MacCmsList =
+        parse_json_slice(&body).map_err(|_| api::Error::InvalidResponse)?;
+
+    let mut categories = parse_maccms_categories(&parsed.class);
+    if need_categories && categories.is_empty() {
+        if let Ok(list_url) = build_maccms_url(&source.url, &[("ac", "list")]) {
+            let list_http = api::redirect_agent(Duration::from_secs(6), 5);
+            if let Ok(list_resp) = list_http
+                .get(list_url.as_str())
+                .header("User-Agent", DOUBAN_UA)
+                .header("Accept", "application/json")
+                .header("Accept-Encoding", "identity")
+                .call()
+            {
+                if list_resp.status().is_success() {
+                    if let Ok(list_body) = read_limited(list_resp, FEED_LIMIT) {
+                        if let Ok(list_parsed) = parse_json_slice::<MacCmsList>(&list_body) {
+                            categories = parse_maccms_categories(&list_parsed.class);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut items = Vec::new();
+    for item in parsed.list.into_iter().take(VOD_PAGE_ITEM_LIMIT) {
+        let Some(vod_id) = extract_vod_id(&item) else {
+            continue;
+        };
+        if item.vod_name.trim().is_empty() {
+            continue;
+        }
+        let poster = item
+            .vod_pic
+            .as_deref()
+            .and_then(|raw| resolve_poster_url(&source.url, raw));
+        let year = json_string(item.vod_year.as_ref())
+            .map(|value| api::display_text(&value, 12))
+            .filter(|value| !value.is_empty() && value != "0");
+        let remarks = item
+            .vod_remarks
+            .as_deref()
+            .map(|text| api::display_text(text, 36))
+            .filter(|text| !text.is_empty());
+        let type_name = json_string(item.type_name.as_ref())
+            .map(|value| api::display_text(&value, 24))
+            .filter(|value| !value.is_empty());
+        let synopsis = item
+            .vod_content
+            .or(item.vod_blurb)
+            .map(|text| strip_html(&text))
+            .map(|text| api::display_text(&text, 300))
+            .filter(|text| !text.trim().is_empty());
+        let raw_play_url = item.vod_play_url.and_then(|raw| {
+            if parse_vod_play_url(&raw).is_empty() {
+                None
+            } else {
+                Some(raw)
+            }
+        });
+        items.push(VodCard {
+            film: Film {
+                source_key: source.key.clone(),
+                source_name: source.name.clone(),
+                vod_id,
+                name: api::display_text(&item.vod_name, 120),
+                poster,
+                year,
+                remarks,
+            },
+            type_name,
+            synopsis,
+            raw_play_url,
+        });
+    }
+
+    let actual_page = json_usize(parsed.page.as_ref())
+        .filter(|value| *value > 0)
+        .unwrap_or(page_num);
+    let total = json_usize(parsed.total.as_ref()).unwrap_or(items.len());
+    let raw_page_count = json_usize(parsed.pagecount.as_ref()).unwrap_or(actual_page);
+    let page_count = if items.is_empty() {
+        raw_page_count.max(1)
+    } else {
+        raw_page_count.max(actual_page)
+    };
+
+    Ok(VodCatalogPage {
+        page: actual_page,
+        page_count,
+        total,
+        categories,
+        items,
+    })
+}
+
+pub fn detail_from_vod_card(card: &VodCard) -> Option<Detail> {
+    let raw = card.raw_play_url.as_deref()?;
+    let episodes = parse_vod_play_url(raw);
+    if episodes.is_empty() {
+        return None;
+    }
+    Some(Detail {
+        episodes,
+        synopsis: card.synopsis.clone(),
+    })
+}
+
+fn resolve_poster_url(source_url: &str, raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(url) = api::http_url(trimmed) {
+        return Some(url.to_string());
+    }
+    if trimmed.starts_with("//") {
+        let with_scheme = format!("https:{trimmed}");
+        return api::http_url(&with_scheme).map(|url| url.to_string());
+    }
+    if trimmed.starts_with('/') {
+        let base = Url::parse(source_url).ok()?;
+        let joined = base.join(trimmed).ok()?;
+        return api::http_url(joined.as_str()).map(|url| url.to_string());
+    }
+    None
+}
+
+fn json_id(value: &serde_json::Value) -> Option<String> {
+    match value {
+        serde_json::Value::Number(number) => Some(number.to_string()),
+        serde_json::Value::String(text) => {
+            let trimmed = text.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        }
+        _ => None,
+    }
+}
+
+fn json_string(value: Option<&serde_json::Value>) -> Option<String> {
+    match value? {
+        serde_json::Value::String(text) => {
+            let trimmed = text.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        }
+        serde_json::Value::Number(number) => Some(number.to_string()),
+        _ => None,
+    }
+}
+
+fn json_usize(value: Option<&serde_json::Value>) -> Option<usize> {
+    match value? {
+        serde_json::Value::Number(number) => number.as_u64().and_then(|val| usize::try_from(val).ok()),
+        serde_json::Value::String(text) => text.trim().parse::<usize>().ok(),
+        _ => None,
+    }
+}
+
+fn is_adult_category_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "av"
+        || lower.contains("av女")
+        || lower.contains("国产av")
+        || lower.contains("日本av")
+        || lower.contains("欧美av")
+        || lower.contains("中文字幕av")
+    {
+        return true;
+    }
+    const BLOCKED: &[&str] = &[
+        "伦理",
+        "福利",
+        "里番",
+        "成人",
+        "色情",
+        "情色",
+        "写真",
+        "午夜",
+        "18+",
+        "三级",
+        "无码",
+        "有码",
+        "主播秀",
+    ];
+    BLOCKED.iter().any(|keyword| lower.contains(keyword))
+}
+
+fn parse_maccms_categories(entries: &[MacCmsClass]) -> Vec<VodCategory> {
+    let mut seen = HashSet::new();
+    let mut top_level = Vec::new();
+    let mut children = Vec::new();
+    for entry in entries {
+        let Some(id) = json_id(&entry.type_id) else {
+            continue;
+        };
+        let name = api::display_text(entry.type_name.trim(), 24);
+        if name.is_empty() || is_adult_category_name(&name) || !seen.insert(id.clone()) {
+            continue;
+        }
+        let parent_id = entry
+            .type_pid
+            .as_ref()
+            .and_then(json_id)
+            .unwrap_or_else(|| "0".to_owned());
+        let category = VodCategory {
+            id,
+            parent_id: parent_id.clone(),
+            name,
+        };
+        if parent_id.is_empty() || parent_id == "0" {
+            top_level.push(category);
+        } else {
+            children.push(category);
+        }
+    }
+    top_level.extend(children);
+    top_level.truncate(VOD_CATEGORY_LIMIT);
+    top_level
 }
 
 pub fn detail_direct_source(film: &Film, source: &Source) -> Result<Detail, api::Error> {
@@ -1227,7 +1558,24 @@ pub fn detail_direct_source(film: &Film, source: &Source) -> Result<Detail, api:
 #[derive(Deserialize)]
 struct MacCmsList {
     #[serde(default)]
+    page: Option<serde_json::Value>,
+    #[serde(default)]
+    pagecount: Option<serde_json::Value>,
+    #[serde(default)]
+    total: Option<serde_json::Value>,
+    #[serde(default)]
+    class: Vec<MacCmsClass>,
+    #[serde(default)]
     list: Vec<MacCmsItem>,
+}
+
+#[derive(Deserialize)]
+struct MacCmsClass {
+    type_id: serde_json::Value,
+    #[serde(default)]
+    type_pid: Option<serde_json::Value>,
+    #[serde(default)]
+    type_name: String,
 }
 
 #[derive(Deserialize)]
@@ -1236,9 +1584,11 @@ struct MacCmsItem {
     #[serde(default)]
     vod_name: String,
     #[serde(default)]
+    type_name: Option<serde_json::Value>,
+    #[serde(default)]
     vod_pic: Option<String>,
     #[serde(default)]
-    vod_year: Option<String>,
+    vod_year: Option<serde_json::Value>,
     #[serde(default)]
     vod_remarks: Option<String>,
     #[serde(default)]
@@ -1591,5 +1941,133 @@ mod tests {
         assert_eq!(detail.episodes.len(), 1);
         assert!(detail.episodes[0].url.as_str().ends_with("earth.m3u8"));
         assert_eq!(detail.synopsis.as_deref(), Some("科幻&太空"));
+    }
+
+    #[test]
+    fn fetches_source_catalog_and_categories_with_ac_list_fallback() {
+        let server = Server::http("127.0.0.1:0").expect("bind mock catalog server");
+        let port = server.server_addr().to_ip().expect("mock ip").port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = stop.clone();
+        let handle = std::thread::spawn(move || {
+            while !stop_flag.load(AtomicOrdering::Relaxed) {
+                let Ok(Some(request)) = server.recv_timeout(Duration::from_millis(40)) else {
+                    continue;
+                };
+                let req_url = request.url().to_owned();
+                let body = if req_url.contains("ac=list") {
+                    r#"{
+                        "class": [
+                            {"type_id": 6, "type_pid": 1, "type_name": "动作片"},
+                            {"type_id": 1, "type_pid": 0, "type_name": "电影"},
+                            {"type_id": "2", "type_pid": "0", "type_name": "连续剧"},
+                            {"type_id": 99, "type_pid": 0, "type_name": "伦理片"},
+                            {"type_id": 100, "type_pid": 0, "type_name": "午夜福利"},
+                            {"type_id": 1, "type_pid": 0, "type_name": "重复电影"}
+                        ],
+                        "list": []
+                    }"#
+                } else if req_url.contains("t=6") {
+                    r#"{
+                        "page": "1",
+                        "pagecount": 1,
+                        "total": "1",
+                        "list": [
+                            {
+                                "vod_id": "201",
+                                "vod_name": "疾速追杀",
+                                "type_name": "动作片",
+                                "vod_pic": "//img.example.test/jw.jpg",
+                                "vod_year": 2023,
+                                "vod_remarks": "HD",
+                                "vod_play_url": "正片$https://cdn.example.test/jw.m3u8"
+                            }
+                        ]
+                    }"#
+                } else if req_url.contains("pg=2") {
+                    r#"{
+                        "page": 2,
+                        "pagecount": "2",
+                        "total": 2,
+                        "list": [
+                            {
+                                "vod_id": 102,
+                                "vod_name": "星际穿越",
+                                "type_name": "科幻片",
+                                "vod_pic": "/posters/interstellar.jpg",
+                                "vod_year": "2014",
+                                "vod_remarks": "BD1080P"
+                            }
+                        ]
+                    }"#
+                } else {
+                    r#"{
+                        "page": "1",
+                        "pagecount": "2",
+                        "total": "2",
+                        "list": [
+                            {
+                                "vod_id": 101,
+                                "vod_name": "三体",
+                                "type_name": "国产剧",
+                                "vod_pic": "/posters/threebody.jpg",
+                                "vod_year": 2023,
+                                "vod_remarks": "全30集",
+                                "vod_blurb": "<p>宇宙闪烁</p>",
+                                "vod_play_url": "第01集$https://cdn.example.test/ep1.m3u8#第02集$https://cdn.example.test/ep2.m3u8"
+                            }
+                        ]
+                    }"#
+                };
+                let response = Response::from_string(body).with_header(
+                    Header::from_bytes("Content-Type", "application/json").expect("header"),
+                );
+                let _ = request.respond(response);
+            }
+        });
+
+        let source = Source {
+            key: "demo_vod".into(),
+            name: "测试点播源".into(),
+            url: format!("http://127.0.0.1:{port}/api.php/provide/vod?t=999"),
+            detail: None,
+            is_adult: false,
+        };
+
+        let page1 = fetch_source_catalog(&source, None, 1, true).expect("fetch page 1");
+        assert_eq!(page1.page, 1);
+        assert_eq!(page1.page_count, 2);
+        assert_eq!(page1.total, 2);
+        let cat_names: Vec<&str> = page1.categories.iter().map(|cat| cat.name.as_str()).collect();
+        assert_eq!(cat_names, vec!["电影", "连续剧", "动作片"]);
+        assert_eq!(page1.items.len(), 1);
+        assert_eq!(page1.items[0].film.name, "三体");
+        assert_eq!(
+            page1.items[0].film.poster.as_deref(),
+            Some(format!("http://127.0.0.1:{port}/posters/threebody.jpg").as_str())
+        );
+        assert_eq!(page1.items[0].film.year.as_deref(), Some("2023"));
+        assert_eq!(page1.items[0].type_name.as_deref(), Some("国产剧"));
+        let instant_detail = detail_from_vod_card(&page1.items[0]).expect("0ms detail");
+        assert_eq!(instant_detail.episodes.len(), 2);
+        assert_eq!(instant_detail.synopsis.as_deref(), Some("宇宙闪烁"));
+
+        let filtered = fetch_source_catalog(&source, Some("6"), 1, false).expect("fetch category 6");
+        assert_eq!(filtered.items.len(), 1);
+        assert_eq!(filtered.items[0].film.name, "疾速追杀");
+        assert_eq!(
+            filtered.items[0].film.poster.as_deref(),
+            Some("https://img.example.test/jw.jpg")
+        );
+
+        let page2 = fetch_source_catalog(&source, None, 2, false).expect("fetch page 2");
+        assert_eq!(page2.page, 2);
+        assert_eq!(page2.page_count, 2);
+        assert_eq!(page2.items.len(), 1);
+        assert_eq!(page2.items[0].film.name, "星际穿越");
+        assert!(detail_from_vod_card(&page2.items[0]).is_none());
+
+        stop.store(true, AtomicOrdering::Relaxed);
+        let _ = handle.join();
     }
 }

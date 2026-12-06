@@ -443,22 +443,22 @@ fn render_page(
             "Custom VOD Sources (Batch Paste + One-Click Test)",
             format!("{custom_count} saved"),
             "One per line: Name,https://host/api.php/provide/vod\nor bare domain / LibreTV JSON / TVBox JSON",
-            "Paste your own MacCMS/LibreTV/TVBox source list, test reachability & stream format locally on the handheld, then save only working sources (max 32).",
+            "Paste your own MacCMS/LibreTV/TVBox source list, test reachability & stream format locally on the handheld, and save working sources to auto-load their catalog & categories on Home (max 32).",
             "Test Sources",
             "Save Checked",
             "Clear",
-            r#"{"empty":"Paste at least one source URL or JSON first.","testing":"Testing sources concurrently on the handheld (about 2-6s)...","testFail":"Source test request failed. Check Wi-Fi connection.","noParsed":"No valid HTTP/domain sources were recognized.","summary":"Done: {passed} / {total} passed. Working sources are checked below.","noneChecked":"Check at least one source to save, or click Clear.","saving":"Saving to handheld...","saved":"Saved {saved} sources and synced to handheld!","cleared":"Cleared local custom sources on handheld.","saveFail":"Failed to save sources. Check Wi-Fi connection.","selectOk":"Select Passing","selectNone":"Unselect All","okTag":"OK","failTag":"FAIL","savedBadge":"{count} saved"}"#,
+            r#"{"empty":"Paste at least one source URL or JSON first.","testing":"Testing sources concurrently on the handheld (about 2-6s)...","testFail":"Source test request failed. Check Wi-Fi connection.","noParsed":"No valid HTTP/domain sources were recognized.","summary":"Done: {passed} / {total} passed. Working sources are checked below.","noneChecked":"Check at least one source to save, or click Clear.","saving":"Saving to handheld...","saved":"Saved {saved} sources! Return to Home to browse by category and play.","cleared":"Cleared local custom sources on handheld.","saveFail":"Failed to save sources. Check Wi-Fi connection.","selectOk":"Select Passing","selectNone":"Unselect All","okTag":"OK","failTag":"FAIL","savedBadge":"{count} saved"}"#,
         )
     } else {
         (
             "自定义点播源（批量粘贴 + 一键测源）",
             format!("已存 {custom_count} 条"),
             "每行一条：名称,https://域名/api.php/provide/vod\n也支持直接粘贴域名、名称+空格+链接、LibreTV JSON 或 TVBox JSON",
-            "把你的 MacCMS / LibreTV / TVBox 点播源批量粘贴到这里，先点击「一键检测可用源」并发测速并校验 m3u8/mp4 可播链接，再一键保存勾选的可用源（最多 32 条）。",
+            "把你的 MacCMS / LibreTV / TVBox 点播源批量粘贴到这里，先点击「一键检测可用源」并发测速并校验 m3u8/mp4 可播链接，保存后首页将自动加载片库与多分类，并支持全局聚合搜片（最多 32 条）。",
             "一键检测可用源",
             "保存勾选的可用源",
             "清空",
-            r#"{"empty":"请先粘贴至少一条点播源链接或 JSON。","testing":"正在掌机本地并发测源并校验可播流（约 2–6 秒）…","testFail":"测源请求失败，请检查手机与掌机是否仍在同一 Wi-Fi。","noParsed":"未识别到有效的点播源链接或域名，请检查粘贴格式。","summary":"检测完成：{passed} / {total} 个可用（已自动勾选可用源并按延迟排序）。","noneChecked":"请至少勾选 1 个可用源，或直接点「清空」。","saving":"正在同步保存到掌机…","saved":"已保存 {saved} 个自定义点播源并立即同步到掌机！","cleared":"已清空掌机本地自定义点播源。","saveFail":"保存失败，请检查局域网连接。","selectOk":"全选可用","selectNone":"取消全选","okTag":"可用","failTag":"不可用","savedBadge":"已存 {count} 条"}"#,
+            r#"{"empty":"请先粘贴至少一条点播源链接或 JSON。","testing":"正在掌机本地并发测源并校验可播流（约 2–6 秒）…","testFail":"测源请求失败，请检查手机与掌机是否仍在同一 Wi-Fi。","noParsed":"未识别到有效的点播源链接或域名，请检查粘贴格式。","summary":"检测完成：{passed} / {total} 个可用（已自动勾选可用源并按延迟排序）。","noneChecked":"请至少勾选 1 个可用源，或直接点「清空」。","saving":"正在同步保存到掌机…","saved":"已保存 {saved} 个点播源！返回掌机首页即可直接按分类浏览并点播。","cleared":"已清空掌机本地自定义点播源。","saveFail":"保存失败，请检查局域网连接。","selectOk":"全选可用","selectNone":"取消全选","okTag":"可用","failTag":"不可用","savedBadge":"已存 {count} 条"}"#,
         )
     };
     let test_path_js = serde_json::to_string(test_sources_path).unwrap_or_else(|_| "\"\"".to_owned());

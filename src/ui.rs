@@ -58,7 +58,14 @@ pub(super) fn view(app: &App) -> Element<Msg> {
             _ => Some(tr(english, "回发现", "Discover")),
         };
         let home_ready = match app.tab {
-            Tab::Discover => !app.current_posters().is_empty(),
+            Tab::Discover => {
+                if app.is_vod_home_active() {
+                    app.current_vod_page()
+                        .is_some_and(|page| !page.items.is_empty())
+                } else {
+                    !app.current_posters().is_empty()
+                }
+            }
             Tab::Baidu => !app.cloud_pane(Provider::Baidu).items.is_empty(),
             Tab::Quark => !app.cloud_pane(Provider::Quark).items.is_empty(),
             Tab::Recent | Tab::Settings => true,
@@ -109,56 +116,304 @@ fn toast_overlay(app: &App) -> Option<Element<Msg>> {
 fn discover(app: &App) -> Element<Msg> {
     let english = app.english;
     let search_hint = tr(english, "搜片", "Search");
-    let mut bar_items: Vec<Element<Msg>> = Category::ALL
-        .iter()
-        .map(|&category| {
-            chip(category.label(english), category == app.category)
-                .key(("cat", category as u8))
-                .on_press(Msg::SelectCategory(category))
-                .on_secondary(Msg::Edit(Purpose::Search), search_hint)
-        })
-        .collect();
-    bar_items.push(spacer().fill_width());
-    bar_items.push(
-        button(search_hint)
-            .button_style(ButtonStyle::Tonal)
-            .on_press(Msg::Edit(Purpose::Search))
-            .on_secondary(Msg::Edit(Purpose::Search), search_hint),
-    );
-    let bar = row(bar_items).gap(8.0).align(Align::Center).fill_width();
+    let has_direct_sources = !app.direct_home_sources().is_empty();
+    let active_source = app.active_home_source();
 
-    let posters = app.current_posters();
-    let mut body = column([bar]).gap(12.0).fill();
-
-    if posters.is_empty() {
-        if app.discover_loading {
-            body = body.child(
-                row([
-                    spinner(),
-                    quiet(tr(
-                        english,
-                        "正在加载热门片单与封面…",
-                        "Loading trending posters…",
-                    )),
-                ])
-                .gap(12.0)
-                .align(Align::Center)
-                .pad(16.0),
-            );
+    let bar: Element<Msg> = if has_direct_sources {
+        let switcher_label = if let Some(source) = active_source.as_ref() {
+            if english {
+                format!("Src: {}", short(&source.name, 8))
+            } else {
+                format!("源: {}", short(&source.name, 8))
+            }
         } else {
-            let msg = app
-                .discover_error
-                .map(|error| api_error_text(english, error))
-                .unwrap_or_else(|| {
+            tr(english, "热门榜单", "Hot Picks").to_owned()
+        };
+        let mut strip_items: Vec<Element<Msg>> = vec![
+            button(switcher_label)
+                .key("home-source-switch")
+                .button_style(ButtonStyle::Tonal)
+                .on_press_hint(Msg::CycleHomeSource, tr(english, "切源", "Switch Source"))
+                .on_secondary(Msg::Edit(Purpose::Search), search_hint),
+            button(search_hint)
+                .key("discover-search-btn")
+                .button_style(ButtonStyle::Tonal)
+                .on_press(Msg::Edit(Purpose::Search))
+                .on_secondary(Msg::Edit(Purpose::Search), search_hint),
+        ];
+        if let Some(source) = active_source.as_ref() {
+            strip_items.push(
+                chip(
+                    tr(english, "全部", "All"),
+                    app.vod_selected_category.is_none(),
+                )
+                .key(("vod-cat-all", source.key.as_str()))
+                .on_press(Msg::SelectVodCategory(None))
+                .on_secondary(Msg::Edit(Purpose::Search), search_hint),
+            );
+            for category in app.current_vod_categories() {
+                let selected = app.vod_selected_category.as_deref() == Some(category.id.as_str());
+                strip_items.push(
+                    chip(short(&category.name, 8), selected)
+                        .key(("vod-cat", source.key.as_str(), category.id.as_str()))
+                        .on_press(Msg::SelectVodCategory(Some(category.id.clone())))
+                        .on_secondary(Msg::Edit(Purpose::Search), search_hint),
+                );
+            }
+        } else {
+            for &category in &Category::ALL {
+                strip_items.push(
+                    chip(category.label(english), category == app.category)
+                        .key(("cat", category as u8))
+                        .on_press(Msg::SelectCategory(category))
+                        .on_secondary(Msg::Edit(Purpose::Search), search_hint),
+                );
+            }
+        }
+        row(strip_items)
+            .key("discover-bar")
+            .gap(8.0)
+            .pad(SCROLL_CONTROL_PAD)
+            .align(Align::Center)
+            .fill_width()
+            .scroll()
+    } else {
+        let mut bar_items: Vec<Element<Msg>> = Category::ALL
+            .iter()
+            .map(|&category| {
+                chip(category.label(english), category == app.category)
+                    .key(("cat", category as u8))
+                    .on_press(Msg::SelectCategory(category))
+                    .on_secondary(Msg::Edit(Purpose::Search), search_hint)
+            })
+            .collect();
+        bar_items.push(spacer().fill_width());
+        bar_items.push(
+            button(search_hint)
+                .key("discover-search-btn")
+                .button_style(ButtonStyle::Tonal)
+                .on_press(Msg::Edit(Purpose::Search))
+                .on_secondary(Msg::Edit(Purpose::Search), search_hint),
+        );
+        row(bar_items).gap(8.0).align(Align::Center).fill_width()
+    };
+
+    let mut body = column([bar])
+        .gap(if has_direct_sources { 2.0 } else { 12.0 })
+        .fill();
+
+    if let Some(source) = active_source {
+        let current_page = app.current_vod_page();
+        let items = current_page
+            .map(|page| page.items.as_slice())
+            .unwrap_or(&[]);
+        if items.is_empty() {
+            if app.vod_loading {
+                body = body.child(
+                    row([
+                        spinner(),
+                        quiet(if english {
+                            format!("Loading catalog from {}…", short(&source.name, 20))
+                        } else {
+                            format!("正在加载「{}」片库与分类…", short(&source.name, 18))
+                        }),
+                    ])
+                    .gap(12.0)
+                    .align(Align::Center)
+                    .pad(16.0),
+                );
+            } else if let Some(error) = app.vod_error {
+                body = body
+                    .child(
+                        text(api_error_text(english, error))
+                            .role(Role::Error)
+                            .wrap(),
+                    )
+                    .child(
+                        row([
+                            primary(tr(english, "重新加载", "Retry"), Msg::RefreshDiscover)
+                                .on_secondary(Msg::Edit(Purpose::Search), search_hint)
+                                .autofocus(),
+                            button(tr(english, "切换片源 / 热榜", "Switch Source"))
+                                .button_style(ButtonStyle::Tonal)
+                                .fill_width()
+                                .on_press(Msg::CycleHomeSource)
+                                .on_secondary(Msg::Edit(Purpose::Search), search_hint),
+                            button(tr(english, "手机扫码配源", "Phone Setup"))
+                                .button_style(ButtonStyle::Tonal)
+                                .fill_width()
+                                .on_press(Msg::OpenCompanion)
+                                .on_secondary(Msg::Edit(Purpose::Search), search_hint),
+                        ])
+                        .gap(10.0)
+                        .fill_width(),
+                    );
+            } else {
+                let empty_msg = if app.vod_selected_category.is_some() {
                     tr(
                         english,
-                        "暂未拉取到热门片单，可检查网络后重试，或直接浏览你的百度/夸克网盘。",
-                        "Could not load the discover wall. Retry or open your cloud drives.",
+                        "当前分类暂无影片，可切换其他分类或回到「全部」。",
+                        "No titles in this category. Pick another category or return to All.",
                     )
-                });
-            body = body
-                .child(wrap_note(msg))
-                .child(
+                } else {
+                    tr(
+                        english,
+                        "该点播源暂未返回片库内容，可重试、切换片源或切回热门榜单。",
+                        "This source returned no titles. Retry, switch sources, or view Hot Picks.",
+                    )
+                };
+                let mut actions = Vec::new();
+                if app.vod_selected_category.is_some() {
+                    actions.push(
+                        primary(tr(english, "回到「全部」", "Show All"), Msg::SelectVodCategory(None))
+                            .on_secondary(Msg::Edit(Purpose::Search), search_hint)
+                            .autofocus(),
+                    );
+                } else {
+                    actions.push(
+                        primary(tr(english, "重新加载", "Retry"), Msg::RefreshDiscover)
+                            .on_secondary(Msg::Edit(Purpose::Search), search_hint)
+                            .autofocus(),
+                    );
+                }
+                actions.push(
+                    button(tr(english, "切换到热门榜单", "Hot Picks"))
+                        .button_style(ButtonStyle::Tonal)
+                        .fill_width()
+                        .on_press(Msg::UseHotDiscover)
+                        .on_secondary(Msg::Edit(Purpose::Search), search_hint),
+                );
+                actions.push(
+                    button(tr(english, "手机扫码配源", "Phone Setup"))
+                        .button_style(ButtonStyle::Tonal)
+                        .fill_width()
+                        .on_press(Msg::OpenCompanion)
+                        .on_secondary(Msg::Edit(Purpose::Search), search_hint),
+                );
+                body = body
+                    .child(wrap_note(empty_msg))
+                    .child(row(actions).gap(10.0).fill_width());
+            }
+        } else {
+            if app.vod_loading {
+                body = body.child(quiet(if english {
+                    format!("Refreshing {}…", short(&source.name, 20))
+                } else {
+                    format!("正在同步「{}」最新片库…", short(&source.name, 18))
+                }));
+            }
+            let page_num = current_page
+                .map(|page| page.page.max(1))
+                .unwrap_or(app.vod_page.max(1));
+            let page_count = current_page
+                .map(|page| page.page_count.max(page_num))
+                .unwrap_or(page_num);
+            let cat_key = app.vod_selected_category.as_deref().unwrap_or("");
+            let tiles: Vec<Element<Msg>> = items
+                .iter()
+                .enumerate()
+                .map(|(index, card)| {
+                    let mut card_tile =
+                        tile(short(&card.film.name, 18), accent_color(&card.film.name))
+                            .key(("vod-card", source.key.as_str(), cat_key, page_num, index))
+                            .height(Size::Fixed(295.0))
+                            .on_press_hint(
+                                Msg::OpenVodCard(index),
+                                tr(english, "选集播放", "Episodes"),
+                            )
+                            .on_secondary(Msg::Edit(Purpose::Search), search_hint);
+                    let mut detail_parts = Vec::new();
+                    if let Some(kind) = card.type_name.as_deref().filter(|text| !text.is_empty()) {
+                        detail_parts.push(kind);
+                    }
+                    if let Some(year) = card.film.year.as_deref().filter(|text| !text.is_empty()) {
+                        detail_parts.push(year);
+                    }
+                    if !detail_parts.is_empty() {
+                        card_tile = card_tile.detail(short(&detail_parts.join(" · "), 16));
+                    }
+                    if let Some(remarks) =
+                        card.film.remarks.as_deref().filter(|text| !text.is_empty())
+                    {
+                        card_tile = card_tile.badge(short(remarks, 10));
+                    }
+                    if let Some(url) = card.film.poster.as_deref() {
+                        if let Some(path) = app.posters.path(url) {
+                            card_tile = card_tile.image(ImageSource::File(path.to_path_buf()));
+                        }
+                    }
+                    if index == 0 {
+                        card_tile = card_tile.autofocus();
+                    }
+                    card_tile
+                })
+                .collect();
+            let mut scroll_children = vec![grid(4, tiles).gap(12.0).fill_width()];
+            if page_num > 1 || page_num < page_count {
+                scroll_children.push(
+                    row([
+                        button(tr(english, "上一页", "Previous"))
+                            .key("vod-prev-page")
+                            .button_style(ButtonStyle::Tonal)
+                            .on_press(Msg::VodPageDelta(-1))
+                            .disabled(page_num <= 1 || app.vod_loading)
+                            .on_secondary(Msg::Edit(Purpose::Search), search_hint),
+                        quiet(if english {
+                            format!("Page {page_num} / {page_count}")
+                        } else {
+                            format!("第 {page_num} / {page_count} 页")
+                        }),
+                        button(tr(english, "下一页", "Next"))
+                            .key("vod-next-page")
+                            .button_style(ButtonStyle::Tonal)
+                            .on_press(Msg::VodPageDelta(1))
+                            .disabled(page_num >= page_count || app.vod_loading)
+                            .on_secondary(Msg::Edit(Purpose::Search), search_hint),
+                    ])
+                    .gap(12.0)
+                    .align(Align::Center)
+                    .justify(Justify::Center)
+                    .fill_width(),
+                );
+            }
+            body = body.child(
+                column(scroll_children)
+                    .key(("vod-grid", source.key.as_str(), cat_key, page_num))
+                    .gap(14.0)
+                    .pad(SCROLL_TILE_PAD)
+                    .fill()
+                    .scroll(),
+            );
+        }
+    } else {
+        let posters = app.current_posters();
+        if posters.is_empty() {
+            if app.discover_loading {
+                body = body.child(
+                    row([
+                        spinner(),
+                        quiet(tr(
+                            english,
+                            "正在加载热门片单与封面…",
+                            "Loading trending posters…",
+                        )),
+                    ])
+                    .gap(12.0)
+                    .align(Align::Center)
+                    .pad(16.0),
+                );
+            } else {
+                let msg = app
+                    .discover_error
+                    .map(|error| api_error_text(english, error))
+                    .unwrap_or_else(|| {
+                        tr(
+                            english,
+                            "暂未拉取到热门片单，可检查网络后重试，或直接浏览你的百度/夸克网盘。",
+                            "Could not load the discover wall. Retry or open your cloud drives.",
+                        )
+                    });
+                body = body.child(wrap_note(msg)).child(
                     row([
                         primary(tr(english, "重新加载", "Retry"), Msg::RefreshDiscover)
                             .on_secondary(Msg::Edit(Purpose::Search), search_hint)
@@ -177,45 +432,46 @@ fn discover(app: &App) -> Element<Msg> {
                     .gap(10.0)
                     .fill_width(),
                 );
+            }
+        } else {
+            if app.discover_loading {
+                body = body.child(quiet(tr(
+                    english,
+                    "正在同步最新片单…",
+                    "Refreshing poster feed…",
+                )));
+            }
+            let tiles: Vec<Element<Msg>> = posters
+                .iter()
+                .enumerate()
+                .map(|(index, item)| {
+                    let mut card_tile = tile(short(&item.title, 18), accent_color(&item.title))
+                        .key(("discover", app.category as u8, index))
+                        .height(Size::Fixed(295.0))
+                        .on_press_hint(Msg::OpenPoster(index), tr(english, "查看详情", "Details"))
+                        .on_secondary(Msg::Edit(Purpose::Search), search_hint);
+                    if !item.subtitle.is_empty() {
+                        card_tile = card_tile.detail(short(&item.subtitle, 16));
+                    }
+                    if let Some(rating) = item.rating.as_deref() {
+                        card_tile = card_tile.badge(format!("★ {rating}"));
+                    }
+                    if let Some(path) = app.posters.path(&item.cover) {
+                        card_tile = card_tile.image(ImageSource::File(path.to_path_buf()));
+                    }
+                    if index == 0 {
+                        card_tile = card_tile.autofocus();
+                    }
+                    card_tile
+                })
+                .collect();
+            body = body.child(
+                column([grid(4, tiles).gap(12.0).fill_width()])
+                    .pad(SCROLL_TILE_PAD)
+                    .fill()
+                    .scroll(),
+            );
         }
-    } else {
-        if app.discover_loading {
-            body = body.child(quiet(tr(
-                english,
-                "正在同步最新片单…",
-                "Refreshing poster feed…",
-            )));
-        }
-        let tiles: Vec<Element<Msg>> = posters
-            .iter()
-            .enumerate()
-            .map(|(index, item)| {
-                let mut card_tile = tile(short(&item.title, 18), accent_color(&item.title))
-                    .key(("discover", app.category as u8, index))
-                    .height(Size::Fixed(295.0))
-                    .on_press_hint(Msg::OpenPoster(index), tr(english, "查看详情", "Details"))
-                    .on_secondary(Msg::Edit(Purpose::Search), search_hint);
-                if !item.subtitle.is_empty() {
-                    card_tile = card_tile.detail(short(&item.subtitle, 16));
-                }
-                if let Some(rating) = item.rating.as_deref() {
-                    card_tile = card_tile.badge(format!("★ {rating}"));
-                }
-                if let Some(path) = app.posters.path(&item.cover) {
-                    card_tile = card_tile.image(ImageSource::File(path.to_path_buf()));
-                }
-                if index == 0 {
-                    card_tile = card_tile.autofocus();
-                }
-                card_tile
-            })
-            .collect();
-        body = body.child(
-            column([grid(4, tiles).gap(12.0).fill_width()])
-                .pad(SCROLL_TILE_PAD)
-                .fill()
-                .scroll(),
-        );
     }
 
     body.on_tertiary(Msg::RefreshDiscover, tr(english, "刷新", "Refresh"))

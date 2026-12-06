@@ -1,6 +1,6 @@
 id = "io.github.kidd365.libretv"
 name = "LibreTV"
-version = "0.2.6"
+version = "0.2.7"
 description = "Browse a live poster wall on launch and stream from your own Baidu Netdisk, Quark Drive, or LibreTV server on Gizlet OS. Sign in by phone QR code with Chinese Pinyin search, auto-next episodes, and 480p/720p/original playback."
 runtime = 1
 color = "#34B6FF"
@@ -23,8 +23,8 @@ zh-CN = "LibreTV"
 en = "LibreTV"
 
 [descriptions]
-zh-CN = "开屏即享热门电影剧集海报墙，支持手机扫码登录自己的百度网盘、夸克网盘，以及自建 LibreTV 与直连片源播放。"
-en = "Browse a live poster wall on launch and stream from your own Baidu Netdisk, Quark Drive, or LibreTV server on Gizlet OS."
+zh-CN = "开屏自动加载自定义点播源片库与动态多分类海报墙（或热门榜单），支持手机扫码一键测源配源、百度/夸克网盘直连与自建 LibreTV 播放。"
+en = "Auto-load your VOD source catalog with dynamic categories (or hot picks) on launch, plus phone QR source testing, Baidu/Quark cloud drives, and LibreTV playback."
 
 [about]
 en = "store/about.en.md"

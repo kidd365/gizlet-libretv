@@ -10,8 +10,9 @@ use url::Url;
 
 const HISTORY_LIMIT: usize = 24;
 pub const CUSTOM_SOURCE_LIMIT: usize = 32;
+pub const HOME_SOURCE_HOT: &str = "__hot__";
 const FILE_LIMIT: u64 = 128 * 1024;
-const CACHE_LIMIT: u64 = 512 * 1024;
+const CACHE_LIMIT: u64 = 1024 * 1024;
 
 #[derive(Serialize, Deserialize)]
 #[serde(default)]
@@ -19,6 +20,7 @@ pub struct Library {
     pub server: String,
     pub source_manifest: String,
     pub custom_sources: Vec<Source>,
+    pub home_source_key: Option<String>,
     pub proxy: bool,
     pub quality: cloud::Quality,
     pub cloud_video_only: bool,
@@ -33,6 +35,7 @@ impl Default for Library {
             server: String::new(),
             source_manifest: String::new(),
             custom_sources: Vec::new(),
+            home_source_key: None,
             proxy: false,
             quality: cloud::Quality::Smooth480,
             cloud_video_only: true,
@@ -235,7 +238,7 @@ impl Library {
 
 #[cfg(test)]
 mod tests {
-    use super::{Library, Store, CUSTOM_SOURCE_LIMIT};
+    use super::{Library, Store, CUSTOM_SOURCE_LIMIT, HOME_SOURCE_HOT};
     use crate::api::Source;
     use crate::cloud::Quality;
 
@@ -250,6 +253,7 @@ mod tests {
         assert!(lib.cloud_grid);
         assert!(lib.source_manifest.is_empty());
         assert!(lib.custom_sources.is_empty());
+        assert!(lib.home_source_key.is_none());
         assert!(lib.cloud_history.is_empty());
     }
 
@@ -265,6 +269,7 @@ mod tests {
             directory: dir.clone(),
         };
         let mut library = Library::default();
+        library.home_source_key = Some(HOME_SOURCE_HOT.to_owned());
         for index in 0..(CUSTOM_SOURCE_LIMIT + 5) {
             library.custom_sources.push(Source {
                 key: format!("src_{index}"),
@@ -281,5 +286,6 @@ mod tests {
         assert_eq!(loaded.custom_sources.len(), CUSTOM_SOURCE_LIMIT);
         assert_eq!(loaded.custom_sources[0].name, "演示源 0");
         assert_eq!(loaded.custom_sources[0].key, "src_0");
+        assert_eq!(loaded.home_source_key.as_deref(), Some(HOME_SOURCE_HOT));
     }
 }
