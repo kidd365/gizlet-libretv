@@ -18,9 +18,9 @@ Run these from the repository root. `./scripts/dev.sh test` must pass before eac
 - `gizlet.toml` describes the app for the Store and devices, as the [format specification](https://github.com/gizlet/gizlet/blob/main/docs/gizlet-toml.md) defines. Keep `id`, the package targets, and the save layout compatible with released versions.
 - Every push to `main` publishes the development release `<version>-dev.<run number>` through CI, to the Store's dev channel. The tag `v<version>` on a commit in `main` publishes the stable release; after it, open a pull request that raises `version`. Keep `version` plain, without a `-` or `+` suffix, and change it only after a stable release or for an agreed release.
 - Design for the R36S: a `640×480` screen, every screen usable with the D-pad, A, and B, and keyboard equivalents on desktop. Confirm and back follow the Launcher's A/B setting in `GIZLET_SWAP_AB`.
-- Discover uses L2/R2 for main categories and the D-pad for subcategories. L/R switch tabs. Use mapped rayui controls.
+- Discover uses L2/R2 for main categories and the D-pad for subcategories. L/R switch tabs. Episode selection and Favorites offer visible actions and X shortcuts. Use mapped rayui controls.
 - Read the keyboard and controllers through `rayui` (`v0.4.1`, which integrates `gizlet-device-input`), applying the player's mapping everywhere without adding a custom key table.
-- Keep saves, poster cache, and cloud session files (`cloud.json`, mode `0600`) under `GIZLET_SAVE_DIR`. Choose localized text from `GIZLET_LANG`.
+- Keep saves, favorites (`favorites.json`), poster cache, and cloud sessions (`cloud.json`, mode `0600`) under `GIZLET_SAVE_DIR`. Choose localized text from `GIZLET_LANG`.
 - Ship only code and assets the project may redistribute. Record each third-party asset in `ASSETS.md` and keep the license notices of copied code and fonts under `licenses/`.
 - Keep `README.md` and this file current when commands, controls, structure, or rules change.
 

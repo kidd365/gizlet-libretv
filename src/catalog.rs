@@ -1717,7 +1717,11 @@ pub fn detail_direct_source(film: &Film, source: &Source) -> Result<Detail, api:
     let body = read_limited(response, FEED_LIMIT)?;
     let parsed: MacCmsList =
         parse_json_slice(&body).map_err(|_| api::Error::InvalidResponse)?;
-    let item = parsed.list.into_iter().next().ok_or(api::Error::NoEpisodes)?;
+    let item = parsed
+        .list
+        .into_iter()
+        .find(|item| extract_vod_id(item).as_deref() == Some(film.vod_id.as_str()))
+        .ok_or(api::Error::NoEpisodes)?;
     let episodes = parse_vod_play_url(item.vod_play_url.as_deref().unwrap_or_default());
     if episodes.is_empty() {
         return Err(api::Error::NoEpisodes);
@@ -2075,7 +2079,7 @@ mod tests {
                 } else if req_url.starts_with("/src1") && req_url.contains("ac=detail") {
                     (
                         200,
-                        r#"{"list":[{"vod_id":101,"vod_name":"流浪地球","vod_blurb":"<p>科幻&amp;太空</p>","vod_play_url":"正片$https://cdn.example.test/earth.m3u8"}]}"#,
+                        r#"{"list":[{"vod_id":102,"vod_name":"其他影片","vod_play_url":"正片$https://cdn.example.test/unrelated.m3u8"},{"vod_id":101,"vod_name":"流浪地球","vod_blurb":"<p>科幻&amp;太空</p>","vod_play_url":"正片$https://cdn.example.test/earth.m3u8"}]}"#,
                     )
                 } else {
                     (503, "busy")

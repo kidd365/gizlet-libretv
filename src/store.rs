@@ -1,4 +1,4 @@
-use crate::api::{Film, Session, Source};
+use crate::api::{Episode, Film, Session, Source};
 use crate::catalog::CatalogCache;
 use crate::cloud;
 use serde::de::DeserializeOwned;
@@ -10,7 +10,8 @@ use url::Url;
 
 const HISTORY_LIMIT: usize = 24;
 pub const CUSTOM_SOURCE_LIMIT: usize = 32;
-pub const HOME_SOURCE_HOT: &str = "__hot__";
+pub const FAVORITES_LIMIT: usize = 128;
+const FAVORITES_FILE_LIMIT: u64 = 2 * 1024 * 1024;
 const FILE_LIMIT: u64 = 128 * 1024;
 const CACHE_LIMIT: u64 = 1024 * 1024;
 
@@ -55,6 +56,51 @@ pub struct Watch {
     pub duration_ms: u64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum FavoriteSource {
+    Direct(String),
+    LibreTv(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SavedEpisode {
+    pub key: usize,
+    pub title: Option<String>,
+}
+
+impl SavedEpisode {
+    pub fn resolve<'a>(&self, episodes: &'a [Episode]) -> Option<&'a Episode> {
+        let title = self.title.as_deref().filter(|title| !title.trim().is_empty());
+        if let Some(episode) = episodes.iter().find(|episode| {
+            episode.key == self.key
+                && title.is_none_or(|title| episode.title.as_deref() == Some(title))
+        }) {
+            return Some(episode);
+        }
+        let title = title?;
+        let mut matches = episodes
+            .iter()
+            .filter(|episode| episode.title.as_deref() == Some(title));
+        let episode = matches.next()?;
+        matches.next().is_none().then_some(episode)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Favorite {
+    pub source: FavoriteSource,
+    pub film: Film,
+    pub episode: Option<SavedEpisode>,
+}
+
+impl Favorite {
+    pub fn matches_title(&self, source: &FavoriteSource, film: &Film) -> bool {
+        self.source == *source
+            && self.film.source_key == film.source_key
+            && self.film.vod_id == film.vod_id
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct CloudWatch {
     pub provider: cloud::Provider,
@@ -89,6 +135,9 @@ impl Store {
 
     pub fn load(&self) -> io::Result<Library> {
         let mut library: Library = self.read("library.json", FILE_LIMIT)?.unwrap_or_default();
+        if library.home_source_key.as_deref() == Some("__hot__") {
+            library.home_source_key = None;
+        }
         library.custom_sources.truncate(CUSTOM_SOURCE_LIMIT);
         library.history.truncate(HISTORY_LIMIT);
         library.cloud_history.truncate(HISTORY_LIMIT);
@@ -97,6 +146,18 @@ impl Store {
 
     pub fn save(&self, library: &Library) -> io::Result<()> {
         self.write("library.json", library)
+    }
+
+    pub fn favorites(&self) -> io::Result<Vec<Favorite>> {
+        let mut favorites: Vec<Favorite> = self
+            .read("favorites.json", FAVORITES_FILE_LIMIT)?
+            .unwrap_or_default();
+        favorites.truncate(FAVORITES_LIMIT);
+        Ok(favorites)
+    }
+
+    pub fn save_favorites(&self, favorites: &[Favorite]) -> io::Result<()> {
+        self.write("favorites.json", &favorites)
     }
 
     pub fn poster_dir(&self) -> PathBuf {
@@ -238,8 +299,8 @@ impl Library {
 
 #[cfg(test)]
 mod tests {
-    use super::{Library, Store, CUSTOM_SOURCE_LIMIT, HOME_SOURCE_HOT};
-    use crate::api::Source;
+    use super::{Favorite, FavoriteSource, Library, SavedEpisode, Store, CUSTOM_SOURCE_LIMIT};
+    use crate::api::{self, Episode, Film, Source};
     use crate::cloud::Quality;
 
     #[test]
@@ -269,7 +330,7 @@ mod tests {
             directory: dir.clone(),
         };
         let mut library = Library::default();
-        library.home_source_key = Some(HOME_SOURCE_HOT.to_owned());
+        library.home_source_key = Some("__hot__".to_owned());
         for index in 0..(CUSTOM_SOURCE_LIMIT + 5) {
             library.custom_sources.push(Source {
                 key: format!("src_{index}"),
@@ -286,6 +347,61 @@ mod tests {
         assert_eq!(loaded.custom_sources.len(), CUSTOM_SOURCE_LIMIT);
         assert_eq!(loaded.custom_sources[0].name, "演示源 0");
         assert_eq!(loaded.custom_sources[0].key, "src_0");
-        assert_eq!(loaded.home_source_key.as_deref(), Some(HOME_SOURCE_HOT));
+        assert!(loaded.home_source_key.is_none());
+    }
+
+    #[test]
+    fn favorites_resolve_fresh_episode_urls_and_preserve_the_source() {
+        let mut random = [0u8; 8];
+        getrandom::fill(&mut random).expect("random suffix");
+        let directory = std::env::temp_dir().join(format!(
+            "palmreel-favorites-test-{:016x}",
+            u64::from_ne_bytes(random)
+        ));
+        let store = Store {
+            directory: directory.clone(),
+        };
+        assert!(store.favorites().unwrap().is_empty());
+        let source = FavoriteSource::Direct("https://api.example.test/vod".into());
+        let film = Film {
+            source_key: "example".into(),
+            source_name: "Example".into(),
+            vod_id: "42".into(),
+            name: "Test show".into(),
+            poster: None,
+            year: None,
+            remarks: None,
+        };
+        let show = Favorite {
+            source: source.clone(),
+            film: film.clone(),
+            episode: None,
+        };
+        let saved = SavedEpisode {
+            key: 0,
+            title: Some("Pilot".into()),
+        };
+        let favorite = Favorite {
+            source: source.clone(),
+            film: film.clone(),
+            episode: Some(saved.clone()),
+        };
+        store.save_favorites(&[favorite.clone(), show.clone()]).unwrap();
+        assert_eq!(store.favorites().unwrap(), [favorite, show]);
+        let episodes = [
+            Episode {
+                key: 0,
+                title: Some("Preview".into()),
+                url: api::http_url("https://example.test/preview.m3u8").unwrap(),
+            },
+            Episode {
+                key: 1,
+                title: Some("Pilot".into()),
+                url: api::http_url("https://example.test/fresh.m3u8").unwrap(),
+            },
+        ];
+        assert_eq!(saved.resolve(&episodes).unwrap().key, 1);
+        assert!(saved.resolve(&episodes[..1]).is_none());
+        let _ = std::fs::remove_dir_all(directory);
     }
 }

@@ -207,6 +207,7 @@ struct DecoderTracker {
     video_decoders: Vec<String>,
     audio_decoders: Vec<String>,
     used_hw_video: bool,
+    video_output: Option<gst::glib::WeakRef<gst::Pad>>,
 }
 
 impl DecoderTracker {
@@ -416,6 +417,10 @@ impl Player {
                         if klass.contains("Decoder") {
                             if let Ok(mut tracker) = decoders_cb.lock() {
                                 tracker.record(factory_name.as_str(), klass);
+                                if klass.contains("Video") {
+                                    tracker.video_output =
+                                        element.static_pad("src").map(|pad| pad.downgrade());
+                                }
                             }
                             if std::env::var_os("LIBRETV_TRACE").is_some() {
                                 eprintln!("libretv decoder={factory_name}");
@@ -569,6 +574,7 @@ impl Player {
             .is_none_or(|last| last.elapsed() >= POLL_INFO_EVERY)
         {
             self.last_query = Some(Instant::now());
+            self.update_input_size();
             self.info.position_ms = self
                 .pipeline
                 .query_position::<gst::ClockTime>()
@@ -582,6 +588,27 @@ impl Player {
                 self.info.flags |= SEEKABLE;
             } else {
                 self.info.flags &= !SEEKABLE;
+            }
+        }
+    }
+
+    fn update_input_size(&mut self) {
+        let decoder_pad = self.decoders.lock().ok().and_then(|tracker| {
+            tracker.video_output.as_ref().and_then(gst::glib::WeakRef::upgrade)
+        });
+        let size = decoder_pad.and_then(|pad| {
+            let caps = pad.current_caps()?;
+            let format = caps.structure(0)?;
+            let width = format.get::<i32>("width").ok()?;
+            let height = format.get::<i32>("height").ok()?;
+            Some((u32::try_from(width).ok()?, u32::try_from(height).ok()?))
+        });
+        let (width, height) = size.unwrap_or_default();
+        if (width, height) != (self.info.input_width, self.info.input_height) {
+            self.info.input_width = width;
+            self.info.input_height = height;
+            if width != 0 && env_flag_enabled("LIBRETV_TRACE") {
+                eprintln!("libretv decoded-input={width}x{height}");
             }
         }
     }
@@ -619,8 +646,6 @@ impl Player {
         let ratio = format.par();
         let aspect = (width as f32 * ratio.numer() as f32 / (height as f32 * ratio.denom() as f32))
             .clamp(0.2, 5.0);
-        self.info.width = width;
-        self.info.height = height;
         self.info.flags |= READY;
         let fps = format.fps();
         let pts = buffer.pts();

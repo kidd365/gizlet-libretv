@@ -3,7 +3,6 @@ use crate::catalog::Category;
 use crate::cloud::{self, Provider};
 use crate::input::{Editor, Purpose};
 use crate::playback;
-use crate::store::HOME_SOURCE_HOT;
 use crate::{app_name, App, Msg, Notice, QrPhase, Route, Tab};
 use rayui::ffi::Color;
 use rayui::keyboard::Key;
@@ -27,6 +26,7 @@ pub(super) fn view(app: &App) -> Element<Msg> {
         let labels = if english {
             vec![
                 "Discover".into(),
+                "Favorites".into(),
                 "Baidu".into(),
                 "Quark".into(),
                 "Recent".into(),
@@ -35,6 +35,7 @@ pub(super) fn view(app: &App) -> Element<Msg> {
         } else {
             vec![
                 "发现".into(),
+                "收藏夹".into(),
                 "百度网盘".into(),
                 "夸克网盘".into(),
                 "最近".into(),
@@ -43,6 +44,7 @@ pub(super) fn view(app: &App) -> Element<Msg> {
         };
         let body = match app.tab {
             Tab::Discover => discover(app),
+            Tab::Favorites => favorites_tab(app),
             Tab::Baidu => cloud_tab(app, Provider::Baidu),
             Tab::Quark => cloud_tab(app, Provider::Quark),
             Tab::Recent => recent_tab(app),
@@ -65,6 +67,7 @@ pub(super) fn view(app: &App) -> Element<Msg> {
             ),
             Tab::Baidu => !app.cloud_pane(Provider::Baidu).items.is_empty(),
             Tab::Quark => !app.cloud_pane(Provider::Quark).items.is_empty(),
+            Tab::Favorites => !app.favorites.is_empty(),
             Tab::Recent | Tab::Settings => true,
         };
         let mut home = page(app_name(english))
@@ -76,7 +79,9 @@ pub(super) fn view(app: &App) -> Element<Msg> {
             .body(body)
             .overlay(toast_overlay(app));
         if app.tab == Tab::Discover && app.home_source_picker_open {
-            home = home.overlay(Some(home_source_picker(app)));
+            if let Some(picker) = home_source_picker(app) {
+                home = home.overlay(Some(picker));
+            }
         }
         if let Some(hint) = back_hint {
             home = home.on_back_hint(Msg::Back, hint);
@@ -113,33 +118,30 @@ fn toast_overlay(app: &App) -> Option<Element<Msg>> {
         .map(|(id, message, _)| toast(message.clone(), ("toast", *id)))
 }
 
-fn home_source_picker(app: &App) -> Element<Msg> {
+fn home_source_picker(app: &App) -> Option<Element<Msg>> {
     let sources = app.direct_home_sources();
+    if sources.is_empty() {
+        return None;
+    }
     let selected = app
         .active_home_source()
         .and_then(|active| sources.iter().position(|source| source.key == active.key))
-        .map_or(0, |index| index + 1);
-    let labels = std::iter::once(tr(app.english, "热门榜单", "Hot Picks").to_owned())
-        .chain(sources.iter().map(|source| source.name.clone()))
-        .collect();
-    let keys: Vec<_> = std::iter::once(HOME_SOURCE_HOT.to_owned())
-        .chain(sources.into_iter().map(|source| source.key))
-        .collect();
-    picker(
+        .unwrap_or(0);
+    let labels = sources.iter().map(|source| short(&source.name, 26)).collect();
+    let keys: Vec<_> = sources.into_iter().map(|source| source.key).collect();
+    Some(picker(
         tr(app.english, "选择首页片源", "Choose a home source"),
         labels,
         selected,
         move |index| Msg::SelectHomeSource(keys[index].clone()),
     )
     .on_back(Msg::CloseHomeSources)
-    .into()
+    .into())
 }
 
 fn discover(app: &App) -> Element<Msg> {
     let english = app.english;
     let search_hint = tr(english, "搜片", "Search");
-    let show_sources =
-        !app.direct_home_sources().is_empty() || !app.library.source_manifest.is_empty();
     let active_source = app.active_home_source();
     let groups = active_source
         .as_ref()
@@ -210,11 +212,8 @@ fn discover(app: &App) -> Element<Msg> {
         .key(("discover-body", app.category_focus))
         .gap(2.0)
         .fill();
-    if show_sources {
-        let source_name = active_source.as_ref().map_or_else(
-            || tr(english, "热门榜单", "Hot Picks").to_owned(),
-            |source| short(&source.name, 18),
-        );
+    if let Some(source) = active_source.as_ref() {
+        let source_name = short(&source.name, 18);
         let source_label = if english {
             format!("Source: {source_name}")
         } else {
@@ -232,7 +231,7 @@ fn discover(app: &App) -> Element<Msg> {
                 .on_secondary(Msg::Edit(Purpose::Search), search_hint),
             spacer().fill_width(),
         ];
-        if active_source.is_none() || !groups.is_empty() {
+        if !groups.is_empty() {
             toolbar.push(quiet(tr(english, "L2 / R2 切分类", "L2 / R2 Categories")));
         }
         toolbar.push(search);
@@ -364,8 +363,8 @@ fn discover(app: &App) -> Element<Msg> {
                 } else {
                     tr(
                         english,
-                        "该点播源暂未返回片库内容，可重试、切换片源或切回热门榜单。",
-                        "This source returned no titles. Retry, switch sources, or view Hot Picks.",
+                        "该点播源暂未返回片库内容，可以重新加载或切换片源。",
+                        "This source returned no titles. Reload or choose another source.",
                     )
                 };
                 let mut actions = Vec::new();
@@ -1358,6 +1357,79 @@ fn recent_tab(app: &App) -> Element<Msg> {
     content.children(notice(app))
 }
 
+fn favorites_tab(app: &App) -> Element<Msg> {
+    let english = app.english;
+    let mut content = column([])
+        .gap(6.0)
+        .pad(SCROLL_CONTROL_PAD)
+        .fill()
+        .scroll()
+        .children(notice(app));
+    if app.favorites.is_empty() {
+        return content
+            .child(section(tr(english, "还没有收藏", "No favorites yet")))
+            .child(wrap_note(tr(
+                english,
+                "打开选集页，可以收藏整部影片或单独一集。",
+                "Open the Episodes page to save the whole title or an individual episode.",
+            )))
+            .child(
+                button(tr(english, "去发现", "Browse titles"))
+                    .button_style(ButtonStyle::Tonal)
+                    .on_press(Msg::Tab(Tab::Discover))
+                    .autofocus(),
+            );
+    }
+    for (index, favorite) in app.favorites.iter().enumerate() {
+        let source = short(&favorite.film.source_name, 21);
+        let name = short(&favorite.film.name, 20);
+        let (title, detail, action) = match &favorite.episode {
+            Some(episode) => {
+                let label = episode_label(episode.title.as_deref(), episode.key, english);
+                (format!("{name} · {}", short(&label, 11)), source, tr(english, "播放", "Play"))
+            }
+            None => (
+                name,
+                format!("{} · {source}", tr(english, "整部", "Full title")),
+                tr(english, "查看选集", "Episodes"),
+            ),
+        };
+        let item = list_row(title)
+            .key((
+                "favorite",
+                &favorite.source,
+                &favorite.film.source_key,
+                &favorite.film.vod_id,
+                favorite.episode.as_ref(),
+            ))
+            .detail(detail)
+            .fill_width()
+            .chevron()
+            .on_press_hint(Msg::OpenFavorite(index), action)
+            .on_secondary(Msg::RemoveFavorite(index), tr(english, "移出收藏", "Remove"));
+        content = content.child(
+            row([
+                if index == 0 { item.autofocus() } else { item },
+                button(tr(english, "移除", "Remove"))
+                    .key((
+                        "remove-favorite",
+                        &favorite.source,
+                        &favorite.film.source_key,
+                        &favorite.film.vod_id,
+                        favorite.episode.as_ref(),
+                    ))
+                    .button_style(ButtonStyle::Outlined)
+                    .on_press_hint(Msg::RemoveFavorite(index), tr(english, "移出收藏", "Remove"))
+                    .on_secondary(Msg::RemoveFavorite(index), tr(english, "移出收藏", "Remove")),
+            ])
+            .gap(SCROLL_CONTROL_PAD)
+            .align(Align::Center)
+            .fill_width(),
+        );
+    }
+    content
+}
+
 fn settings_tab(app: &App) -> Element<Msg> {
     let english = app.english;
     let busy = app.media_task_busy;
@@ -1753,7 +1825,21 @@ fn details(app: &App) -> Element<Msg> {
         }
         return content;
     };
-    content = content.child(divider());
+    let saved = app.is_favorite(None);
+    let save_title = if saved {
+        tr(english, "取消整部收藏", "Remove title")
+    } else {
+        tr(english, "收藏整部", "Save title")
+    };
+    content = content
+        .child(
+            button(save_title)
+                .key("favorite-title")
+                .icon(if saved { Icon::Check } else { Icon::Star })
+                .button_style(ButtonStyle::Tonal)
+                .on_press(Msg::ToggleFavorite(None)),
+        )
+        .child(divider());
     let start = app.episode_page * EPISODE_ROWS;
     let selected = detail
         .episodes
@@ -1762,19 +1848,32 @@ fn details(app: &App) -> Element<Msg> {
         .take(EPISODE_ROWS)
         .enumerate()
         .map(|(offset, episode)| {
-            let item = button(episode_title(episode, english))
+            let saved = app.is_favorite(Some(episode));
+            let favorite_action = if saved {
+                tr(english, "取消收藏", "Remove saved")
+            } else {
+                tr(english, "收藏此集", "Save episode")
+            };
+            let item = button(short(&episode_title(episode, english), 14))
                 .key(episode.key)
                 .button_style(ButtonStyle::Tonal)
                 .fill_width()
-                .on_press_hint(Msg::Play(episode.key), tr(english, "播放", "Play"));
-            if offset == 0 {
-                item.autofocus()
-            } else {
-                item
-            }
+                .on_press_hint(Msg::Play(episode.key), tr(english, "播放", "Play"))
+                .on_secondary(Msg::ToggleFavorite(Some(episode.key)), favorite_action);
+            row([
+                if offset == 0 { item.autofocus() } else { item },
+                button(if saved { tr(english, "已收藏", "Saved") } else { tr(english, "收藏", "Save") })
+                    .key(("save-episode", episode.key))
+                    .button_style(ButtonStyle::Outlined)
+                    .icon(if saved { Icon::Check } else { Icon::Star })
+                    .on_press_hint(Msg::ToggleFavorite(Some(episode.key)), favorite_action),
+            ])
+            .gap(8.0)
+            .align(Align::Center)
+            .fill_width()
         });
     content
-        .child(grid(4, selected.collect()).fill_width().gap(10.0))
+        .child(grid(2, selected.collect()).fill_width().gap(10.0))
         .children(pagination(
             app.episode_page,
             detail.episodes.len().div_ceil(EPISODE_ROWS),
@@ -2374,8 +2473,13 @@ fn notice(app: &App) -> Option<Element<Msg>> {
         ),
         Notice::EpisodeMissing => tr(
             english,
-            "上次观看的剧集已不在列表中。",
-            "The last watched episode is no longer in this list.",
+            "这一集已不在列表中，请重新选集。",
+            "This episode is no longer listed. Choose another episode.",
+        ),
+        Notice::FavoriteServerChanged => tr(
+            english,
+            "在设置中恢复原 LibreTV 服务地址后，即可打开这条收藏。",
+            "Restore the original LibreTV server address in Settings to open this favorite.",
         ),
         Notice::AllSourcesFailed => tr(
             english,
@@ -2531,15 +2635,19 @@ fn play_error(english: bool, error: playback::Error) -> &'static str {
 }
 
 pub(super) fn episode_title(episode: &Episode, english: bool) -> String {
-    episode
-        .title
-        .clone()
+    episode_label(episode.title.as_deref(), episode.key, english)
+}
+
+fn episode_label(title: Option<&str>, key: usize, english: bool) -> String {
+    title
         .filter(|title| !title.trim().is_empty())
+        .map(str::to_owned)
         .unwrap_or_else(|| {
+            let number = key.saturating_add(1);
             if english {
-                format!("Episode {}", episode.key + 1)
+                format!("Episode {number}")
             } else {
-                format!("第 {} 集", episode.key + 1)
+                format!("第 {number} 集")
             }
         })
 }

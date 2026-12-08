@@ -1,6 +1,6 @@
 use std::ffi::{c_char, c_void};
 
-pub const ABI: u32 = 5;
+pub const ABI: u32 = 6;
 pub const PAUSE: u32 = 1;
 pub const PLAY: u32 = 2;
 pub const SEEK: u32 = 3;
@@ -23,8 +23,8 @@ pub struct Info {
     pub duration_ms: u64,
     pub flags: u32,
     pub buffering: u32,
-    pub width: u32,
-    pub height: u32,
+    pub input_width: u32,
+    pub input_height: u32,
 }
 
 impl Default for Info {
@@ -34,8 +34,8 @@ impl Default for Info {
             duration_ms: NO_TIME,
             flags: 0,
             buffering: 0,
-            width: 0,
-            height: 0,
+            input_width: 0,
+            input_height: 0,
         }
     }
 }

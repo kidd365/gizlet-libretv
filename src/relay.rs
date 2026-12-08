@@ -1,4 +1,5 @@
 use crate::api::{self, Error, Session};
+use crate::prefetch::Prefetch;
 use std::collections::{HashMap, VecDeque};
 use std::io::{Cursor, Read};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,12 +15,13 @@ const CUSTOM_PATH: &str = "/c/";
 const MAX_TARGETS: usize = 32_768;
 const RELAY_WORKERS: usize = 8;
 const PEEK_BYTES: usize = 512;
-const HANDHELD_HLS_MAX_LONG_SIDE: u32 = 960;
-const HANDHELD_HLS_MAX_SHORT_SIDE: u32 = 540;
+
+pub(crate) fn fits_handheld(width: u32, height: u32) -> bool {
+    (1..=540).contains(&width.min(height)) && width.max(height) <= 960
+}
 
 pub struct Relay {
-    stop: Arc<AtomicBool>,
-    last_error: Arc<Mutex<Option<String>>>,
+    route: Arc<Route>,
 }
 
 struct TargetStore {
@@ -110,7 +112,9 @@ struct Route {
     mode: Mode,
     http: ureq::Agent,
     handheld_quality: bool,
-    last_error: Arc<Mutex<Option<String>>>,
+    prefetch: Option<Prefetch>,
+    stop: AtomicBool,
+    last_error: Mutex<Option<String>>,
 }
 
 impl Relay {
@@ -148,7 +152,18 @@ impl Relay {
     }
 
     pub fn last_error(&self) -> Option<String> {
-        self.last_error.lock().ok().and_then(|guard| guard.clone())
+        self.route.last_error.lock().ok().and_then(|guard| guard.clone())
+    }
+
+    pub fn prefetch_stats(&self) -> Option<(u32, u32, u32)> {
+        self.route.prefetch.as_ref()?.stats()
+    }
+
+    pub fn stop(&self) {
+        self.route.stop.store(true, Ordering::Relaxed);
+        if let Some(prefetch) = &self.route.prefetch {
+            prefetch.stop();
+        }
     }
 
     fn spawn(
@@ -163,14 +178,18 @@ impl Relay {
         let token: String = token.iter().map(|byte| format!("{byte:02x}")).collect();
         let local = Url::parse(&format!("http://{}/", listener.server_addr()))
             .map_err(|_| Error::Network)?;
-        let last_error = Arc::new(Mutex::new(None));
+        let prefetch = (handheld_quality
+            && matches!(&mode, Mode::Custom { headers, .. } if headers.is_empty()))
+            .then(Prefetch::default);
         let route = Arc::new(Route {
             local,
             prefix: format!("/{token}"),
             mode,
             http: api::stream_agent(),
             handheld_quality,
-            last_error: last_error.clone(),
+            prefetch,
+            stop: AtomicBool::new(false),
+            last_error: Mutex::new(None),
         });
         let (entry_key, entry) = route
             .register_entry(target)
@@ -200,19 +219,14 @@ impl Relay {
                 route.record_error("Manifest parse/rewrite failed");
             }
         }
-        let stop = Arc::new(AtomicBool::new(false));
-        let relay = Self {
-            stop: stop.clone(),
-            last_error,
-        };
+        let relay = Self { route: route.clone() };
         for worker in 0..RELAY_WORKERS {
             let listener = listener.clone();
             let route = route.clone();
-            let stop = stop.clone();
             thread::Builder::new()
                 .name(format!("libretv-hls-{worker}"))
                 .spawn(move || {
-                    while !stop.load(Ordering::Relaxed) {
+                    while !route.stop.load(Ordering::Relaxed) {
                         match listener.recv_timeout(Duration::from_millis(120)) {
                             Ok(Some(request)) => route.serve(request),
                             Ok(None) => {}
@@ -228,7 +242,7 @@ impl Relay {
 
 impl Drop for Relay {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop();
     }
 }
 
@@ -521,6 +535,26 @@ impl Route {
             .find(|header| header.field.equiv("Range"))
             .map(|header| header.value.as_str().to_owned());
 
+        if !is_head && range.is_none() {
+            if let Some(bytes) = self.prefetch.as_ref().and_then(|prefetch| prefetch.segment(&target)) {
+                let size = bytes.len();
+                let _ = request.respond(
+                    Response::new(
+                        StatusCode(200),
+                        vec![Header::from_bytes("Content-Type", "video/mp2t").expect("valid header")],
+                        Cursor::new(bytes),
+                        Some(size),
+                        None,
+                    )
+                    .with_chunked_threshold(usize::MAX),
+                );
+                return;
+            }
+        }
+        if self.stop.load(Ordering::Relaxed) {
+            let _ = request.respond(Response::empty(503));
+            return;
+        }
         let (current, incoming) =
             match self.fetch_custom(&target, headers, range.as_deref(), is_head) {
                 Ok(pair) => pair,
@@ -598,10 +632,14 @@ impl Route {
                 let read_ok = reader.take(remaining).read_to_end(&mut raw).is_ok();
                 let output = if read_ok && raw.len() as u64 <= MANIFEST_LIMIT {
                     String::from_utf8(raw).ok().and_then(|text| {
-                        self.rewrite_for_playback(&text, |value| {
+                        let rewritten = self.rewrite_for_playback(&text, |value| {
                             let resolved = resolve_hls_uri(&current, value)?;
                             self.register_url(&resolved).map(|url| url.to_string())
-                        })
+                        })?;
+                        if let Some(prefetch) = &self.prefetch {
+                            prefetch.install(&text, |value| resolve_hls_uri(&current, value));
+                        }
+                        Some(rewritten)
                     })
                 } else {
                     None
@@ -961,10 +999,7 @@ fn hls_variant_attributes(line: &str) -> Option<&str> {
 }
 
 fn handheld_hls_resolution(attributes: &str) -> bool {
-    hls_resolution(attributes).is_some_and(|(width, height)| {
-        width.max(height) <= HANDHELD_HLS_MAX_LONG_SIDE
-            && width.min(height) <= HANDHELD_HLS_MAX_SHORT_SIDE
-    })
+    hls_resolution(attributes).is_some_and(|(width, height)| fits_handheld(width, height))
 }
 
 fn handheld_hls_variants(text: &str) -> Option<String> {

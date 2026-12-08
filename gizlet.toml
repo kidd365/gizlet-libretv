@@ -23,8 +23,8 @@ zh-CN = "掌帧"
 en = "PalmReel"
 
 [descriptions]
-zh-CN = "在掌机首页按大类和子类浏览已保存的点播源，支持热门榜单、手机扫码测源、百度网盘、夸克网盘与自建 LibreTV 播放。"
-en = "Browse saved VOD sources by category and subcategory, find hot picks, test sources with your phone, and play from Baidu, Quark, or your own LibreTV server."
+zh-CN = "在掌机首页浏览已保存的点播源，收藏影片和单集，支持手机扫码测源、百度网盘、夸克网盘与自建 LibreTV 播放。"
+en = "Browse saved VOD sources on your handheld, save titles or episodes to Favorites, and play from Baidu, Quark, or your own LibreTV server."
 
 [about]
 en = "store/about.en.md"
@@ -47,8 +47,8 @@ actions = { zh-CN = "返回上一级、回到发现页或删字（不退出应�
 
 [[controls]]
 button = "x"
-action = "Search catalog/drive, or cycle stream quality"
-actions = { zh-CN = "搜片 / 盘内搜索；播放网盘视频时切换画质" }
+action = "Search, toggle saved episodes, remove favorites or cycle cloud quality"
+actions = { zh-CN = "搜片、收藏或移除单集，或在网盘播放时切换画质" }
 
 [[controls]]
 button = "y"

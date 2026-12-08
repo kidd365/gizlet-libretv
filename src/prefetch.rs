@@ -1,0 +1,334 @@
+use crate::api;
+use std::collections::HashMap;
+use std::io::Read;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+use url::Url;
+
+const WORKERS: usize = 4;
+const WINDOW: usize = 8;
+const SEGMENT_LIMIT: u64 = 1280 * 1024;
+const FETCH_TIMEOUT: Duration = Duration::from_secs(12);
+const WAIT_TIMEOUT: Duration = Duration::from_secs(15);
+
+#[derive(Default)]
+pub(crate) struct Prefetch {
+    shared: Arc<Shared>,
+}
+
+#[derive(Default)]
+struct Shared {
+    state: Mutex<State>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct State {
+    stopped: bool,
+    workers: usize,
+    playlist: Option<Playlist>,
+    generation: u64,
+    current: Option<usize>,
+    entries: HashMap<usize, Segment>,
+    served: u32,
+    ready_hits: u32,
+    misses: u32,
+}
+
+struct Playlist {
+    segments: Vec<Url>,
+    indices: HashMap<Url, usize>,
+}
+
+enum Segment {
+    Downloading,
+    Ready(Arc<[u8]>),
+    Unavailable,
+}
+
+struct Job {
+    generation: u64,
+    index: usize,
+    url: Url,
+}
+
+impl Prefetch {
+    pub(crate) fn install(&self, text: &str, resolve: impl Fn(&str) -> Option<Url>) {
+        let Some(playlist) = Playlist::parse(text, resolve) else {
+            return;
+        };
+        let Ok(mut state) = self.shared.state.lock() else {
+            return;
+        };
+        if state.stopped
+            || state
+                .playlist
+                .as_ref()
+                .is_some_and(|previous| previous.segments == playlist.segments)
+        {
+            return;
+        }
+        state.playlist = Some(playlist);
+        state.generation += 1;
+        state.current = None;
+        state.entries.clear();
+        if state.workers == 0 {
+            let http = api::redirect_agent(FETCH_TIMEOUT, 5);
+            for index in 0..WORKERS {
+                let shared = self.shared.clone();
+                let http = http.clone();
+                if thread::Builder::new()
+                    .name(format!("palmreel-prefetch-{index}"))
+                    .spawn(move || worker(&shared, &http))
+                    .is_ok()
+                {
+                    state.workers += 1;
+                }
+            }
+        }
+        self.shared.changed.notify_all();
+    }
+
+    pub(crate) fn segment(&self, url: &Url) -> Option<Arc<[u8]>> {
+        let mut state = self.shared.state.lock().ok()?;
+        if state.stopped || state.workers == 0 {
+            return None;
+        }
+        let index = *state.playlist.as_ref()?.indices.get(url)?;
+        let jumped = state
+            .current
+            .is_some_and(|current| index < current || index >= current + WINDOW);
+        if jumped {
+            state.generation += 1;
+            state.entries.clear();
+            state.entries.insert(index, Segment::Unavailable);
+        }
+        state.current = Some(index);
+        state.entries.retain(|entry, _| *entry >= index && *entry < index + WINDOW);
+        self.shared.changed.notify_all();
+        let generation = state.generation;
+        let deadline = Instant::now() + WAIT_TIMEOUT;
+        let already_ready = matches!(state.entries.get(&index), Some(Segment::Ready(_)));
+        while !state.stopped && state.generation == generation {
+            match state.entries.get(&index) {
+                Some(Segment::Ready(bytes)) => {
+                    let bytes = bytes.clone();
+                    state.served = state.served.saturating_add(1);
+                    if already_ready {
+                        state.ready_hits = state.ready_hits.saturating_add(1);
+                    }
+                    return Some(bytes);
+                }
+                Some(Segment::Unavailable) => break,
+                _ => {}
+            }
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            let (next, _) = self.shared.changed.wait_timeout(state, remaining).ok()?;
+            state = next;
+        }
+        state.misses = state.misses.saturating_add(1);
+        None
+    }
+
+    pub(crate) fn stats(&self) -> Option<(u32, u32, u32)> {
+        let state = self.shared.state.lock().ok()?;
+        state.playlist.as_ref()?;
+        Some((state.served, state.ready_hits, state.misses))
+    }
+
+    pub(crate) fn stop(&self) {
+        if let Ok(mut state) = self.shared.state.lock() {
+            state.stopped = true;
+            state.playlist = None;
+            state.entries.clear();
+            self.shared.changed.notify_all();
+        }
+    }
+}
+
+impl Drop for Prefetch {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+impl Playlist {
+    fn parse(text: &str, resolve: impl Fn(&str) -> Option<Url>) -> Option<Self> {
+        if !text.trim_start_matches('\u{feff}').trim_start().starts_with("#EXTM3U") {
+            return None;
+        }
+        let mut ended = false;
+        let mut expect_segment = false;
+        let mut segments = Vec::new();
+        let mut indices = HashMap::new();
+        for line in text.lines().map(str::trim) {
+            let tag = line.split(':').next()?;
+            match tag {
+                "#EXTINF" => expect_segment = true,
+                "#EXT-X-ENDLIST" => ended = true,
+                "#EXT-X-STREAM-INF" | "#EXT-X-BYTERANGE" | "#EXT-X-KEY" | "#EXT-X-MAP"
+                | "#EXT-X-GAP" | "#EXT-X-PART" => return None,
+                _ if !line.is_empty() && !line.starts_with('#') => {
+                    if !expect_segment || segments.len() >= 16_384 {
+                        return None;
+                    }
+                    expect_segment = false;
+                    let url = resolve(line)?;
+                    if indices.insert(url.clone(), segments.len()).is_some() {
+                        return None;
+                    }
+                    segments.push(url);
+                }
+                _ => {}
+            }
+        }
+        (ended && !expect_segment && segments.len() > 1).then_some(Self { segments, indices })
+    }
+}
+
+impl State {
+    fn next_job(&mut self) -> Option<Job> {
+        let current = self.current?;
+        let playlist = self.playlist.as_ref()?;
+        let last = (current + WINDOW).min(playlist.segments.len());
+        let index = (current..last).find(|index| !self.entries.contains_key(index))?;
+        self.entries.insert(index, Segment::Downloading);
+        Some(Job {
+            generation: self.generation,
+            index,
+            url: playlist.segments[index].clone(),
+        })
+    }
+}
+
+fn worker(shared: &Shared, http: &ureq::Agent) {
+    while let Ok(mut state) = shared.state.lock() {
+        let job = loop {
+            if state.stopped {
+                return;
+            }
+            if let Some(job) = state.next_job() {
+                break job;
+            }
+            let Ok(next) = shared.changed.wait(state) else {
+                return;
+            };
+            state = next;
+        };
+        drop(state);
+        let result = fetch(http, &job.url)
+            .map(Segment::Ready)
+            .unwrap_or(Segment::Unavailable);
+        if let Ok(mut state) = shared.state.lock() {
+            if !state.stopped && state.generation == job.generation {
+                if let Some(entry) = state.entries.get_mut(&job.index) {
+                    *entry = result;
+                }
+            }
+            shared.changed.notify_all();
+        }
+    }
+}
+
+fn fetch(http: &ureq::Agent, url: &Url) -> Option<Arc<[u8]>> {
+    let response = http
+        .get(url.as_str())
+        .header("Accept-Encoding", "identity")
+        .call()
+        .ok()?;
+    if response.status().as_u16() != 200 {
+        return None;
+    }
+    let length = response
+        .headers()
+        .get("content-length")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|length| length.parse::<u64>().ok());
+    if length.is_some_and(|length| length > SEGMENT_LIMIT) {
+        return None;
+    }
+    let mut body = response.into_body().into_reader();
+    let mut prefix = [0; 188 * 3];
+    body.read_exact(&mut prefix).ok()?;
+    if prefix.chunks_exact(188).any(|packet| packet[0] != 0x47) {
+        return None;
+    }
+    let mut data = Vec::with_capacity(length.unwrap_or(128 * 1024) as usize);
+    data.extend_from_slice(&prefix);
+    body.take(SEGMENT_LIMIT + 1 - prefix.len() as u64)
+        .read_to_end(&mut data)
+        .ok()?;
+    if data.len() as u64 > SEGMENT_LIMIT
+        || length.is_some_and(|length| data.len() as u64 != length)
+        || data.len() % 188 != 0
+    {
+        return None;
+    }
+    Some(Arc::from(data))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+    use tiny_http::{Response, Server};
+
+    #[test]
+    fn prefetch_overlaps_downloads_and_discards_stale_work_after_a_seek() {
+        let upstream = Server::http("127.0.0.1:0").unwrap();
+        let base = Url::parse(&format!("http://{}/", upstream.server_addr())).unwrap();
+        let manifest = format!(
+            "#EXTM3U\n{}#EXT-X-ENDLIST\n",
+            (0..20)
+                .map(|index| format!("#EXTINF:2,\n{index}.ts\n"))
+                .collect::<String>()
+        );
+        let cache = Prefetch::default();
+        cache.install(&manifest, |path| base.join(path).ok());
+        let (results, completed) = mpsc::channel();
+        thread::scope(|scope| {
+            let first = base.join("0.ts").unwrap();
+            let cache_ref = &cache;
+            scope.spawn(move || results.send(cache_ref.segment(&first)).unwrap());
+            let mut requests = (0..WORKERS)
+                .map(|_| upstream.recv_timeout(Duration::from_secs(3)).unwrap().unwrap())
+                .collect::<Vec<_>>();
+            requests.sort_by(|left, right| left.url().cmp(right.url()));
+            for (index, request) in requests.into_iter().enumerate() {
+                assert_eq!(request.url(), format!("/{index}.ts"));
+                let mut data = vec![index as u8; 188 * 3];
+                for packet in data.chunks_exact_mut(188) {
+                    packet[0] = 0x47;
+                }
+                request.respond(Response::from_data(data)).unwrap();
+            }
+            let first = completed.recv_timeout(Duration::from_secs(3)).unwrap().unwrap();
+            assert_eq!(first[1], 0);
+        });
+        let second = cache.segment(&base.join("1.ts").unwrap()).unwrap();
+        assert_eq!(second[1], 1);
+        assert!(cache.segment(&base.join("16.ts").unwrap()).is_none());
+        assert_eq!(cache.stats().map(|stats| (stats.0, stats.2)), Some((2, 1)));
+        cache.stop();
+        assert!(cache.segment(&base.join("17.ts").unwrap()).is_none());
+    }
+
+    #[test]
+    fn live_encrypted_and_byte_range_manifests_keep_the_original_download_path() {
+        let base = Url::parse("https://example.test/playlist").unwrap();
+        let media = "#EXTINF:2,\none.ts\n#EXTINF:2,\ntwo.ts\n";
+        for tag in [
+            "#EXT-X-KEY:METHOD=AES-128,URI=\"key\"\n",
+            "#EXT-X-MAP:URI=\"init.mp4\"\n",
+            "#EXT-X-BYTERANGE:512@0\n",
+        ] {
+            let manifest = format!("#EXTM3U\n{tag}{media}#EXT-X-ENDLIST\n");
+            assert!(Playlist::parse(&manifest, |path| base.join(path).ok()).is_none());
+        }
+        let live = format!("#EXTM3U\n{media}");
+        assert!(Playlist::parse(&live, |path| base.join(path).ok()).is_none());
+    }
+}

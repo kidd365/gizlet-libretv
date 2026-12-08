@@ -1,6 +1,6 @@
 use crate::api::{self, Session};
 use crate::media_abi::{self as abi, Frame, Info};
-use crate::relay::Relay;
+use crate::relay::{fits_handheld, Relay};
 use libloading::Library;
 use rayui::ffi;
 use std::ffi::{c_char, c_void, CStr, CString};
@@ -18,6 +18,7 @@ const MAX_AUDIO_RETRIES: u8 = 2;
 const AUDIO_RETRY_DELAYS_MS: [u64; 2] = [300, 700];
 const CLOSE_WAIT_CAP: Duration = Duration::from_secs(6);
 const DIAG_LOG_MAX_LINES: usize = 40;
+const DECODE_RATE_WINDOW: Duration = Duration::from_secs(6);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
@@ -95,6 +96,30 @@ fn can_retry_software(
     }
     (!decoder_ready || (smooth_vod && used_hw))
         && should_fallback_software(error, info.flags, detail)
+}
+
+#[derive(Default)]
+struct DecodeRate {
+    sample: Option<(Instant, u64, u64)>,
+}
+
+impl DecodeRate {
+    fn stalled(&mut self, now: Instant, position_ms: u64, delivered: u64, period_ns: u64) -> bool {
+        let (started, initial_position, initial_frames) =
+            *self.sample.get_or_insert((now, position_ms, delivered));
+        let elapsed = now.duration_since(started);
+        if elapsed < DECODE_RATE_WINDOW {
+            return false;
+        }
+        self.sample = Some((now, position_ms, delivered));
+        let motion = position_ms.saturating_sub(initial_position);
+        if motion < 3_000 || period_ns == 0 {
+            return false;
+        }
+        let elapsed_ms = elapsed.as_millis() as u64;
+        let expected = motion.min(elapsed_ms).saturating_mul(1_000_000) / period_ns;
+        expected >= 24 && delivered.saturating_sub(initial_frames).saturating_mul(2) < expected
+    }
 }
 
 struct PipelineGate {
@@ -514,6 +539,9 @@ impl Native {
 
 impl Drop for Native {
     fn drop(&mut self) {
+        if let Some(relay) = self.relay.as_ref() {
+            relay.stop();
+        }
         unsafe { (self.media.close)(self.handle.as_ptr()) };
         drop(self.relay.take());
         #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -695,6 +723,7 @@ pub struct Playback {
     last_position: Option<u64>,
     last_motion: Instant,
     decoder_ready: bool,
+    decode_rate: DecodeRate,
     rebuffer_count: u32,
     software_decode: bool,
     sw_fallback_used: bool,
@@ -733,6 +762,7 @@ impl Playback {
             last_position: None,
             last_motion: now,
             decoder_ready: false,
+            decode_rate: DecodeRate::default(),
             rebuffer_count: 0,
             software_decode: force_sw,
             sw_fallback_used: force_sw,
@@ -885,10 +915,12 @@ impl Playback {
                         self.software_decode
                     ));
                     diag_log(&format!(
-                        "ready decoder={} hw={} sw_mode={} size={}x{} first_frame_ms={}",
+                        "ready decoder={} hw={} sw_mode={} input={}x{} size={}x{} first_frame_ms={}",
                         if decoder.is_empty() { "-" } else { &decoder },
                         self.info.flags & abi::HW_DECODER != 0,
                         self.software_decode,
+                        self.info.input_width,
+                        self.info.input_height,
                         self.surface.texture.map_or(0, |texture| texture.width),
                         self.surface.texture.map_or(0, |texture| texture.height),
                         first_ms
@@ -908,6 +940,7 @@ impl Playback {
                 }
             }
         }
+        self.check_handheld_decode_rate();
         if let Some((target, started)) = self.seeking {
             if drew_frame
                 && self
@@ -979,6 +1012,37 @@ impl Playback {
         drew_frame || previous != (self.info, self.error, self.seek_failed)
     }
 
+    fn check_handheld_decode_rate(&mut self) {
+        let required = abi::HW_DECODER | abi::SEEKABLE;
+        let period = self.surface.frames.period;
+        if !self.request.smooth_vod
+            || self.sw_fallback_used
+            || self.info.flags & required != required
+            || !fits_handheld(self.info.input_width, self.info.input_height)
+            || self.info.buffering < 100
+            || self.info.position_ms == abi::NO_TIME
+            || !self.decoder_ready
+            || self.paused
+            || !self.can_persist()
+            || self.error.is_some()
+            || self.ended()
+            || self.retry_at.is_some()
+            || period == 0
+            || self.duration().is_some_and(|end| end.saturating_sub(self.info.position_ms) < 1_000)
+        {
+            self.decode_rate.sample = None;
+            return;
+        }
+        if self.decode_rate.stalled(
+            Instant::now(),
+            self.info.position_ms,
+            self.surface.frames.uploaded,
+            period,
+        ) {
+            self.try_recover(Error::Format, Some("Too few video frames despite a full buffer"));
+        }
+    }
+
     pub fn toggle(&mut self) {
         if self.error.is_some() || self.ended() {
             return;
@@ -990,6 +1054,7 @@ impl Playback {
             .is_none_or(|native| native.control(command, 0))
         {
             self.paused = !self.paused;
+            self.decode_rate.sample = None;
             self.hold.update(!self.paused);
             self.last_motion = Instant::now();
         }
@@ -1015,6 +1080,7 @@ impl Playback {
         if !self.seek_failed {
             self.seeking = Some((target, Instant::now()));
             self.surface.frames.last_pts = None;
+            self.decode_rate.sample = None;
         }
         self.last_motion = Instant::now();
     }
@@ -1073,6 +1139,11 @@ impl Playback {
 impl Drop for Playback {
     fn drop(&mut self) {
         self.hold.update(false);
+        let prefetch = self
+            .native
+            .as_ref()
+            .and_then(|native| native.relay.as_ref())
+            .and_then(Relay::prefetch_stats);
         self.close_async();
         trace(format_args!(
             "uploaded-frames={} missing-pts-frames={} pts-discontinuities={}",
@@ -1089,6 +1160,9 @@ impl Drop for Playback {
             self.software_decode,
             self.info.flags & abi::HW_DECODER != 0,
         ));
+        if let Some((served, ready, missed)) = prefetch {
+            diag_log(&format!("prefetch served={served} ready={ready} fallback={missed}"));
+        }
     }
 }
 
@@ -1211,8 +1285,8 @@ pub fn smoke(request: Request) -> Result<(), Error> {
                 if let Some((position, seek_ms, first_after_seek)) = seek_frame {
                     if stats.frames >= first_after_seek + 5 {
                         println!(
-                            "{}x{}, first_frame_ms={first_frame_ms}, frames={}, seek_position_ms={position}, seek_elapsed_ms={seek_ms}",
-                            stats.width, stats.height, stats.frames
+                            "{}x{}, first_frame_ms={first_frame_ms}, frames={}, seek_position_ms={position}, seek_elapsed_ms={seek_ms}, input={}x{}",
+                            stats.width, stats.height, stats.frames, info.input_width, info.input_height
                         );
                         return Ok(());
                     }
@@ -1237,8 +1311,8 @@ pub fn smoke(request: Request) -> Result<(), Error> {
 mod tests {
     use super::{
         append_diag_line, can_retry_software, classify_with_relay, parse_error_report,
-        sanitize_diag_text, sanitize_url_for_log, should_fallback_software, Error, FrameMetrics,
-        PipelineGate,
+        sanitize_diag_text, sanitize_url_for_log, should_fallback_software, DecodeRate, Error,
+        FrameMetrics, PipelineGate, DECODE_RATE_WINDOW,
     };
     use crate::media_abi as abi;
     use std::sync::{
@@ -1350,6 +1424,20 @@ mod tests {
             false,
             true,
         ));
+    }
+
+    #[test]
+    fn detects_slow_video_only_while_the_media_clock_advances() {
+        let start = Instant::now();
+        let period = 40_000_000;
+        for (position, frames, stalled) in [(6_000, 150, false), (6_000, 9, true), (100, 0, false)] {
+            let mut rate = DecodeRate::default();
+            assert!(!rate.stalled(start, 0, 0, period));
+            assert_eq!(
+                rate.stalled(start + DECODE_RATE_WINDOW, position, frames, period),
+                stalled
+            );
+        }
     }
 
     #[test]

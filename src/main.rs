@@ -6,6 +6,7 @@ mod input;
 mod media_abi;
 mod playback;
 mod posters;
+mod prefetch;
 mod qr;
 mod relay;
 mod store;
@@ -20,7 +21,9 @@ use crate::companion::{Companion, ConfigUpdate};
 use crate::input::{CategoryTriggers, Dictionary, Editor, Purpose};
 use crate::playback::{Playback, Request};
 use crate::posters::{CoverJob, Posters};
-use crate::store::{CloudWatch, Library, Store, Watch, HOME_SOURCE_HOT};
+use crate::store::{
+    CloudWatch, Favorite, FavoriteSource, Library, SavedEpisode, Store, Watch, FAVORITES_LIMIT,
+};
 use rayui::prelude::{Cx, KeyboardEvent, KeyboardMsg};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
@@ -285,10 +288,11 @@ fn install_exit() {
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Tab {
     Discover = 0,
-    Baidu = 1,
-    Quark = 2,
-    Recent = 3,
-    Settings = 4,
+    Favorites = 1,
+    Baidu = 2,
+    Quark = 3,
+    Recent = 4,
+    Settings = 5,
 }
 
 impl Tab {
@@ -299,9 +303,10 @@ impl Tab {
     pub(crate) fn from_index(index: usize) -> Self {
         match index {
             0 => Tab::Discover,
-            1 => Tab::Baidu,
-            2 => Tab::Quark,
-            3 => Tab::Recent,
+            1 => Tab::Favorites,
+            2 => Tab::Baidu,
+            3 => Tab::Quark,
+            4 => Tab::Recent,
             _ => Tab::Settings,
         }
     }
@@ -467,12 +472,22 @@ pub(crate) struct CompanionState {
 }
 
 #[derive(Clone)]
+enum ResumeEpisode {
+    Recent { key: usize, position_ms: u64 },
+    Favorite(SavedEpisode),
+}
+
+#[derive(Clone)]
 enum MediaIntent {
     Connect,
     LoadManifest,
     TestCustomSources,
     Search(String),
-    Details(Film, Option<(usize, u64)>),
+    Details {
+        film: Film,
+        resume: Option<ResumeEpisode>,
+        favorite_source: Option<FavoriteSource>,
+    },
 }
 
 enum MediaData {
@@ -489,6 +504,7 @@ enum MediaData {
     Details {
         detail: Detail,
         sources: Option<Vec<Source>>,
+        origin: FavoriteSource,
     },
 }
 
@@ -554,6 +570,7 @@ pub(crate) enum Notice {
     BadUrl,
     ProxyWithoutSession,
     EpisodeMissing,
+    FavoriteServerChanged,
     AllSourcesFailed,
     SignedOut,
     NoMediaSource,
@@ -666,6 +683,7 @@ struct Startup {
 pub(crate) struct App {
     store: Store,
     pub(crate) library: Library,
+    pub(crate) favorites: Vec<Favorite>,
     pub(crate) cloud_accounts: Accounts,
     pub(crate) route: Route,
     pub(crate) tab: Tab,
@@ -729,6 +747,7 @@ pub(crate) struct App {
     pub(crate) failures: usize,
     pub(crate) film: Option<Film>,
     pub(crate) detail: Option<Detail>,
+    detail_source: Option<FavoriteSource>,
     pub(crate) episode_page: usize,
     // Covers, Playback, Status
     pub(crate) posters: Posters,
@@ -783,6 +802,9 @@ pub(crate) enum Msg {
     Film(usize),
     ResultPage(i8),
     EpisodePage(i8),
+    ToggleFavorite(Option<usize>),
+    OpenFavorite(usize),
+    RemoveFavorite(usize),
     ContinueFilm(usize),
     ContinueCloud(usize),
     Play(usize),
@@ -800,9 +822,16 @@ impl App {
     fn new(start: Option<Instant>) -> Self {
         let store = Store::discover();
         let read_start = Instant::now();
-        let (library, notice) = match store.load() {
+        let (library, mut notice) = match store.load() {
             Ok(library) => (library, None),
             Err(_) => (Library::default(), Some((Notice::Save, None))),
+        };
+        let favorites = match store.favorites() {
+            Ok(favorites) => favorites,
+            Err(_) => {
+                notice = Some((Notice::Save, None));
+                Vec::new()
+            }
         };
         let session = api::server_url(&library.server)
             .ok()
@@ -820,6 +849,7 @@ impl App {
         let mut app = Self {
             store,
             library,
+            favorites,
             cloud_accounts,
             route: Route::Home,
             tab: Tab::Discover,
@@ -876,6 +906,7 @@ impl App {
             failures: 0,
             film: None,
             detail: None,
+            detail_source: None,
             episode_page: 0,
             posters,
             active: None,
@@ -891,7 +922,7 @@ impl App {
             app.load_vod_home(false);
         } else {
             app.enqueue_discover_covers(Category::MovieWeekly);
-            if !loading_manifest || app.library.home_source_key.as_deref() == Some(HOME_SOURCE_HOT) {
+            if !loading_manifest {
                 app.load_discover(Category::MovieWeekly);
             }
         }
@@ -915,19 +946,13 @@ impl App {
     }
 
     pub(crate) fn active_home_source(&self) -> Option<Source> {
-        if self.library.home_source_key.as_deref() == Some(HOME_SOURCE_HOT) {
-            return None;
-        }
         let sources = self.direct_home_sources();
-        if sources.is_empty() {
-            return None;
-        }
-        if let Some(selected_key) = self.library.home_source_key.as_deref() {
-            if let Some(matched) = sources.iter().find(|source| source.key == selected_key) {
-                return Some(matched.clone());
-            }
-        }
-        sources.into_iter().next()
+        let selected = self.library.home_source_key.as_deref();
+        let index = sources
+            .iter()
+            .position(|source| Some(source.key.as_str()) == selected)
+            .unwrap_or(0);
+        sources.into_iter().nth(index)
     }
 
     pub(crate) fn is_vod_home_active(&self) -> bool {
@@ -1198,20 +1223,14 @@ impl App {
 
     fn select_home_source(&mut self, key: String) {
         self.home_source_picker_open = false;
-        let selected = if key == HOME_SOURCE_HOT {
-            None
-        } else if let Some(source) = self
+        let Some(selected) = self
             .direct_home_sources()
             .into_iter()
             .find(|source| source.key == key)
-        {
-            Some(source)
-        } else {
+        else {
             return;
         };
-        let current = self.active_home_source();
-        let changed = current.as_ref().map(|source| &source.key)
-            != selected.as_ref().map(|source| &source.key);
+        let changed = self.active_home_source().is_none_or(|source| source.key != key);
         if self.library.home_source_key.as_deref() != Some(key.as_str()) {
             self.library.home_source_key = Some(key);
             self.save();
@@ -1220,41 +1239,28 @@ impl App {
             return;
         }
         self.reset_vod_home_state(false);
-        if let Some(Source {
+        let Source {
             key: source_key,
             name: source_name,
             ..
-        }) = selected
+        } = selected;
+        self.show_toast(if self.english {
+            format!("Source: {source_name}")
+        } else {
+            format!("已切换片源：{source_name}")
+        });
+        if let Some(items) = self
+            .vod_pages
+            .get(&(source_key.clone(), None, 1))
+            .map(|page| page.items.clone())
         {
-            self.show_toast(if self.english {
-                format!("Source: {source_name}")
-            } else {
-                format!("已切换片源：{source_name}")
-            });
-            if let Some(items) = self
-                .vod_pages
-                .get(&(source_key.clone(), None, 1))
-                .map(|page| page.items.clone())
-            {
-                self.enqueue_vod_covers(&items);
-                if self
-                    .vod_categories
-                    .get(&source_key)
-                    .is_none_or(Vec::is_empty)
-                {
-                    self.load_vod_home(true);
-                }
-            } else {
-                self.restore_cached_vod_home(&source_key);
-                self.load_vod_home(false);
+            self.enqueue_vod_covers(&items);
+            if self.vod_categories.get(&source_key).is_none_or(Vec::is_empty) {
+                self.load_vod_home(true);
             }
         } else {
-            self.show_toast(if self.english {
-                "Switched to Hot Picks".to_owned()
-            } else {
-                "已切换到：热门榜单".to_owned()
-            });
-            self.ensure_hot_discover_loaded();
+            self.restore_cached_vod_home(&source_key);
+            self.load_vod_home(false);
         }
     }
 
@@ -1357,13 +1363,16 @@ impl App {
             self.route = Route::Details;
             self.film = Some(card.film);
             self.detail = Some(detail);
+            self.detail_source = self
+                .active_home_source()
+                .map(|source| FavoriteSource::Direct(source.url));
             self.episode_page = 0;
             self.notice = None;
             self.retry = None;
             self.media_task = None;
             self.media_task_busy = false;
         } else {
-            self.look_up(card.film, None);
+            self.open_details(card.film, None, None);
         }
     }
 
@@ -1396,6 +1405,95 @@ impl App {
     pub(crate) fn recent_films(&self) -> Vec<&Watch> {
         let key = self.active_server_key();
         self.library.recent_for(&key)
+    }
+
+    fn favorite_index(&self, episode: Option<&Episode>) -> Option<usize> {
+        let source = self.detail_source.as_ref()?;
+        let film = self.film.as_ref()?;
+        self.favorites.iter().position(|favorite| {
+            favorite.matches_title(source, film)
+                && match (&favorite.episode, episode, &self.detail) {
+                    (None, None, _) => true,
+                    (Some(saved), Some(episode), Some(detail)) => saved
+                        .resolve(&detail.episodes)
+                        .is_some_and(|matched| matched.key == episode.key),
+                    _ => false,
+                }
+        })
+    }
+
+    pub(crate) fn is_favorite(&self, episode: Option<&Episode>) -> bool {
+        self.favorite_index(episode).is_some()
+    }
+
+    fn toggle_favorite(&mut self, key: Option<usize>) {
+        let Some(source) = self.detail_source.as_ref() else {
+            return;
+        };
+        let Some(film) = self.film.as_ref() else {
+            return;
+        };
+        let episode = match key {
+            Some(key) => match self.episode(key) {
+                Some(episode) => Some(episode),
+                None => return,
+            },
+            None => None,
+        };
+        if let Some(index) = self.favorite_index(episode) {
+            self.remove_favorite(index);
+            return;
+        }
+        if self.favorites.len() >= FAVORITES_LIMIT {
+            self.show_toast(if self.english {
+                "Favorites list is full"
+            } else {
+                "收藏夹已满"
+            });
+            return;
+        }
+        self.favorites.insert(0, Favorite {
+            source: source.clone(),
+            film: film.clone(),
+            episode: episode.map(|episode| SavedEpisode {
+                key: episode.key,
+                title: episode.title.clone(),
+            }),
+        });
+        if self.store.save_favorites(&self.favorites).is_ok() {
+            self.show_toast(if self.english { "Added to Favorites" } else { "已加入收藏夹" });
+        } else {
+            self.favorites.remove(0);
+            self.notice = Some((Notice::Save, None));
+        }
+    }
+
+    fn remove_favorite(&mut self, index: usize) {
+        if index >= self.favorites.len() {
+            return;
+        }
+        let favorite = self.favorites.remove(index);
+        if self.store.save_favorites(&self.favorites).is_ok() {
+            self.show_toast(if self.english { "Removed from Favorites" } else { "已取消收藏" });
+        } else {
+            self.favorites.insert(index, favorite);
+            self.notice = Some((Notice::Save, None));
+        }
+    }
+
+    fn open_favorite(&mut self, index: usize) {
+        let Some(favorite) = self.favorites.get(index).cloned() else {
+            return;
+        };
+        if matches!(&favorite.source, FavoriteSource::LibreTv(server) if server != &self.library.server) {
+            self.notice = Some((Notice::FavoriteServerChanged, None));
+            return;
+        }
+        self.open_details(
+            favorite.film,
+            favorite.episode.map(ResumeEpisode::Favorite),
+            Some(favorite.source),
+        );
     }
 
     fn save(&mut self) -> bool {
@@ -2146,9 +2244,7 @@ impl App {
                     .library
                     .home_source_key
                     .as_deref()
-                    .is_some_and(|key| {
-                        key == HOME_SOURCE_HOT || merged.iter().any(|source| source.key == key)
-                    });
+                    .is_some_and(|key| merged.iter().any(|source| source.key == key));
                 if !keep_existing {
                     self.library.home_source_key = None;
                 }
@@ -2341,11 +2437,11 @@ impl App {
                 }
                 self.enqueue_result_posters();
             }
-            Ok(MediaData::Details { detail, sources }) => {
+            Ok(MediaData::Details { detail, sources, origin }) => {
                 if let Some(sources) = sources {
                     self.direct_sources = sources;
                 }
-                if let MediaIntent::Details(film, resume) = intent {
+                if let MediaIntent::Details { film, resume, .. } = intent {
                     if let Some(url) = film.poster.as_deref() {
                         self.posters.request(CoverJob {
                             url: url.to_owned(),
@@ -2356,12 +2452,9 @@ impl App {
                     }
                     self.film = Some(film);
                     self.detail = Some(detail);
-                    if let Some((key, position)) = resume {
-                        if self.episode(key).is_some() {
-                            self.play_episode(key, position);
-                        } else {
-                            self.notice = Some((Notice::EpisodeMissing, None));
-                        }
+                    self.detail_source = Some(origin);
+                    if let Some(resume) = resume {
+                        self.resume_episode(resume);
                     }
                 }
             }
@@ -2474,7 +2567,7 @@ impl App {
                                     self.tab = Tab::Settings;
                                 }
                                 MediaIntent::Search(_) => self.route = Route::Results,
-                                MediaIntent::Details(_, _) => self.route = Route::Details,
+                                MediaIntent::Details { .. } => self.route = Route::Details,
                                 MediaIntent::LoadManifest | MediaIntent::TestCustomSources => {}
                             }
                             self.start_media(intent, None);
@@ -2570,7 +2663,12 @@ impl App {
         true
     }
 
-    fn look_up(&mut self, film: Film, resume: Option<(usize, u64)>) {
+    fn open_details(
+        &mut self,
+        film: Film,
+        resume: Option<ResumeEpisode>,
+        favorite_source: Option<FavoriteSource>,
+    ) {
         self.detail_origin = self.route;
         self.route = Route::Details;
         if let Some(url) = film.poster.as_deref() {
@@ -2583,8 +2681,27 @@ impl App {
         }
         self.film = Some(film.clone());
         self.detail = None;
+        self.detail_source = None;
         self.episode_page = 0;
-        self.start_media(MediaIntent::Details(film, resume), None);
+        self.start_media(MediaIntent::Details { film, resume, favorite_source }, None);
+    }
+
+    fn resume_episode(&mut self, resume: ResumeEpisode) {
+        let Some(detail) = self.detail.as_ref() else {
+            return;
+        };
+        let (key, position_ms) = match resume {
+            ResumeEpisode::Recent { key, position_ms } => (Some(key), position_ms),
+            ResumeEpisode::Favorite(saved) => {
+                (saved.resolve(&detail.episodes).map(|episode| episode.key), 0)
+            }
+        };
+        if let Some(index) = detail.episodes.iter().position(|episode| Some(episode.key) == key) {
+            self.episode_page = index / ui::EPISODE_ROWS;
+            self.play_episode(detail.episodes[index].key, position_ms);
+        } else {
+            self.notice = Some((Notice::EpisodeMissing, None));
+        }
     }
 
     fn episode(&self, key: usize) -> Option<&Episode> {
@@ -2604,7 +2721,9 @@ impl App {
             return;
         };
         let url = episode.url.clone();
-        let proxy = if self.library.proxy && !self.library.server.is_empty() {
+        let proxy = if self.library.proxy
+            && matches!(&self.detail_source, Some(FavoriteSource::LibreTv(_)))
+        {
             let Ok(server) = api::server_url(&self.library.server) else {
                 self.set_error(api::Error::InvalidServer);
                 return;
@@ -2987,13 +3106,14 @@ impl rayui::App for App {
                     }
                     Tab::Baidu => self.ensure_cloud_loaded(Provider::Baidu),
                     Tab::Quark => self.ensure_cloud_loaded(Provider::Quark),
-                    Tab::Recent | Tab::Settings => {}
+                    Tab::Favorites | Tab::Recent | Tab::Settings => {}
                 }
             }
             Msg::SelectCategory(category) => self.select_hot_category(category),
             Msg::OpenHomeSources => {
-                self.home_source_picker_open =
-                    self.route == Route::Home && self.tab == Tab::Discover;
+                self.home_source_picker_open = self.route == Route::Home
+                    && self.tab == Tab::Discover
+                    && self.active_home_source().is_some();
             }
             Msg::CloseHomeSources => self.home_source_picker_open = false,
             Msg::SelectHomeSource(key) => self.select_home_source(key),
@@ -3288,7 +3408,7 @@ impl rayui::App for App {
             }
             Msg::Film(index) => {
                 if let Some(film) = self.results.get(index).cloned() {
-                    self.look_up(film, None);
+                    self.open_details(film, None, None);
                 }
             }
             Msg::ResultPage(delta) => {
@@ -3305,10 +3425,17 @@ impl rayui::App for App {
                     self.episode_page = change_page(self.episode_page, delta, pages);
                 }
             }
+            Msg::ToggleFavorite(key) => self.toggle_favorite(key),
+            Msg::OpenFavorite(index) => self.open_favorite(index),
+            Msg::RemoveFavorite(index) => self.remove_favorite(index),
             Msg::ContinueFilm(index) => {
                 let watch = self.recent_films().get(index).copied().cloned();
                 if let Some(watch) = watch {
-                    self.look_up(watch.film, Some((watch.episode, watch.position_ms)));
+                    self.open_details(
+                        watch.film,
+                        Some(ResumeEpisode::Recent { key: watch.episode, position_ms: watch.position_ms }),
+                        None,
+                    );
                 }
             }
             Msg::ContinueCloud(index) => {
@@ -3669,19 +3796,29 @@ fn run_media_intent(
         };
     }
 
-    if let MediaIntent::Details(ref film, _) = intent {
+    if let MediaIntent::Details { film, favorite_source, .. } = &intent {
         let combined_direct = catalog::merge_direct_sources(&custom_sources, &cached_sources);
-        if let Some(matched_source) = combined_direct
-            .iter()
-            .find(|source| source.key == film.source_key)
-        {
+        let direct = match favorite_source {
+            Some(FavoriteSource::Direct(url)) => Some(Source {
+                key: film.source_key.clone(),
+                name: film.source_name.clone(),
+                url: url.clone(),
+                detail: None,
+                is_adult: false,
+            }),
+            Some(FavoriteSource::LibreTv(saved_server)) if saved_server != server => {
+                return MediaRemote { session, data: Err(api::Error::InvalidServer) };
+            }
+            Some(FavoriteSource::LibreTv(_)) => None,
+            None => combined_direct.into_iter().find(|source| source.key == film.source_key),
+        };
+        if let Some(source) = direct {
             return MediaRemote {
                 session,
-                data: catalog::detail_direct_source(film, matched_source).map(|detail| {
-                    MediaData::Details {
-                        detail,
-                        sources: None,
-                    }
+                data: catalog::detail_direct_source(film, &source).map(|detail| MediaData::Details {
+                    detail,
+                    sources: None,
+                    origin: FavoriteSource::Direct(source.url),
                 }),
             };
         }
@@ -3747,7 +3884,7 @@ fn run_media_intent(
                     search,
                     sources: None,
                 }),
-            MediaIntent::Details(film, _) => {
+            MediaIntent::Details { film, .. } => {
                 match status
                     .default_sources
                     .iter()
@@ -3758,6 +3895,7 @@ fn run_media_intent(
                         .map(|detail| MediaData::Details {
                             detail,
                             sources: None,
+                            origin: FavoriteSource::LibreTv(server.to_owned()),
                         }),
                     None => Err(api::Error::NoEpisodes),
                 }
@@ -3799,7 +3937,7 @@ fn run_media_intent(
                     search,
                     sources: updated_sources,
                 }),
-            MediaIntent::Details(film, _) => {
+            MediaIntent::Details { film, .. } => {
                 let source = combined
                     .iter()
                     .find(|src| src.key == film.source_key);
@@ -3808,6 +3946,7 @@ fn run_media_intent(
                         MediaData::Details {
                             detail,
                             sources: updated_sources,
+                            origin: FavoriteSource::Direct(source.url.clone()),
                         }
                     }),
                     None => Err(api::Error::NoEpisodes),
@@ -3906,6 +4045,7 @@ mod tests {
         App {
             store,
             library: Library::default(),
+            favorites: Vec::new(),
             cloud_accounts: Accounts::default(),
             route: Route::Home,
             tab: Tab::Discover,
@@ -3962,6 +4102,7 @@ mod tests {
             failures: 0,
             film: None,
             detail: None,
+            detail_source: None,
             episode_page: 0,
             posters,
             active: None,
@@ -4011,9 +4152,8 @@ mod tests {
     }
 
     #[test]
-    fn active_home_source_prefers_custom_sources_and_respects_hot_override() {
+    fn active_home_source_restores_a_saved_source_or_uses_the_first() {
         use crate::api::Source;
-        use crate::store::HOME_SOURCE_HOT;
 
         let mut app = headless_test_app();
         assert!(app.active_home_source().is_none());
@@ -4051,7 +4191,10 @@ mod tests {
             Some("vod_a".to_owned())
         );
 
-        app.library.home_source_key = Some(HOME_SOURCE_HOT.to_owned());
-        assert!(app.active_home_source().is_none());
+        app.library.home_source_key = Some("__hot__".to_owned());
+        assert_eq!(
+            app.active_home_source().map(|source| source.key),
+            Some("vod_a".to_owned())
+        );
     }
 }
