@@ -1,6 +1,6 @@
 id = "io.github.kidd365.libretv"
 name = "掌帧"
-version = "0.2.11"
+version = "0.2.12"
 description = "Browse a live poster wall on launch and stream from your own Baidu Netdisk, Quark Drive, or LibreTV server on Gizlet OS. Sign in by phone QR code with Chinese Pinyin search, auto-next episodes, and 480p/720p/original playback."
 runtime = 1
 color = "#FF9F7C"
@@ -47,7 +47,7 @@ actions = { zh-CN = "返回上一级、回到发现页或删字（不退出应�
 
 [[controls]]
 button = "x"
-action = "Search, toggle saved episodes, remove favorites or cycle cloud quality"
+action = "Search, manage favorites or change cloud video quality"
 actions = { zh-CN = "搜片、收藏或移除单集，或在网盘播放时切换画质" }
 
 [[controls]]

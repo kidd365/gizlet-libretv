@@ -69,6 +69,10 @@ def dependency_notices(metadata):
 
 def package(binary, media, metadata, folder):
     spec = tomllib.loads((APP / "gizlet.toml").read_text("utf-8"))
+    for control in spec.get("controls", []):
+        labels = [control.get("action"), *control.get("actions", {}).values()]
+        if any(not isinstance(label, str) or not label.strip() or len(label) > 60 for label in labels):
+            raise ValueError(f"Control {control['button']} descriptions must be 1–60 characters")
     cargo = tomllib.loads((APP / "Cargo.toml").read_text("utf-8"))
     base_version = re.split(r"[-+]", spec["version"], maxsplit=1)[0]
     if base_version != cargo["package"]["version"]:
