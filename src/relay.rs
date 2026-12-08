@@ -14,6 +14,8 @@ const CUSTOM_PATH: &str = "/c/";
 const MAX_TARGETS: usize = 32_768;
 const RELAY_WORKERS: usize = 8;
 const PEEK_BYTES: usize = 512;
+const HANDHELD_HLS_MAX_LONG_SIDE: u32 = 960;
+const HANDHELD_HLS_MAX_SHORT_SIDE: u32 = 540;
 
 pub struct Relay {
     stop: Arc<AtomicBool>,
@@ -107,19 +109,31 @@ struct Route {
     prefix: String,
     mode: Mode,
     http: ureq::Agent,
+    handheld_quality: bool,
     last_error: Arc<Mutex<Option<String>>>,
 }
 
 impl Relay {
-    pub fn open(server: Url, session: Session, target: &Url) -> Result<(Self, Url), Error> {
+    pub fn open(
+        server: Url,
+        session: Session,
+        target: &Url,
+        handheld_quality: bool,
+    ) -> Result<(Self, Url), Error> {
         session.cookie_for(&server)?;
-        Self::spawn(Mode::LibreTv { server, session }, target, None)
+        Self::spawn(
+            Mode::LibreTv { server, session },
+            target,
+            None,
+            handheld_quality,
+        )
     }
 
     pub fn open_headers_with_manifest(
         target: &Url,
         headers: Vec<(String, String)>,
         initial_manifest: Option<String>,
+        handheld_quality: bool,
     ) -> Result<(Self, Url), Error> {
         Self::spawn(
             Mode::Custom {
@@ -129,6 +143,7 @@ impl Relay {
             },
             target,
             initial_manifest,
+            handheld_quality,
         )
     }
 
@@ -140,6 +155,7 @@ impl Relay {
         mode: Mode,
         target: &Url,
         initial_manifest: Option<String>,
+        handheld_quality: bool,
     ) -> Result<(Self, Url), Error> {
         let listener = Arc::new(Server::http("127.0.0.1:0").map_err(|_| Error::Network)?);
         let mut token = [0u8; 16];
@@ -153,6 +169,7 @@ impl Relay {
             prefix: format!("/{token}"),
             mode,
             http: api::stream_agent(),
+            handheld_quality,
             last_error: last_error.clone(),
         });
         let (entry_key, entry) = route
@@ -163,7 +180,7 @@ impl Relay {
                 .trim_start_matches('\u{feff}')
                 .lines()
                 .any(|line| line.trim() == "#EXT-X-ENDLIST");
-            if let Some(rewritten) = rewrite_manifest(&manifest_text, |value| {
+            if let Some(rewritten) = route.rewrite_for_playback(&manifest_text, |value| {
                 let resolved = resolve_hls_uri(target, value)?;
                 route.register_url(&resolved).map(|url| url.to_string())
             }) {
@@ -216,6 +233,19 @@ impl Drop for Relay {
 }
 
 impl Route {
+    fn rewrite_for_playback(
+        &self,
+        text: &str,
+        forward: impl Fn(&str) -> Option<String>,
+    ) -> Option<String> {
+        if self.handheld_quality {
+            if let Some(filtered) = handheld_hls_variants(text) {
+                return rewrite_manifest(&filtered, forward);
+            }
+        }
+        rewrite_manifest(text, forward)
+    }
+
     fn record_error(&self, message: impl Into<String>) {
         let clean = api::display_text(&message.into(), 140);
         if clean.is_empty() {
@@ -358,7 +388,7 @@ impl Route {
                 .ok()
                 .filter(|size| *size as u64 <= MANIFEST_LIMIT)
                 .and_then(|_| {
-                    rewrite_manifest(&text, |value| {
+                    self.rewrite_for_playback(&text, |value| {
                         proxy_target(server, value)
                             .map(|target| self.local_url(&target).to_string())
                     })
@@ -568,7 +598,7 @@ impl Route {
                 let read_ok = reader.take(remaining).read_to_end(&mut raw).is_ok();
                 let output = if read_ok && raw.len() as u64 <= MANIFEST_LIMIT {
                     String::from_utf8(raw).ok().and_then(|text| {
-                        rewrite_manifest(&text, |value| {
+                        self.rewrite_for_playback(&text, |value| {
                             let resolved = resolve_hls_uri(&current, value)?;
                             self.register_url(&resolved).map(|url| url.to_string())
                         })
@@ -909,6 +939,60 @@ fn proxy_target(server: &Url, address: &str) -> Option<Url> {
     api::http_url(&value)
 }
 
+fn hls_resolution(attributes: &str) -> Option<(u32, u32)> {
+    let mut in_quotes = false;
+    let resolution = attributes
+        .split(|character| match character {
+            '"' => {
+                in_quotes = !in_quotes;
+                false
+            }
+            ',' => !in_quotes,
+            _ => false,
+        })
+        .find_map(|attribute| attribute.trim().strip_prefix("RESOLUTION="))?;
+    let (width, height) = resolution.split_once('x')?;
+    let (width, height) = (width.parse::<u32>().ok()?, height.parse::<u32>().ok()?);
+    (width > 0 && height > 0).then_some((width, height))
+}
+
+fn hls_variant_attributes(line: &str) -> Option<&str> {
+    line.trim().strip_prefix("#EXT-X-STREAM-INF:")
+}
+
+fn handheld_hls_resolution(attributes: &str) -> bool {
+    hls_resolution(attributes).is_some_and(|(width, height)| {
+        width.max(height) <= HANDHELD_HLS_MAX_LONG_SIDE
+            && width.min(height) <= HANDHELD_HLS_MAX_SHORT_SIDE
+    })
+}
+
+fn handheld_hls_variants(text: &str) -> Option<String> {
+    let variants = text.lines().filter_map(hls_variant_attributes);
+    if !variants.clone().any(handheld_hls_resolution)
+        || variants.clone().all(handheld_hls_resolution)
+    {
+        return None;
+    }
+    let mut output = String::with_capacity(text.len());
+    let mut skip_uri = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(attributes) = hls_variant_attributes(line) {
+            skip_uri = !handheld_hls_resolution(attributes);
+            if skip_uri {
+                continue;
+            }
+        } else if skip_uri && !trimmed.is_empty() && !trimmed.starts_with('#') {
+            skip_uri = false;
+            continue;
+        }
+        output.push_str(line);
+        output.push('\n');
+    }
+    Some(output)
+}
+
 fn rewrite_manifest(text: &str, route: impl Fn(&str) -> Option<String>) -> Option<String> {
     let trimmed = text.trim_start_matches('\u{feff}').trim_start();
     if !trimmed.starts_with("#EXTM3U") {
@@ -943,6 +1027,50 @@ fn rewrite_manifest(text: &str, route: impl Fn(&str) -> Option<String>) -> Optio
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn filters_high_hls_variants_before_gstreamer_sees_misleading_bitrates() {
+        let base = Url::parse("https://example.test/master.m3u8").unwrap();
+        let manifest = concat!(
+            "#EXTM3U\n",
+            "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"stereo\",NAME=\"Main\",URI=\"audio.m3u8\"\n",
+            "#EXT-X-STREAM-INF:BANDWIDTH=404,RESOLUTION=1920x1080\n",
+            "1080p.m3u8\n",
+            "#EXT-X-STREAM-INF:BANDWIDTH=1700000,CODECS=\"avc1.4d401f,mp4a.40.2\",RESOLUTION=960x540,AUDIO=\"stereo\"\n",
+            "540p.m3u8?auth=test\n",
+            "#EXT-X-STREAM-INF:BANDWIDTH=900000,RESOLUTION=854x480\n",
+            "480p.m3u8\n",
+            "#EXT-X-STREAM-INF:BANDWIDTH=700000\n",
+            "unknown.m3u8\n",
+        );
+        let (_relay, entry) =
+            Relay::open_headers_with_manifest(&base, vec![], Some(manifest.into()), true).unwrap();
+        let mut playlist = String::new();
+        api::agent(Duration::from_secs(5))
+            .get(entry.as_str())
+            .call()
+            .unwrap()
+            .into_body()
+            .into_reader()
+            .read_to_string(&mut playlist)
+            .unwrap();
+        assert!(playlist.contains("RESOLUTION=960x540,AUDIO=\"stereo\""));
+        assert!(playlist.contains("RESOLUTION=854x480"));
+        assert!(playlist.contains("NAME=\"Main\",URI=\"http://127.0.0.1:"));
+        assert_eq!(playlist.matches("#EXT-X-STREAM-INF:").count(), 2);
+        assert!(!playlist.contains("1920x1080"));
+        assert!(!playlist.contains("BANDWIDTH=700000"));
+    }
+
+    #[test]
+    fn leaves_single_high_and_media_playlists_unchanged() {
+        for manifest in [
+            "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=404,RESOLUTION=1920x1080\n1080p.m3u8\n",
+            "#EXTM3U\n#EXTINF:2.0,\nsegment.ts\n#EXT-X-ENDLIST\n",
+        ] {
+            assert!(handheld_hls_variants(manifest).is_none());
+        }
+    }
 
     #[test]
     fn translates_only_same_origin_proxy_routes() {
@@ -1001,7 +1129,7 @@ mod tests {
             ));
         }
         let (_relay, entry) =
-            Relay::open_headers_with_manifest(&base, vec![], Some(manifest)).unwrap();
+            Relay::open_headers_with_manifest(&base, vec![], Some(manifest), false).unwrap();
         let http = api::agent(Duration::from_secs(5));
         let head = http.head(entry.as_str()).call().unwrap();
         assert_eq!(head.status().as_u16(), 200);
@@ -1083,6 +1211,7 @@ mod tests {
             &upstream_url,
             vec![("User-Agent".into(), "pan.baidu.com".into())],
             None,
+            false,
         )
         .unwrap();
         let http = api::agent(Duration::from_secs(5));
@@ -1144,7 +1273,7 @@ mod tests {
         let vod_manifest =
             format!("#EXTM3U\n#EXTINF:4.0,\nhttp://{addr}/seg0.ts\n#EXT-X-ENDLIST\n");
         let (_vod_relay, vod_entry) =
-            Relay::open_headers_with_manifest(&vod_url, vec![], Some(vod_manifest)).unwrap();
+            Relay::open_headers_with_manifest(&vod_url, vec![], Some(vod_manifest), false).unwrap();
         assert_eq!(http.head(vod_entry.as_str()).call().unwrap().status().as_u16(), 200);
         for _ in 0..2 {
             let resp = http.get(vod_entry.as_str()).call().unwrap();
@@ -1160,6 +1289,7 @@ mod tests {
             &live_url,
             vec![("Cookie".into(), "BDUSS=vip".into())],
             Some(live_manifest),
+            false,
         )
         .unwrap();
 

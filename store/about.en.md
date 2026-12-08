@@ -5,7 +5,7 @@ PalmReel opens directly to a poster wall on your Gizlet handheld. Browse Hot Pic
 ## Main Features
 
 - **Home catalogs and grouped categories.** Press `L2` or `R2` to move between main categories, then use the D-pad to choose a subcategory on the second row. When the main category has no titles of its own, PalmReel looks for a subcategory with titles. Select a poster to see its episodes.
-- **Smoother VOD startup.** Multi-bitrate HLS starts at a lower bitrate when available. HLS and MP4 buffer before playback to ride out short network slowdowns.
+- **Handheld VOD playback.** PalmReel chooses a 540p-or-lower HLS rendition when the source offers one. HLS keeps buffering while paused, up to about 28 seconds. Compatible handhelds can use H.264 hardware decoding for sources that only offer higher resolutions.
 - **Baidu Netdisk & Quark Drive**: Scan the on-screen QR code with the Baidu Netdisk or Quark phone app to browse your folders in poster-grid or list view, search files with built-in Chinese Pinyin input, auto-play the next episode in natural order, and resume from where you left off.
 - **Handheld-Friendly Streaming**: Defaults to smooth 480p transcoded streams suited for the 640×480 screen and handheld Wi-Fi, with instant `X` switching to 720p or original-quality direct playback.
 - **Phone LAN Companion & One-Click Source Tester**: Press `START` (or open Settings) to display a local-network QR code, batch-paste your own VOD sources (lines, domains, LibreTV JSON, or TVBox JSON), run concurrent reachability & HLS/MP4 stream checks locally on the handheld, and save only working sources alongside cloud cookies or a self-hosted LibreTV server.

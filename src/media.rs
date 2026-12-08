@@ -20,9 +20,11 @@ const HLS_START_BITRATE: u32 = 1_000_000;
 const VOD_START_BITRATE: u32 = 650_000;
 const VOD_MAX_BITRATE: u32 = 850_000;
 const VOD_HLS_PREROLL_SECS: u64 = 5;
-const VOD_HLS_READ_AHEAD_SECS: u64 = 14;
-const VOD_HTTP_BUFFER_SECS: u64 = 8;
-const VOD_HTTP_BUFFER_BYTES: i32 = 6 * 1024 * 1024;
+const VOD_HLS_READ_AHEAD_SECS: u64 = 28;
+const VOD_HLS_BUFFER_LIMIT_SECS: u64 = 30;
+const VOD_HTTP_BUFFER_SECS: u64 = 24;
+const VOD_HTTP_BUFFER_BYTES: i32 = 12 * 1024 * 1024;
+const HANDHELD_H264_DECODER: &str = "v4l2slh264dec";
 
 fn configure_hls(element: &gst::Element, smooth_vod: bool) {
     let (start, max, high, limit) = if smooth_vod {
@@ -30,7 +32,7 @@ fn configure_hls(element: &gst::Element, smooth_vod: bool) {
             VOD_START_BITRATE,
             VOD_MAX_BITRATE,
             VOD_HLS_READ_AHEAD_SECS,
-            16,
+            VOD_HLS_BUFFER_LIMIT_SECS,
         )
     } else {
         (HLS_START_BITRATE, HLS_MAX_BITRATE, 10, 12)
@@ -68,14 +70,22 @@ fn is_hw_video_decoder(name: &str) -> bool {
 enum DecodeMode {
     PreferSoftware,
     SoftwareOnly,
+    AllowHandheldH264,
     AllowHardware,
 }
 
-fn resolve_decode_mode(open_flags: u32, env_software: bool, env_hardware: bool) -> DecodeMode {
+fn resolve_decode_mode(
+    open_flags: u32,
+    env_software: bool,
+    env_hardware: bool,
+    gizlet_os: bool,
+) -> DecodeMode {
     if (open_flags & OPEN_SOFTWARE_DECODE != 0) || env_software {
         DecodeMode::SoftwareOnly
     } else if env_hardware {
         DecodeMode::AllowHardware
+    } else if gizlet_os && open_flags & OPEN_SMOOTH_VOD != 0 {
+        DecodeMode::AllowHandheldH264
     } else {
         DecodeMode::PreferSoftware
     }
@@ -89,16 +99,13 @@ fn env_flag_enabled(name: &str) -> bool {
     })
 }
 
-fn target_hw_decoder_rank(mode: DecodeMode, original: gst::Rank) -> gst::Rank {
+fn target_hw_decoder_rank(mode: DecodeMode, name: &str, original: gst::Rank) -> gst::Rank {
     match mode {
         DecodeMode::SoftwareOnly => gst::Rank::NONE,
         DecodeMode::AllowHardware => original,
-        DecodeMode::PreferSoftware => {
-            if original < gst::Rank::MARGINAL {
-                original
-            } else {
-                gst::Rank::MARGINAL
-            }
+        DecodeMode::AllowHandheldH264 if name == HANDHELD_H264_DECODER => original,
+        DecodeMode::PreferSoftware | DecodeMode::AllowHandheldH264 => {
+            original.min(gst::Rank::MARGINAL)
         }
     }
 }
@@ -123,7 +130,7 @@ fn apply_decode_mode(mode: DecodeMode) {
             saved.push((name.clone(), rank));
             rank
         };
-        let target = target_hw_decoder_rank(mode, original);
+        let target = target_hw_decoder_rank(mode, &name, original);
         if factory.rank() != target {
             factory.set_rank(target);
         }
@@ -252,6 +259,9 @@ fn is_audio_sink_source(src_name: &str, msg_text: &str) -> bool {
 }
 
 fn classify_gst_error(kind: GstErrorKind, src_name: &str, msg_text: &str) -> &'static str {
+    if is_hw_video_decoder(src_name) {
+        return "gst-stream";
+    }
     if is_audio_sink_source(src_name, msg_text) || kind == GstErrorKind::AudioResource {
         return "gst-audio";
     }
@@ -328,6 +338,7 @@ impl Player {
             open_flags,
             env_flag_enabled("LIBRETV_SOFTWARE_DECODE"),
             env_flag_enabled("LIBRETV_HW_DECODE"),
+            cfg!(feature = "gizlet-os"),
         );
         let smooth_vod = open_flags & OPEN_SMOOTH_VOD != 0;
         apply_decode_mode(decode_mode);
@@ -798,7 +809,7 @@ extern "C" fn libretv_media_probe(output: *mut c_char, capacity: usize) -> bool 
         "appsink",
         "souphttpsrc",
         "hlsdemux2",
-        "v4l2slh264dec",
+        HANDHELD_H264_DECODER,
         "openh264dec",
         "avdec_h264",
         "avdec_aac",
@@ -834,8 +845,8 @@ mod tests {
     use super::{
         build_video_sink, classify_gst_error, extract_debug_hint, is_hw_video_decoder,
         resolve_decode_mode, target_hw_decoder_rank, DecodeMode, DecoderTracker, GstErrorKind,
-        Info, Player, OPEN_SOFTWARE_DECODE, PAUSE, PLAY, VIDEO_MAX_HEIGHT, VIDEO_MAX_LATENESS_NS,
-        VIDEO_MAX_WIDTH,
+        Info, Player, HANDHELD_H264_DECODER, OPEN_SMOOTH_VOD, OPEN_SOFTWARE_DECODE, PAUSE, PLAY,
+        VIDEO_MAX_HEIGHT, VIDEO_MAX_LATENESS_NS, VIDEO_MAX_WIDTH,
     };
     use gst::prelude::*;
     use std::sync::{Arc, Mutex};
@@ -878,6 +889,14 @@ mod tests {
             classify_gst_error(GstErrorKind::CodecNotFound, "decodebin3-0", "No decoder"),
             "codec"
         );
+        assert_eq!(
+            classify_gst_error(
+                GstErrorKind::AudioResource,
+                "v4l2slh264dec0",
+                "Device or resource busy"
+            ),
+            "gst-stream"
+        );
     }
 
     #[test]
@@ -905,38 +924,78 @@ mod tests {
     }
 
     #[test]
-    fn prefers_software_decode_by_default_and_honors_overrides() {
+    fn allows_the_handheld_h264_decoder_for_vod_and_honors_overrides() {
         assert_eq!(
-            resolve_decode_mode(0, false, false),
+            resolve_decode_mode(0, false, false, true),
             DecodeMode::PreferSoftware
         );
         assert_eq!(
-            resolve_decode_mode(0, false, true),
+            resolve_decode_mode(OPEN_SMOOTH_VOD, false, false, false),
+            DecodeMode::PreferSoftware
+        );
+        assert_eq!(
+            resolve_decode_mode(OPEN_SMOOTH_VOD, false, false, true),
+            DecodeMode::AllowHandheldH264
+        );
+        assert_eq!(
+            resolve_decode_mode(0, false, true, true),
             DecodeMode::AllowHardware
         );
         assert_eq!(
-            resolve_decode_mode(OPEN_SOFTWARE_DECODE, false, true),
+            resolve_decode_mode(OPEN_SOFTWARE_DECODE | OPEN_SMOOTH_VOD, false, true, true),
             DecodeMode::SoftwareOnly
         );
         assert_eq!(
-            resolve_decode_mode(0, true, true),
+            resolve_decode_mode(0, true, true, true),
             DecodeMode::SoftwareOnly
         );
 
         assert_eq!(
-            target_hw_decoder_rank(DecodeMode::PreferSoftware, gst::Rank::PRIMARY),
+            target_hw_decoder_rank(
+                DecodeMode::PreferSoftware,
+                HANDHELD_H264_DECODER,
+                gst::Rank::PRIMARY,
+            ),
             gst::Rank::MARGINAL
         );
         assert_eq!(
-            target_hw_decoder_rank(DecodeMode::PreferSoftware, gst::Rank::NONE),
+            target_hw_decoder_rank(
+                DecodeMode::AllowHandheldH264,
+                HANDHELD_H264_DECODER,
+                gst::Rank::NONE,
+            ),
             gst::Rank::NONE
         );
         assert_eq!(
-            target_hw_decoder_rank(DecodeMode::SoftwareOnly, gst::Rank::PRIMARY),
+            target_hw_decoder_rank(
+                DecodeMode::AllowHandheldH264,
+                HANDHELD_H264_DECODER,
+                gst::Rank::PRIMARY,
+            ),
+            gst::Rank::PRIMARY
+        );
+        assert_eq!(
+            target_hw_decoder_rank(
+                DecodeMode::AllowHandheldH264,
+                "v4l2slvp8dec",
+                gst::Rank::PRIMARY,
+            ),
+            gst::Rank::MARGINAL
+        );
+        assert_eq!(
+            target_hw_decoder_rank(
+                DecodeMode::SoftwareOnly,
+                HANDHELD_H264_DECODER,
+                gst::Rank::PRIMARY,
+            ),
             gst::Rank::NONE
         );
         assert_eq!(
-            target_hw_decoder_rank(DecodeMode::AllowHardware, gst::Rank::PRIMARY),
+            target_hw_decoder_rank(
+                DecodeMode::AllowHardware,
+                "v4l2slvp8dec",
+                gst::Rank::PRIMARY,
+            ),
             gst::Rank::PRIMARY
         );
     }

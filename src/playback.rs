@@ -82,6 +82,21 @@ fn should_fallback_software(error: Error, info_flags: u32, detail: Option<&str>)
         || lower.contains("driver did not accept")
 }
 
+fn can_retry_software(
+    error: Error,
+    info: Info,
+    detail: Option<&str>,
+    decoder_ready: bool,
+    smooth_vod: bool,
+) -> bool {
+    let used_hw = info.flags & abi::HW_DECODER != 0;
+    if smooth_vod && used_hw && error == Error::Timeout {
+        return info.buffering == 100 && !decoder_ready;
+    }
+    (!decoder_ready || (smooth_vod && used_hw))
+        && should_fallback_software(error, info.flags, detail)
+}
+
 struct PipelineGate {
     pending_closes: Mutex<usize>,
     ready: Condvar,
@@ -413,18 +428,31 @@ impl Native {
         }
         let media = Media::get().map_err(|err| (err, None))?;
         let (relay, uri) = if let Some((server, session)) = request.proxy {
-            let (relay, uri) = Relay::open(server, session, &request.url).map_err(|error| {
-                if error == api::Error::LoginRequired {
-                    (Error::Session, Some("LibreTV session required".into()))
-                } else {
-                    (Error::Connection, Some("Failed to start local relay".into()))
-                }
-            })?;
+            let (relay, uri) = Relay::open(server, session, &request.url, request.smooth_vod)
+                .map_err(|error| {
+                    if error == api::Error::LoginRequired {
+                        (Error::Session, Some("LibreTV session required".into()))
+                    } else {
+                        (
+                            Error::Connection,
+                            Some("Failed to start local relay".into()),
+                        )
+                    }
+                })?;
             (Some(relay), uri)
-        } else if !request.headers.is_empty() || request.manifest.is_some() {
-            let (relay, uri) =
-                Relay::open_headers_with_manifest(&request.url, request.headers, request.manifest)
-                    .map_err(|_| (Error::Connection, Some("Failed to start local relay".into())))?;
+        } else if request.smooth_vod || !request.headers.is_empty() || request.manifest.is_some() {
+            let (relay, uri) = Relay::open_headers_with_manifest(
+                &request.url,
+                request.headers,
+                request.manifest,
+                request.smooth_vod,
+            )
+            .map_err(|_| {
+                (
+                    Error::Connection,
+                    Some("Failed to start local relay".into()),
+                )
+            })?;
             (Some(relay), uri)
         } else {
             (None, request.url)
@@ -728,11 +756,9 @@ impl Playback {
         self.close_async();
     }
 
-    fn try_recover_before_ready(&mut self, error: Error, detail: Option<&str>) -> bool {
-        if self.decoder_ready {
-            return false;
-        }
-        if error == Error::NoAudio && self.audio_retries < MAX_AUDIO_RETRIES {
+    fn try_recover(&mut self, error: Error, detail: Option<&str>) -> bool {
+        if !self.decoder_ready && error == Error::NoAudio && self.audio_retries < MAX_AUDIO_RETRIES
+        {
             let delay_ms = AUDIO_RETRY_DELAYS_MS[self.audio_retries as usize];
             self.audio_retries += 1;
             diag_log(&format!(
@@ -751,7 +777,13 @@ impl Playback {
         }
         if !self.software_decode
             && !self.sw_fallback_used
-            && should_fallback_software(error, self.info.flags, detail)
+            && can_retry_software(
+                error,
+                self.info,
+                detail,
+                self.decoder_ready,
+                self.request.smooth_vod,
+            )
         {
             let dec = self
                 .native
@@ -767,6 +799,14 @@ impl Playback {
             ));
             self.software_decode = true;
             self.sw_fallback_used = true;
+            if self.decoder_ready {
+                let resume_ms = self.retry_position();
+                self.pending_resume = (resume_ms >= 1000).then_some(resume_ms);
+                self.seeking = None;
+                self.decoder_ready = false;
+                self.ready_at = None;
+                self.surface.frames.last_pts = None;
+            }
             self.close_async();
             self.retry_at = Some((Instant::now(), true));
             return true;
@@ -804,7 +844,7 @@ impl Playback {
                         self.native = Some(native);
                     }
                     Err((error, detail)) => {
-                        if !self.try_recover_before_ready(error, detail.as_deref()) {
+                        if !self.try_recover(error, detail.as_deref()) {
                             self.error = Some(error);
                             self.error_detail = detail;
                         }
@@ -815,7 +855,7 @@ impl Playback {
         let mut drew_frame = false;
         if let Some(native) = self.native.as_mut().filter(|_| self.error.is_none()) {
             if let Some((error, detail)) = native.poll(&mut self.info) {
-                if !self.try_recover_before_ready(error, detail.as_deref()) {
+                if !self.try_recover(error, detail.as_deref()) {
                     self.error = Some(error);
                     self.error_detail = detail;
                 }
@@ -897,14 +937,18 @@ impl Playback {
         }
         if !self.ended()
             && self.error.is_none()
+            && self.retry_at.is_none()
             && ((!self.decoder_ready && self.elapsed.elapsed() >= Duration::from_secs(30))
                 || (!self.paused
                     && self.decoder_ready
                     && self.last_motion.elapsed() >= Duration::from_secs(24)))
         {
-            self.error = Some(Error::Timeout);
-            if self.error_detail.is_none() {
-                self.error_detail = self.native.as_ref().and_then(Native::relay_error);
+            let detail = self.native.as_ref().and_then(Native::relay_error);
+            if !self.try_recover(Error::Timeout, detail.as_deref()) {
+                self.error = Some(Error::Timeout);
+                if self.error_detail.is_none() {
+                    self.error_detail = detail;
+                }
             }
         }
         if let Some(error) = self.error {
@@ -1192,8 +1236,9 @@ pub fn smoke(request: Request) -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::{
-        append_diag_line, classify_with_relay, parse_error_report, sanitize_diag_text,
-        sanitize_url_for_log, should_fallback_software, Error, FrameMetrics, PipelineGate,
+        append_diag_line, can_retry_software, classify_with_relay, parse_error_report,
+        sanitize_diag_text, sanitize_url_for_log, should_fallback_software, Error, FrameMetrics,
+        PipelineGate,
     };
     use crate::media_abi as abi;
     use std::sync::{
@@ -1274,6 +1319,36 @@ mod tests {
             Error::Format,
             0,
             Some("generic invalid container")
+        ));
+    }
+
+    #[test]
+    fn retries_a_handheld_vod_decoder_failure_without_retrying_network_stalls() {
+        let hardware = abi::Info {
+            flags: abi::HW_DECODER,
+            buffering: 100,
+            ..abi::Info::default()
+        };
+        for (error, ready, smooth_vod, can_retry) in [
+            (Error::Format, true, true, true),
+            (Error::Format, true, false, false),
+            (Error::Connection, true, true, false),
+            (Error::Timeout, false, true, true),
+        ] {
+            assert_eq!(
+                can_retry_software(error, hardware, None, ready, smooth_vod),
+                can_retry
+            );
+        }
+        assert!(!can_retry_software(
+            Error::Timeout,
+            abi::Info {
+                buffering: 50,
+                ..hardware
+            },
+            None,
+            false,
+            true,
         ));
     }
 
