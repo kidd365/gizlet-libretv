@@ -735,12 +735,13 @@ impl Playback {
     pub fn open(request: Request, resume_ms: u64) -> Self {
         let force_sw = std::env::var_os("LIBRETV_SOFTWARE_DECODE").is_some();
         diag_log(&format!(
-            "open host={} manifest={} smooth_vod={} sw={} resume_ms={}",
+            "open host={} manifest={} smooth_vod={} sw={} resume_ms={} version={}",
             sanitize_url_for_log(&request.url),
             request.manifest.is_some(),
             request.smooth_vod,
             force_sw,
-            resume_ms
+            resume_ms,
+            env!("CARGO_PKG_VERSION")
         ));
         let opening = spawn_open(request.clone(), force_sw);
         let now = Instant::now();

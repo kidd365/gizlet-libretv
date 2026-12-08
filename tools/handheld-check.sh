@@ -44,7 +44,7 @@ printf 'Report directory: %s\n' "$report"
 }
 
 trials="$report/trials.csv"
-printf 'trial,resolution,first_frame_ms,decoded_frames,seek_position_ms,seek_elapsed_ms,cli_tree_peak_pss_kib\n' > "$trials"
+printf 'trial,resolution,first_frame_ms,decoded_frames,seek_position_ms,seek_elapsed_ms,cli_tree_peak_pss_kib,input_resolution\n' > "$trials"
 trial=1
 while [ "$trial" -le "$runs" ]; do
     log="$report/trial-$trial.log"
@@ -57,9 +57,14 @@ while [ "$trial" -le "$runs" ]; do
         gizlet run "$app" --probe > "$report/probe.log" 2>&1 || :
         exit 1
     fi
-    if ! metrics=$(awk -F '[=, ]+' '
-        /^[0-9]+x[0-9]+, first_frame_ms=[0-9]+, frames=[0-9]+, seek_position_ms=[0-9]+, seek_elapsed_ms=[0-9]+$/ {
-            print $1 "," $3 "," $5 "," $7 "," $9
+    peak=$(awk -F , '
+        NR > 1 { if ($4 > peak) peak = $4 }
+        END { print peak == "" ? "NA" : peak }
+    ' "$memory")
+    if ! metrics=$(awk -F '[=, ]+' -v peak="$peak" '
+        /^[0-9]+x[0-9]+, first_frame_ms=[0-9]+, frames=[0-9]+, seek_position_ms=[0-9]+, seek_elapsed_ms=[0-9]+(, input=[0-9]+x[0-9]+)?$/ {
+            input = (NF == 11 && $11 != "0x0") ? $11 : "NA"
+            print $1 "," $3 "," $5 "," $7 "," $9 "," peak "," input
             matched++
         }
         END { exit matched != 1 }
@@ -67,11 +72,7 @@ while [ "$trial" -le "$runs" ]; do
         printf 'Trial %s did not produce timing data. Check the report and installed version.\n' "$trial" >&2
         exit 1
     fi
-    peak=$(awk -F , '
-        NR > 1 { if ($4 > peak) peak = $4 }
-        END { print peak == "" ? "NA" : peak }
-    ' "$memory")
-    printf '%s,%s,%s\n' "$trial" "$metrics" "$peak" >> "$trials"
+    printf '%s,%s\n' "$trial" "$metrics" >> "$trials"
     printf 'Trial %s/%s passed.\n' "$trial" "$runs"
     trial=$((trial + 1))
 done

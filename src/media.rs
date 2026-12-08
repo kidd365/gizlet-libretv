@@ -12,6 +12,7 @@ const POLL_INFO_EVERY: Duration = Duration::from_millis(200);
 const VIDEO_MAX_WIDTH: i32 = 640;
 const VIDEO_MAX_HEIGHT: i32 = 480;
 const VIDEO_MAX_LATENESS_NS: i64 = 30 * 1_000_000;
+const VOD_RENDER_QUEUE_FRAMES: u32 = 2;
 const ALSA_BUFFER_TIME_US: i64 = 400_000;
 const ALSA_LATENCY_TIME_US: i64 = 40_000;
 const ALSA_DRIFT_TOLERANCE_US: i64 = 60_000;
@@ -137,7 +138,7 @@ fn apply_decode_mode(mode: DecodeMode) {
     }
 }
 
-fn build_video_sink(sink: &gst_app::AppSink) -> gst::Element {
+fn build_video_sink(sink: &gst_app::AppSink, smooth_vod: bool) -> gst::Element {
     let sink_element: gst::Element = sink.clone().upcast();
     let (Ok(scale), Ok(convert)) = (
         gst::ElementFactory::make("videoscale").build(),
@@ -166,12 +167,25 @@ fn build_video_sink(sink: &gst_app::AppSink) -> gst::Element {
     if convert.has_property("qos", None) {
         convert.set_property("qos", true);
     }
+    let render_queue = smooth_vod
+        .then(|| {
+            gst::ElementFactory::make("queue")
+                .name("palmreel-render-queue")
+                .property("max-size-buffers", VOD_RENDER_QUEUE_FRAMES)
+                .property("max-size-bytes", 0u32)
+                .property("max-size-time", 0u64)
+                .build()
+                .ok()
+        })
+        .flatten();
+    let elements = || {
+        [&scale, &convert]
+            .into_iter()
+            .chain(render_queue.iter())
+            .chain(std::iter::once(&sink_element))
+    };
     let bin = gst::Bin::with_name("libretv-video-sink");
-    if bin.add_many([&scale, &convert, &sink_element]).is_err() {
-        let _ = bin.remove(&sink_element);
-        return sink_element;
-    }
-    if gst::Element::link_many([&scale, &convert, &sink_element]).is_err() {
+    if bin.add_many(elements()).is_err() || gst::Element::link_many(elements()).is_err() {
         let _ = bin.remove(&sink_element);
         return sink_element;
     }
@@ -359,7 +373,7 @@ impl Player {
             .build();
         sink.set_property("qos", true);
         sink.set_property("max-lateness", VIDEO_MAX_LATENESS_NS);
-        let video_sink = build_video_sink(&sink);
+        let video_sink = build_video_sink(&sink, smooth_vod);
         let pipeline = gst::ElementFactory::make("playbin3")
             .build()
             .map_err(|err| format!("gst-playbin|{err}"))?;
@@ -1100,14 +1114,25 @@ mod tests {
         sink.set_property("qos", true);
         sink.set_property("max-lateness", VIDEO_MAX_LATENESS_NS);
 
-        let video_sink = build_video_sink(&sink);
+        let video_sink = build_video_sink(&sink, true);
         assert!(video_sink.static_pad("sink").is_some());
         assert!(sink.property::<bool>("qos"));
         assert_eq!(sink.property::<i64>("max-lateness"), VIDEO_MAX_LATENESS_NS);
         assert_eq!(sink.max_buffers(), 1);
         assert!(sink.is_drop());
-        if let Ok(bin) = video_sink.downcast::<gst::Bin>() {
-            assert_eq!(bin.children().len(), 3);
-        }
+        let Ok(bin) = video_sink.downcast::<gst::Bin>() else {
+            panic!("missing VOD video sink bin");
+        };
+        let queue = bin.by_name("palmreel-render-queue").expect("render queue");
+        assert_eq!(queue.property::<u32>("max-size-buffers"), 2);
+        assert_eq!(queue.property::<u32>("max-size-bytes"), 0);
+        assert_eq!(queue.property::<u64>("max-size-time"), 0);
+        let source = queue.static_pad("sink").and_then(|pad| pad.peer()).unwrap();
+        let target = queue.static_pad("src").and_then(|pad| pad.peer()).unwrap();
+        assert_eq!(
+            source.parent_element().unwrap().factory().unwrap().name(),
+            "videoconvert"
+        );
+        assert_eq!(target.parent_element().unwrap(), sink.upcast::<gst::Element>());
     }
 }
