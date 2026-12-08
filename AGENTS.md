@@ -1,4 +1,4 @@
-# LibreTV
+# PalmReel (掌帧)
 
 Handheld media discovery and personal cloud-drive video player for Gizlet OS (`640×480` R36S screen), combining an instant poster wall, QR login for Baidu Netdisk and Quark Drive, and LibreTV v2 / direct-source playback. Setup, controls, and key files are in [README.md](README.md).
 
@@ -8,7 +8,7 @@ Run these from the repository root. `./scripts/dev.sh test` must pass before eac
 
 | Command | Does |
 | --- | --- |
-| `./scripts/dev.sh run` | Builds the desktop media preview and opens LibreTV in a `640×480` window |
+| `./scripts/dev.sh run` | Builds the desktop media preview and opens PalmReel in a `640×480` window |
 | `./scripts/dev.sh build` | Compiles the host binary and `libgizlet_libretv_media.so` with `--locked --features media` |
 | `./scripts/dev.sh test` | Runs Rust unit tests (`cargo test --locked --features media`) |
 | `./scripts/dev.sh package` | Writes the `.gzl` packages declared in `gizlet.toml` to `dist/` |
@@ -18,7 +18,7 @@ Run these from the repository root. `./scripts/dev.sh test` must pass before eac
 - `gizlet.toml` describes the app for the Store and devices, as the [format specification](https://github.com/gizlet/gizlet/blob/main/docs/gizlet-toml.md) defines. Keep `id`, the package targets, and the save layout compatible with released versions.
 - Every push to `main` publishes the development release `<version>-dev.<run number>` through CI, to the Store's dev channel. The tag `v<version>` on a commit in `main` publishes the stable release; after it, open a pull request that raises `version`. Keep `version` plain, without a `-` or `+` suffix, and change it only after a stable release or for an agreed release.
 - Design for the R36S: a `640×480` screen, every screen usable with the D-pad, A, and B, and keyboard equivalents on desktop. Confirm and back follow the Launcher's A/B setting in `GIZLET_SWAP_AB`.
-- Discover uses L2/R2 for categories, while L/R switch tabs. Use mapped rayui controls for both pairs.
+- Discover uses L2/R2 for main categories and the D-pad for subcategories. L/R switch tabs. Use mapped rayui controls.
 - Read the keyboard and controllers through `rayui` (`v0.4.1`, which integrates `gizlet-device-input`), applying the player's mapping everywhere without adding a custom key table.
 - Keep saves, poster cache, and cloud session files (`cloud.json`, mode `0600`) under `GIZLET_SAVE_DIR`. Choose localized text from `GIZLET_LANG`.
 - Ship only code and assets the project may redistribute. Record each third-party asset in `ASSETS.md` and keep the license notices of copied code and fonts under `licenses/`.

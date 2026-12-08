@@ -12,7 +12,7 @@ Rust with Gizlet rayui and the system's GStreamer media libraries. The user sele
 
 ## Users
 
-The handheld owner opens LibreTV to immediately browse trending movie/TV posters, sign in to personal Baidu Netdisk or Quark Drive accounts via QR code, and optionally connect a LibreTV v2 server or direct source manifest.
+The handheld owner opens PalmReel (掌帧) to immediately browse trending movie/TV posters, sign in to personal Baidu Netdisk or Quark Drive accounts via QR code, and optionally connect a LibreTV v2 server or direct source manifest.
 
 ## Product Purpose
 

@@ -1,10 +1,10 @@
-# LibreTV
+# PalmReel
 
-LibreTV turns your Gizlet handheld into a ready-to-watch pocket theater. Launch straight into a live 4-column poster wall, sign in to your own Baidu Netdisk or Quark Drive by scanning a QR code on your phone, or connect a self-hosted LibreTV v2 server and direct JSON catalogs.
+PalmReel opens directly to a poster wall on your Gizlet handheld. Browse Hot Picks or your saved VOD sources, scan a QR code to access videos in your own Baidu Netdisk or Quark Drive, or connect a self-hosted LibreTV v2 server.
 
 ## Main Features
 
-- **Home catalogs and categories.** Open the home source picker to choose a saved source or Hot Picks. Press `L2` or `R2` to move between categories and select a poster for episodes.
+- **Home catalogs and grouped categories.** Press `L2` or `R2` to move between main categories, then use the D-pad to choose a subcategory on the second row. When the main category has no titles of its own, PalmReel looks for a subcategory with titles. Select a poster to see its episodes.
 - **Smoother VOD startup.** Multi-bitrate HLS starts at a lower bitrate when available. HLS and MP4 buffer before playback to ride out short network slowdowns.
 - **Baidu Netdisk & Quark Drive**: Scan the on-screen QR code with the Baidu Netdisk or Quark phone app to browse your folders in poster-grid or list view, search files with built-in Chinese Pinyin input, auto-play the next episode in natural order, and resume from where you left off.
 - **Handheld-Friendly Streaming**: Defaults to smooth 480p transcoded streams suited for the 640×480 screen and handheld Wi-Fi, with instant `X` switching to 720p or original-quality direct playback.
@@ -16,7 +16,7 @@ LibreTV turns your Gizlet handheld into a ready-to-watch pocket theater. Launch 
 - Press `L` and `R` to switch across **Discover**, **Baidu**, **Quark**, **Recent**, and **Settings**, or to flip pages in lists and Pinyin candidates.
 - Press `X` on Discover or inside a cloud drive to open the Chinese Pinyin / Latin search keyboard; during cloud playback, `X` cycles video quality (480p / 720p / Original).
 - Press `Y` to refresh the current catalog or folder, or skip to the next episode / video during playback.
-- `B` only navigates back or deletes text; press the handheld `FN` key anytime to save progress and exit LibreTV.
+- Press `B` to go back or delete text. Press the handheld `FN` key anytime to save progress and exit PalmReel.
 - Your watch history, cached covers, settings, and cloud sessions (`cloud.json`, mode `0600`) stay inside `GIZLET_SAVE_DIR` and can be cleared anytime from Settings.
 
 ## Credits

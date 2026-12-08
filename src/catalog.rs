@@ -16,8 +16,10 @@ const DOUBAN_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/5
 const PROBE_WORKERS: usize = 6;
 const SEARCH_SOURCE_LIMIT: usize = 12;
 const SEARCH_WORKERS: usize = 6;
-const VOD_CATEGORY_LIMIT: usize = 24;
+const VOD_CATEGORY_LIMIT: usize = 128;
 const VOD_PAGE_ITEM_LIMIT: usize = 30;
+const VOD_FALLBACK_LIMIT: usize = 4;
+const VOD_FALLBACK_TIMEOUT: Duration = Duration::from_secs(5);
 const CACHED_PLAY_URL_MAX_BYTES: usize = 8192;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -113,9 +115,21 @@ pub struct VodCategory {
     pub name: String,
 }
 
+impl VodCategory {
+    pub fn group_id(&self) -> &str {
+        if self.parent_id.is_empty() || self.parent_id == "0" {
+            &self.id
+        } else {
+            &self.parent_id
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VodCard {
     pub film: Film,
+    #[serde(default)]
+    pub type_id: Option<String>,
     #[serde(default)]
     pub type_name: Option<String>,
     #[serde(default)]
@@ -131,6 +145,18 @@ pub struct VodCatalogPage {
     pub total: usize,
     pub categories: Vec<VodCategory>,
     pub items: Vec<VodCard>,
+}
+
+impl VodCatalogPage {
+    pub fn has_no_titles(&self) -> bool {
+        self.items.is_empty() && self.total == 0
+    }
+}
+
+pub struct VodSelection {
+    pub category_id: Option<String>,
+    pub catalog: VodCatalogPage,
+    pub empty_categories: Vec<String>,
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -1272,11 +1298,74 @@ fn search_single_direct_source(
     Ok(films)
 }
 
-pub fn fetch_source_catalog(
+pub fn fetch_vod_selection(
+    source: &Source,
+    category_id: Option<&str>,
+    page: usize,
+    need_categories: bool,
+    cached_empty: Option<VodCatalogPage>,
+    child_ids: &[String],
+) -> Result<VodSelection, api::Error> {
+    let catalog = match cached_empty {
+        Some(empty) => empty,
+        None => fetch_source_catalog(source, category_id, page, need_categories)?,
+    };
+    let mut selection = VodSelection {
+        category_id: category_id.map(str::to_owned),
+        catalog,
+        empty_categories: Vec::new(),
+    };
+    if page != 1 || !selection.catalog.has_no_titles() {
+        return Ok(selection);
+    }
+
+    let deadline = Instant::now() + VOD_FALLBACK_TIMEOUT;
+    for child in child_ids.iter().take(VOD_FALLBACK_LIMIT) {
+        let Some(timeout) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        match fetch_source_catalog_with_timeout(source, Some(child), 1, false, timeout) {
+            Ok(filtered) if filtered.has_no_titles() => {
+                selection.empty_categories.push(child.clone());
+            }
+            Ok(mut filtered) => {
+                if filtered.items.is_empty() {
+                    continue;
+                }
+                if let Some(parent) = selection.category_id.replace(child.clone()) {
+                    selection.empty_categories.push(parent);
+                }
+                filtered.categories = std::mem::take(&mut selection.catalog.categories);
+                selection.catalog = filtered;
+                break;
+            }
+            Err(_) => {}
+        }
+    }
+    Ok(selection)
+}
+
+fn fetch_source_catalog(
     source: &Source,
     type_id: Option<&str>,
     page: usize,
     need_categories: bool,
+) -> Result<VodCatalogPage, api::Error> {
+    fetch_source_catalog_with_timeout(
+        source,
+        type_id,
+        page,
+        need_categories,
+        Duration::from_secs(10),
+    )
+}
+
+fn fetch_source_catalog_with_timeout(
+    source: &Source,
+    type_id: Option<&str>,
+    page: usize,
+    need_categories: bool,
+    timeout: Duration,
 ) -> Result<VodCatalogPage, api::Error> {
     let page_num = page.max(1);
     let page_text = page_num.to_string();
@@ -1285,7 +1374,7 @@ pub fn fetch_source_catalog(
         query_pairs.push(("t", category_id));
     }
     let url = build_maccms_url(&source.url, &query_pairs)?;
-    let http = api::redirect_agent(Duration::from_secs(10), 5);
+    let http = api::redirect_agent(timeout, 5);
     let response = http
         .get(url.as_str())
         .header("User-Agent", DOUBAN_UA)
@@ -1306,7 +1395,11 @@ pub fn fetch_source_catalog(
     let parsed: MacCmsList =
         parse_json_slice(&body).map_err(|_| api::Error::InvalidResponse)?;
 
-    let mut categories = parse_maccms_categories(&parsed.class);
+    let mut categories = if need_categories {
+        parse_maccms_categories(&parsed.class)
+    } else {
+        Vec::new()
+    };
     if need_categories && categories.is_empty() {
         if let Ok(list_url) = build_maccms_url(&source.url, &[("ac", "list")]) {
             let list_http = api::redirect_agent(Duration::from_secs(6), 5);
@@ -1348,6 +1441,7 @@ pub fn fetch_source_catalog(
             .as_deref()
             .map(|text| api::display_text(text, 36))
             .filter(|text| !text.is_empty());
+        let type_id = item.type_id.as_ref().and_then(json_id);
         let type_name = json_string(item.type_name.as_ref())
             .map(|value| api::display_text(&value, 24))
             .filter(|value| !value.is_empty());
@@ -1374,6 +1468,7 @@ pub fn fetch_source_catalog(
                 year,
                 remarks,
             },
+            type_id,
             type_name,
             synopsis,
             raw_play_url,
@@ -1494,35 +1589,116 @@ fn is_adult_category_name(name: &str) -> bool {
 
 fn parse_maccms_categories(entries: &[MacCmsClass]) -> Vec<VodCategory> {
     let mut seen = HashSet::new();
-    let mut top_level = Vec::new();
-    let mut children = Vec::new();
-    for entry in entries {
-        let Some(id) = json_id(&entry.type_id) else {
-            continue;
-        };
-        let name = api::display_text(entry.type_name.trim(), 24);
-        if name.is_empty() || is_adult_category_name(&name) || !seen.insert(id.clone()) {
-            continue;
-        }
-        let parent_id = entry
-            .type_pid
-            .as_ref()
-            .and_then(json_id)
-            .unwrap_or_else(|| "0".to_owned());
-        let category = VodCategory {
-            id,
-            parent_id: parent_id.clone(),
-            name,
-        };
-        if parent_id.is_empty() || parent_id == "0" {
-            top_level.push(category);
-        } else {
-            children.push(category);
-        }
+    let categories = entries
+        .iter()
+        .filter_map(|entry| {
+            let id = json_id(&entry.type_id)?;
+            let name = api::display_text(entry.type_name.trim(), 24);
+            if id == "0"
+                || name.is_empty()
+                || is_adult_category_name(&name)
+                || !seen.insert(id.clone())
+            {
+                return None;
+            }
+            Some(VodCategory {
+                id,
+                parent_id: entry
+                    .type_pid
+                    .as_ref()
+                    .and_then(json_id)
+                    .unwrap_or_default(),
+                name,
+            })
+        })
+        .take(VOD_CATEGORY_LIMIT)
+        .collect();
+    group_vod_categories(categories)
+}
+
+pub fn group_vod_categories(mut categories: Vec<VodCategory>) -> Vec<VodCategory> {
+    let groups: Vec<_> = {
+        let ids: HashSet<_> = categories
+            .iter()
+            .map(|category| category.id.as_str())
+            .collect();
+        let named_roots: HashMap<_, _> = categories
+            .iter()
+            .filter(|category| {
+                category.group_id() == category.id || !ids.contains(category.group_id())
+            })
+            .filter_map(|category| {
+                named_vod_group(&category.name).map(|name| (name, category.id.as_str()))
+            })
+            .collect();
+        let parents: HashMap<_, _> = categories
+            .iter()
+            .filter_map(|category| {
+                let explicit = category.group_id();
+                let parent = if explicit != category.id && ids.contains(explicit) {
+                    explicit
+                } else {
+                    *regional_vod_group(&category.name).and_then(|name| named_roots.get(name))?
+                };
+                Some((category.id.as_str(), parent))
+            })
+            .collect();
+        categories
+            .iter()
+            .map(|category| {
+                let mut root = category.id.as_str();
+                for _ in 0..categories.len() {
+                    let Some(&parent) = parents.get(root) else {
+                        return if root == category.id {
+                            String::new()
+                        } else {
+                            root.to_owned()
+                        };
+                    };
+                    root = parent;
+                }
+                String::new()
+            })
+            .collect()
+    };
+    for (category, group) in categories.iter_mut().zip(groups) {
+        category.parent_id = group;
     }
-    top_level.extend(children);
-    top_level.truncate(VOD_CATEGORY_LIMIT);
-    top_level
+    categories.sort_by_key(|category| {
+        if category.group_id() != category.id {
+            return 5;
+        }
+        match named_vod_group(&category.name) {
+            Some("电影") => 0,
+            Some("连续剧") => 1,
+            Some("综艺") => 2,
+            Some("动漫") => 3,
+            _ => 4,
+        }
+    });
+    categories
+}
+
+fn named_vod_group(name: &str) -> Option<&'static str> {
+    match name {
+        "电影" | "电影片" | "Movies" => Some("电影"),
+        "连续剧" | "电视剧" | "TV Shows" => Some("连续剧"),
+        "综艺" | "综艺节目" | "综艺片" | "Variety" => Some("综艺"),
+        "动漫" | "动画" | "动画片" | "Anime" => Some("动漫"),
+        _ => None,
+    }
+}
+
+fn regional_vod_group(name: &str) -> Option<&'static str> {
+    let kind = [
+        "大陆", "内地", "国产", "港台", "香港", "台湾", "日韩", "韩国", "日本", "欧美", "海外",
+    ]
+    .into_iter()
+    .find_map(|region| name.strip_prefix(region))?;
+    match kind {
+        "剧" => Some("连续剧"),
+        _ => named_vod_group(kind),
+    }
 }
 
 pub fn detail_direct_source(film: &Film, source: &Source) -> Result<Detail, api::Error> {
@@ -1583,6 +1759,8 @@ struct MacCmsItem {
     vod_id: serde_json::Value,
     #[serde(default)]
     vod_name: String,
+    #[serde(default)]
+    type_id: Option<serde_json::Value>,
     #[serde(default)]
     type_name: Option<serde_json::Value>,
     #[serde(default)]
@@ -1956,17 +2134,41 @@ mod tests {
                 };
                 let req_url = request.url().to_owned();
                 let body = if req_url.contains("ac=list") {
-                    r#"{
-                        "class": [
-                            {"type_id": 6, "type_pid": 1, "type_name": "动作片"},
-                            {"type_id": 1, "type_pid": 0, "type_name": "电影"},
-                            {"type_id": "2", "type_pid": "0", "type_name": "连续剧"},
-                            {"type_id": 99, "type_pid": 0, "type_name": "伦理片"},
-                            {"type_id": 100, "type_pid": 0, "type_name": "午夜福利"},
-                            {"type_id": 1, "type_pid": 0, "type_name": "重复电影"}
-                        ],
-                        "list": []
-                    }"#
+                    let mut classes = vec![
+                        serde_json::json!({"type_id": 6, "type_pid": 1, "type_name": "动作片"}),
+                        serde_json::json!({"type_id": 1, "type_pid": 0, "type_name": "电影"}),
+                        serde_json::json!({"type_id": "2", "type_pid": "0", "type_name": "连续剧"}),
+                        serde_json::json!({"type_id": 3, "type_pid": 0, "type_name": "综艺"}),
+                        serde_json::json!({"type_id": 7, "type_pid": 3, "type_name": "港台综艺"}),
+                        serde_json::json!({"type_id": 8, "type_pid": 3, "type_name": "欧美综艺"}),
+                        serde_json::json!({"type_id": 99, "type_pid": 0, "type_name": "伦理片"}),
+                        serde_json::json!({"type_id": 100, "type_pid": 0, "type_name": "午夜福利"}),
+                        serde_json::json!({"type_id": 1, "type_pid": 0, "type_name": "重复电影"}),
+                    ];
+                    classes.extend((30..60).map(|id| {
+                        serde_json::json!({"type_id": id, "type_name": format!("分类{id}")})
+                    }));
+                    classes.push(serde_json::json!({"type_id": "9", "type_name": "大陆综艺"}));
+                    serde_json::json!({"class": classes, "list": []}).to_string()
+                } else if req_url.contains("t=7") {
+                    request.respond(Response::empty(503)).expect("error response");
+                    continue;
+                } else if req_url.contains("t=3") || req_url.contains("t=8") {
+                    r#"{"page":1,"pagecount":0,"total":"0","list":[]}"#.to_owned()
+                } else if req_url.contains("t=9") {
+                    let page = if req_url.contains("pg=2") { 2 } else { 1 };
+                    serde_json::json!({
+                        "page": page,
+                        "pagecount": 2,
+                        "total": 2,
+                        "list": [{
+                            "vod_id": 300 + page,
+                            "vod_name": format!("综艺样片{page}"),
+                            "type_id": 9,
+                            "type_name": "大陆综艺"
+                        }]
+                    })
+                    .to_string()
                 } else if req_url.contains("t=6") {
                     r#"{
                         "page": "1",
@@ -1983,7 +2185,7 @@ mod tests {
                                 "vod_play_url": "正片$https://cdn.example.test/jw.m3u8"
                             }
                         ]
-                    }"#
+                    }"#.to_owned()
                 } else if req_url.contains("pg=2") {
                     r#"{
                         "page": 2,
@@ -1999,7 +2201,7 @@ mod tests {
                                 "vod_remarks": "BD1080P"
                             }
                         ]
-                    }"#
+                    }"#.to_owned()
                 } else {
                     r#"{
                         "page": "1",
@@ -2017,7 +2219,7 @@ mod tests {
                                 "vod_play_url": "第01集$https://cdn.example.test/ep1.m3u8#第02集$https://cdn.example.test/ep2.m3u8"
                             }
                         ]
-                    }"#
+                    }"#.to_owned()
                 };
                 let response = Response::from_string(body).with_header(
                     Header::from_bytes("Content-Type", "application/json").expect("header"),
@@ -2039,7 +2241,32 @@ mod tests {
         assert_eq!(page1.page_count, 2);
         assert_eq!(page1.total, 2);
         let cat_names: Vec<&str> = page1.categories.iter().map(|cat| cat.name.as_str()).collect();
-        assert_eq!(cat_names, vec!["电影", "连续剧", "动作片"]);
+        assert_eq!(&cat_names[..3], &["电影", "连续剧", "综艺"]);
+        assert_eq!(cat_names.len(), 37);
+        assert!(!cat_names.contains(&"伦理片"));
+        let child_ids: Vec<_> = page1
+            .categories
+            .iter()
+            .filter(|category| category.id != "3" && category.group_id() == "3")
+            .map(|category| category.id.clone())
+            .collect();
+        assert_eq!(child_ids, ["7", "8", "9"]);
+        let variety = fetch_vod_selection(&source, Some("3"), 1, false, None, &child_ids)
+            .expect("open empty variety group");
+        assert_eq!(variety.category_id.as_deref(), Some("9"));
+        assert_eq!(variety.empty_categories, ["8", "3"]);
+        assert_eq!(variety.catalog.items[0].type_id.as_deref(), Some("9"));
+        assert_eq!(variety.catalog.items[0].film.name, "综艺样片1");
+        assert_eq!(variety.catalog.page_count, 2);
+        let variety_page2 = fetch_vod_selection(&source, Some("9"), 2, false, None, &[])
+            .expect("open second page of resolved category");
+        assert_eq!(variety_page2.catalog.items[0].film.name, "综艺样片2");
+        let variety_page1 = fetch_vod_selection(&source, Some("9"), 1, false, None, &[])
+            .expect("open subcategory directly");
+        assert_eq!(
+            variety_page1.catalog.items[0].film.vod_id,
+            variety.catalog.items[0].film.vod_id
+        );
         assert_eq!(page1.items.len(), 1);
         assert_eq!(page1.items[0].film.name, "三体");
         assert_eq!(

@@ -53,7 +53,7 @@ case "$mode" in
         if [[ $# -gt 0 ]]; then
             for target in "$@"; do
                 if [[ "$target" != "aarch64-unknown-linux-gnu" ]]; then
-                    printf 'Unsupported target %s: LibreTV only packages for Gizlet OS (aarch64-unknown-linux-gnu) because playback relies on Runtime 1 GStreamer.\n' "$target" >&2
+                    printf 'Unsupported target %s: PalmReel only packages for Gizlet OS (aarch64-unknown-linux-gnu) because playback relies on Runtime 1 GStreamer.\n' "$target" >&2
                     exit 2
                 fi
             done

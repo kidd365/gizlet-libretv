@@ -4,7 +4,7 @@ use crate::cloud::{self, Provider};
 use crate::input::{Editor, Purpose};
 use crate::playback;
 use crate::store::HOME_SOURCE_HOT;
-use crate::{App, Msg, Notice, QrPhase, Route, Tab};
+use crate::{app_name, App, Msg, Notice, QrPhase, Route, Tab};
 use rayui::ffi::Color;
 use rayui::keyboard::Key;
 use rayui::prelude::*;
@@ -59,19 +59,15 @@ pub(super) fn view(app: &App) -> Element<Msg> {
             _ => Some(tr(english, "回发现", "Discover")),
         };
         let home_ready = match app.tab {
-            Tab::Discover => {
-                if app.is_vod_home_active() {
-                    app.current_vod_page()
-                        .is_some_and(|page| !page.items.is_empty())
-                } else {
-                    !app.current_posters().is_empty()
-                }
-            }
+            Tab::Discover => app.active_home_source().map_or_else(
+                || !app.current_posters().is_empty(),
+                |source| app.vod_home_ready(source.key),
+            ),
             Tab::Baidu => !app.cloud_pane(Provider::Baidu).items.is_empty(),
             Tab::Quark => !app.cloud_pane(Provider::Quark).items.is_empty(),
             Tab::Recent | Tab::Settings => true,
         };
-        let mut home = page("LibreTV")
+        let mut home = page(app_name(english))
             .brand()
             .key(("home", app.tab.index(), home_ready))
             .tabs(labels, app.tab.index(), |index| {
@@ -145,12 +141,19 @@ fn discover(app: &App) -> Element<Msg> {
     let show_sources =
         !app.direct_home_sources().is_empty() || !app.library.source_manifest.is_empty();
     let active_source = app.active_home_source();
+    let groups = active_source
+        .as_ref()
+        .map(|source| app.vod_groups(&source.key))
+        .unwrap_or_default();
+    let group_id = active_source
+        .as_ref()
+        .and_then(|source| app.current_vod_group(&source.key));
 
-    let category_chip = |label: &str, selected: bool, message| {
+    let category_chip = |label: &str, selected: bool, focus: bool, message| {
         let item = chip(label, selected)
             .on_press(message)
             .on_secondary(Msg::Edit(Purpose::Search), search_hint);
-        if selected && app.category_focus.is_some() {
+        if focus && selected && app.category_focus.is_some() {
             item.autofocus()
         } else {
             item
@@ -161,14 +164,16 @@ fn discover(app: &App) -> Element<Msg> {
             category_chip(
                 tr(english, "全部", "All"),
                 app.vod_selected_category.is_none(),
+                true,
                 Msg::SelectVodCategory(None),
             )
             .key(("vod-cat-all", source.key.as_str())),
         )
-        .chain(app.current_vod_categories().iter().map(|category| {
+        .chain(groups.iter().map(|category| {
             category_chip(
                 &short(&category.name, 8),
-                app.vod_selected_category.as_deref() == Some(category.id.as_str()),
+                group_id == Some(category.id.as_str()),
+                true,
                 Msg::SelectVodCategory(Some(category.id.clone())),
             )
             .key(("vod-cat", source.key.as_str(), category.id.as_str()))
@@ -181,6 +186,7 @@ fn discover(app: &App) -> Element<Msg> {
                 category_chip(
                     category.label(english),
                     category == app.category,
+                    true,
                     Msg::SelectCategory(category),
                 )
                 .key(("cat", category as u8))
@@ -226,7 +232,7 @@ fn discover(app: &App) -> Element<Msg> {
                 .on_secondary(Msg::Edit(Purpose::Search), search_hint),
             spacer().fill_width(),
         ];
-        if active_source.is_none() || !app.current_vod_categories().is_empty() {
+        if active_source.is_none() || !groups.is_empty() {
             toolbar.push(quiet(tr(english, "L2 / R2 切分类", "L2 / R2 Categories")));
         }
         toolbar.push(search);
@@ -255,6 +261,48 @@ fn discover(app: &App) -> Element<Msg> {
     }
 
     if let Some(source) = active_source {
+        let mut has_subcategories = false;
+        if let Some(group_id) = group_id {
+            let children = app.vod_children(&source.key, group_id);
+            has_subcategories = !children.is_empty();
+            if has_subcategories {
+                let direct = (!app.is_vod_category_empty(&source.key, group_id)).then(|| {
+                    category_chip(
+                        tr(english, "本类影片", "Main category"),
+                        app.vod_selected_category.as_deref() == Some(group_id),
+                        false,
+                        Msg::SelectVodCategory(Some(group_id.to_owned())),
+                    )
+                    .key(("vod-direct", source.key.as_str(), group_id))
+                });
+                let subdivisions = direct.into_iter().chain(children.into_iter().map(
+                    |child| {
+                        category_chip(
+                            &short(&child.name, 12),
+                            app.vod_selected_category.as_deref() == Some(child.id.as_str()),
+                            false,
+                            Msg::SelectVodCategory(Some(child.id.clone())),
+                        )
+                        .key(("vod-child", source.key.as_str(), child.id.as_str()))
+                    },
+                ));
+                body = body.child(
+                    row([
+                        quiet(tr(english, "细分", "Subcategories")),
+                        row(subdivisions)
+                            .gap(8.0)
+                            .padding(Insets::xy(8.0, 6.0))
+                            .align(Align::Center)
+                            .fill_width()
+                            .scroll(),
+                    ])
+                    .key(("vod-subcategories", source.key.as_str(), group_id))
+                    .padding(Insets::xy(SCROLL_CONTROL_PAD, 0.0))
+                    .align(Align::Center)
+                    .fill_width(),
+                );
+            }
+        }
         let current_page = app.current_vod_page();
         let items = current_page
             .map(|page| page.items.as_slice())
@@ -301,7 +349,13 @@ fn discover(app: &App) -> Element<Msg> {
                         .fill_width(),
                     );
             } else {
-                let empty_msg = if app.vod_selected_category.is_some() {
+                let empty_msg = if has_subcategories {
+                    tr(
+                        english,
+                        "本类暂无影片，可以选上方细分分类。",
+                        "No titles here. Try one of the subcategories above.",
+                    )
+                } else if app.vod_selected_category.is_some() {
                     tr(
                         english,
                         "当前分类暂无影片，可切换其他分类或回到「全部」。",
@@ -368,7 +422,7 @@ fn discover(app: &App) -> Element<Msg> {
                     let mut card_tile =
                         tile(short(&card.film.name, 18), accent_color(&card.film.name))
                             .key(("vod-card", source.key.as_str(), cat_key, page_num, index))
-                            .height(Size::Fixed(295.0))
+                            .height(Size::Fixed(if has_subcategories { 268.0 } else { 295.0 }))
                             .on_press_hint(
                                 Msg::OpenVodCard(index),
                                 tr(english, "选集播放", "Episodes"),
@@ -1511,8 +1565,8 @@ fn settings_tab(app: &App) -> Element<Msg> {
         .children(notice(app))
         .child(quiet(tr(
             english,
-            "提示：随时按掌机 FN 键退出整个 LibreTV。",
-            "Tip: Press the handheld FN key anytime to exit LibreTV.",
+            "随时按掌机 FN 键退出掌帧。",
+            "Press the handheld FN key anytime to exit PalmReel.",
         )))
 }
 
@@ -1944,7 +1998,7 @@ fn edit(app: &App, editor: &Editor) -> Element<Msg> {
 fn player(app: &App) -> Element<Msg> {
     let english = app.english;
     let Some(active) = app.active.as_ref() else {
-        return page("LibreTV").on_back(Msg::Back).into();
+        return page(app_name(english)).on_back(Msg::Back).into();
     };
     let media = &active.media;
     let title = short(&active.title(), 38);

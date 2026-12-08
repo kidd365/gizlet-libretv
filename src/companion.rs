@@ -1,4 +1,5 @@
 use crate::api::Source;
+use crate::app_name;
 use crate::catalog::{self, SourceProbeResult};
 use serde::Serialize;
 use std::io::Read;
@@ -483,7 +484,7 @@ fn render_page(
     ) = if english {
         (
             "en",
-            "LibreTV Handheld Setup",
+            "Handheld Setup",
             "Local LAN only. Submit to sync with your handheld immediately.",
             "Baidu Netdisk Cookie",
             if has_baidu {
@@ -509,7 +510,7 @@ fn render_page(
     } else {
         (
             "zh-CN",
-            "LibreTV 掌机配置助手",
+            "掌机配置助手",
             "仅在当前局域网内生效，提交后立即同步到掌机。",
             "百度网盘 Cookie",
             if has_baidu {
@@ -533,6 +534,7 @@ fn render_page(
             "保存到掌机",
         )
     };
+    let title = format!("{} · {title}", app_name(english));
     format!(
         r#"<!doctype html>
 <html lang="{lang}">

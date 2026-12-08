@@ -12,7 +12,9 @@ mod store;
 mod ui;
 
 use crate::api::{Client, Detail, Episode, Film, Session, Source};
-use crate::catalog::{CatalogCache, Category, PosterItem, VodCard, VodCatalogPage, VodCategory};
+use crate::catalog::{
+    CatalogCache, Category, PosterItem, VodCard, VodCatalogPage, VodCategory, VodSelection,
+};
 use crate::cloud::{Account, Accounts, Item as CloudItem, Listing, Provider, QrStart, QrStatus, Stream};
 use crate::companion::{Companion, ConfigUpdate};
 use crate::input::{CategoryTriggers, Dictionary, Editor, Purpose};
@@ -35,6 +37,14 @@ const AUTO_NEXT_DELAY: Duration = Duration::from_secs(3);
 const TOAST_TTL: Duration = Duration::from_secs(3);
 static EXIT: AtomicBool = AtomicBool::new(false);
 const BTN_MODE: usize = 0x13c;
+
+pub(crate) fn app_name(english: bool) -> &'static str {
+    if english {
+        "PalmReel"
+    } else {
+        "掌帧"
+    }
+}
 
 struct FnEdgeDetector {
     was_down: bool,
@@ -676,8 +686,9 @@ pub(crate) struct App {
     discover_gen: u64,
     discover_task: Option<(u64, Category, Receiver<Result<Vec<PosterItem>, api::Error>>)>,
     pub(crate) selected_poster: Option<PosterItem>,
-    pub(crate) vod_categories: HashMap<String, Vec<VodCategory>>,
-    pub(crate) vod_pages: HashMap<(String, Option<String>, usize), VodCatalogPage>,
+    vod_categories: HashMap<String, Vec<VodCategory>>,
+    vod_empty_categories: HashMap<String, HashSet<String>>,
+    vod_pages: HashMap<(String, Option<String>, usize), VodCatalogPage>,
     pub(crate) vod_selected_category: Option<String>,
     pub(crate) vod_page: usize,
     pub(crate) vod_loading: bool,
@@ -688,7 +699,7 @@ pub(crate) struct App {
         String,
         Option<String>,
         usize,
-        Receiver<Result<VodCatalogPage, api::Error>>,
+        Receiver<Result<VodSelection, api::Error>>,
     )>,
     // Cloud drives
     pub(crate) cloud_panes: [CloudPane; 2],
@@ -829,6 +840,7 @@ impl App {
             discover_task: None,
             selected_poster: None,
             vod_categories: HashMap::new(),
+            vod_empty_categories: HashMap::new(),
             vod_pages: HashMap::new(),
             vod_selected_category: None,
             vod_page: 1,
@@ -922,20 +934,79 @@ impl App {
         self.active_home_source().is_some()
     }
 
-    pub(crate) fn current_vod_categories(&self) -> &[VodCategory] {
-        let Some(source) = self.active_home_source() else {
-            return &[];
-        };
+    fn source_vod_categories(&self, source_key: &str) -> &[VodCategory] {
         self.vod_categories
-            .get(&source.key)
+            .get(source_key)
             .map(Vec::as_slice)
             .unwrap_or(&[])
+    }
+
+    pub(crate) fn current_vod_group(&self, source_key: &str) -> Option<&str> {
+        let selected = self.vod_selected_category.as_deref()?;
+        self.source_vod_categories(source_key)
+            .iter()
+            .find(|category| category.id == selected)
+            .map(|category| category.group_id())
+    }
+
+    fn is_vod_category_empty(&self, source_key: &str, category_id: &str) -> bool {
+        self.vod_empty_categories
+            .get(source_key)
+            .is_some_and(|empty| empty.contains(category_id))
+    }
+
+    pub(crate) fn vod_groups(&self, source_key: &str) -> Vec<&VodCategory> {
+        let categories = self.source_vod_categories(source_key);
+        let selected = self.current_vod_group(source_key);
+        categories
+            .iter()
+            .filter(|category| {
+                category.group_id() == category.id
+                    && (selected == Some(category.id.as_str())
+                        || !self.is_vod_category_empty(source_key, &category.id)
+                        || categories.iter().any(|child| {
+                            child.id != category.id
+                                && child.group_id() == category.id
+                                && !self.is_vod_category_empty(source_key, &child.id)
+                        }))
+            })
+            .collect()
+    }
+
+    pub(crate) fn vod_children(&self, source_key: &str, group_id: &str) -> Vec<&VodCategory> {
+        let mut children: Vec<_> = self.source_vod_categories(source_key)
+            .iter()
+            .filter(|category| {
+                category.id != group_id
+                    && category.group_id() == group_id
+                    && (Some(category.id.as_str()) == self.vod_selected_category.as_deref()
+                        || !self.is_vod_category_empty(source_key, &category.id))
+            })
+            .collect();
+        if let Some(first_page) = self.vod_pages.get(&(source_key.to_owned(), None, 1)) {
+            children.sort_by_key(|category| {
+                !first_page
+                    .items
+                    .iter()
+                    .any(|item| match item.type_id.as_deref() {
+                        Some(id) => id == category.id,
+                        None => item.type_name.as_deref() == Some(category.name.as_str()),
+                    })
+            });
+        }
+        children
     }
 
     pub(crate) fn current_vod_page(&self) -> Option<&VodCatalogPage> {
         let source = self.active_home_source()?;
         self.vod_pages
             .get(&(source.key, self.vod_selected_category.clone(), self.vod_page))
+    }
+
+    pub(crate) fn vod_home_ready(&self, source_key: String) -> bool {
+        self.vod_pages
+            .get(&(source_key, None, 1))
+            .is_some_and(|page| !page.items.is_empty())
     }
 
     fn restore_cached_vod_home(&mut self, source_key: &str) {
@@ -945,7 +1016,7 @@ impl App {
         if !self.catalog_cache.source_categories.is_empty() {
             self.vod_categories.insert(
                 source_key.to_owned(),
-                self.catalog_cache.source_categories.clone(),
+                catalog::group_vod_categories(self.catalog_cache.source_categories.clone()),
             );
         }
         if !self.catalog_cache.source_items.is_empty() {
@@ -956,8 +1027,8 @@ impl App {
                     page: 1,
                     page_count: 1,
                     total: cached_items.len(),
-                    categories: self.catalog_cache.source_categories.clone(),
                     items: cached_items.clone(),
+                    ..VodCatalogPage::default()
                 },
             );
             self.enqueue_vod_covers(&cached_items);
@@ -975,6 +1046,7 @@ impl App {
         if clear_cache {
             self.vod_pages.clear();
             self.vod_categories.clear();
+            self.vod_empty_categories.clear();
         }
     }
 
@@ -1001,10 +1073,28 @@ impl App {
         let category_id = self.vod_selected_category.clone();
         let page = self.vod_page.max(1);
         let need_categories = force_categories
+            || (page == 1 && category_id.is_none())
             || self
                 .vod_categories
                 .get(&source_key)
                 .is_none_or(Vec::is_empty);
+        let child_ids: Vec<_> = category_id
+            .as_deref()
+            .filter(|_| page == 1)
+            .into_iter()
+            .flat_map(|group_id| self.vod_children(&source_key, group_id))
+            .map(|category| category.id.clone())
+            .collect();
+        let cached_empty = category_id
+            .as_deref()
+            .filter(|category| {
+                page == 1 && !need_categories && self.is_vod_category_empty(&source_key, category)
+            })
+            .map(|_| VodCatalogPage {
+                page: 1,
+                page_count: 1,
+                ..VodCatalogPage::default()
+            });
         self.vod_gen += 1;
         let generation = self.vod_gen;
         self.vod_loading = true;
@@ -1014,11 +1104,13 @@ impl App {
         let spawn = std::thread::Builder::new()
             .name("libretv-vod-home".into())
             .spawn(move || {
-                let result = catalog::fetch_source_catalog(
+                let result = catalog::fetch_vod_selection(
                     &source,
                     category_for_thread.as_deref(),
                     page,
                     need_categories,
+                    cached_empty,
+                    &child_ids,
                 );
                 let _ = sender.send(result);
             });
@@ -1035,7 +1127,7 @@ impl App {
         source_key: String,
         category_id: Option<String>,
         page: usize,
-        result: Result<VodCatalogPage, api::Error>,
+        result: Result<VodSelection, api::Error>,
     ) {
         self.vod_loading = false;
         let is_current = self
@@ -1044,15 +1136,33 @@ impl App {
             && self.vod_selected_category == category_id
             && self.vod_page == page;
         match result {
-            Ok(catalog_page) => {
+            Ok(VodSelection {
+                category_id: resolved_category,
+                catalog: mut catalog_page,
+                empty_categories,
+            }) => {
                 self.vod_error = None;
                 if !catalog_page.categories.is_empty() {
                     self.vod_categories
-                        .insert(source_key.clone(), catalog_page.categories.clone());
+                        .insert(source_key.clone(), std::mem::take(&mut catalog_page.categories));
+                }
+                let empty = self
+                    .vod_empty_categories
+                    .entry(source_key.clone())
+                    .or_default();
+                empty.extend(empty_categories);
+                if let Some(resolved_id) = resolved_category.as_ref() {
+                    if page == 1 && catalog_page.has_no_titles() {
+                        empty.insert(resolved_id.clone());
+                    } else if !catalog_page.items.is_empty() {
+                        empty.remove(resolved_id);
+                    }
                 }
                 let items_for_covers = catalog_page.items.clone();
-                self.vod_pages
-                    .insert((source_key.clone(), category_id.clone(), page), catalog_page);
+                self.vod_pages.insert(
+                    (source_key.clone(), resolved_category.clone(), page),
+                    catalog_page,
+                );
                 if category_id.is_none() && page == 1 {
                     let cached_categories = self.vod_categories.get(&source_key).cloned();
                     self.catalog_cache.set_source_catalog(
@@ -1063,6 +1173,7 @@ impl App {
                     let _ = self.store.save_catalog_cache(&self.catalog_cache);
                 }
                 if is_current {
+                    self.vod_selected_category = resolved_category;
                     self.enqueue_vod_covers(&items_for_covers);
                 }
             }
@@ -1157,6 +1268,23 @@ impl App {
     }
 
     fn select_vod_category(&mut self, category_id: Option<String>) {
+        let category_id = self
+            .active_home_source()
+            .zip(category_id.as_deref())
+            .and_then(|(source, category)| {
+                if !self.is_vod_category_empty(&source.key, category) {
+                    return None;
+                }
+                self.vod_children(&source.key, category)
+                    .into_iter()
+                    .find(|child| {
+                        self.vod_pages
+                            .get(&(source.key.clone(), Some(child.id.clone()), 1))
+                            .is_some_and(|page| !page.items.is_empty())
+                    })
+                    .map(|child| child.id.clone())
+            })
+            .or(category_id);
         if self.vod_selected_category == category_id
             && self.vod_page == 1
             && (self.vod_loading || self.current_vod_page().is_some())
@@ -1169,7 +1297,11 @@ impl App {
         self.vod_error = None;
         self.vod_selected_category = category_id;
         self.vod_page = 1;
-        if let Some(items) = self.current_vod_page().map(|page| page.items.clone()) {
+        if let Some(items) = self
+            .current_vod_page()
+            .filter(|page| !page.has_no_titles() || self.vod_selected_category.is_none())
+            .map(|page| page.items.clone())
+        {
             self.enqueue_vod_covers(&items);
         } else {
             self.load_vod_home(false);
@@ -1177,14 +1309,13 @@ impl App {
     }
 
     fn step_discover_category(&mut self, step: i8) -> bool {
-        if self.is_vod_home_active() {
-            let categories = self.current_vod_categories();
+        if let Some(source) = self.active_home_source() {
+            let categories = self.vod_groups(&source.key);
             if categories.is_empty() {
                 return false;
             }
             let selected = self
-                .vod_selected_category
-                .as_deref()
+                .current_vod_group(&source.key)
                 .and_then(|id| categories.iter().position(|category| category.id == id))
                 .map_or(0, |index| index + 1);
             let next = step_category(selected, step, categories.len() + 1);
@@ -2771,6 +2902,10 @@ impl App {
 impl rayui::App for App {
     type Msg = Msg;
 
+    fn title(&self) -> String {
+        app_name(self.english).into()
+    }
+
     fn sounds(&self) -> bool {
         false
     }
@@ -2890,7 +3025,11 @@ impl rayui::App for App {
             Msg::OpenVodCard(index) => self.open_vod_card(index),
             Msg::RefreshDiscover => {
                 self.posters.clear_failed();
-                if self.is_vod_home_active() {
+                if let Some(source) = self.active_home_source() {
+                    self.vod_empty_categories.remove(&source.key);
+                    self.vod_pages.retain(|(key, _, _), page| {
+                        key != &source.key || !page.has_no_titles()
+                    });
                     self.load_vod_home(true);
                 } else {
                     self.discover_fetched.remove(&self.category);
@@ -3787,6 +3926,7 @@ mod tests {
             discover_task: None,
             selected_poster: None,
             vod_categories: HashMap::new(),
+            vod_empty_categories: HashMap::new(),
             vod_pages: HashMap::new(),
             vod_selected_category: None,
             vod_page: 1,

@@ -1,28 +1,28 @@
-# LibreTV for Gizlet OS
+# 掌帧（PalmReel）for Gizlet OS
 
-Rust 编写的 R36S 掌机影视客户端。主页「发现」自动加载已保存的点播源片库。通过左上角「片源」列表选择首页片库，按 `L2` / `R2` 切换分类。应用也支持扫码登录自己的 **百度网盘** 和 **夸克网盘**，并兼容自建 LibreTV v2。
+Rust 编写的 R36S 掌机影视客户端。主页「发现」自动加载已保存的点播源片库。通过左上角「片源」列表选择首页片库，按 `L2` / `R2` 切换大类。应用也支持扫码登录自己的 **百度网盘** 和 **夸克网盘**，并兼容自建 LibreTV v2。
 
 ## 安装
 
 基准系统为 R36S V30 上的 Gizlet OS `v0.4.59` 及配套 Runtime 1。不同屏幕版本的 R36S 应先核对适用镜像。发行版与板型说明见 [Gizlet OS v0.4.59](https://github.com/gizlet/os/releases/tag/v0.4.59) 和 [R36 板级说明](https://github.com/gizlet/os/blob/v0.4.59/boards/gameconsole/r36/README.md)。
 
-已发布的版本可通过 **Gizlet Store** 安装。手动安装时，将 `./scripts/dev.sh package` 在 `dist/` 下生成的 `.gzl` 通过 SSH 或 TF 卡复制为掌机上的 `/home/LibreTV.gzl`，然后在掌机执行以下命令。
+已发布的版本可通过 **Gizlet Store** 安装。旧版安装可在同一商店条目中更新，应用 ID 仍为 `io.github.kidd365.libretv`。手动安装时，将 `./scripts/dev.sh package` 在 `dist/` 下生成的 `.gzl` 通过 SSH 或 TF 卡复制为掌机上的 `/home/PalmReel.gzl`，然后在掌机执行以下命令。
 
 ```sh
-gizlet install /home/LibreTV.gzl
+gizlet install /home/PalmReel.gzl
 gizlet start io.github.kidd365.libretv
 ```
 
-也可以安装后从 Launcher 选择 **LibreTV**。
+也可以安装后从 Launcher 选择 **掌帧**。
 
 ## 支持平台与限制
 
 - **Gizlet OS (`aarch64-unknown-linux-gnu`, `lite`)**：完整支持海报墙发现、百度/夸克网盘扫码登录、局域网伴侣页与 GStreamer 视频解码播放。
-- **为何不提供 Windows / macOS 桌面商店包**：LibreTV 的视频解码管线在运行时按需加载 Linux 共享库 `libgizlet_libretv_media.so`，并依赖 Gizlet OS Runtime 1 预置的 GStreamer 1.22（含 HLS / H.264 / AAC / ALSA 插件）与 `libraylib.so.600`，未在桌面端打包数百 MB 的 Windows/macOS GStreamer 运行时依赖，因此商店仅发布 Gizlet OS 掌机包。Linux 桌面仅用于开发预览与回归测试。
+- **为何不提供 Windows / macOS 桌面商店包**：掌帧的视频解码管线在运行时按需加载 Linux 共享库 `libgizlet_libretv_media.so`，并依赖 Gizlet OS Runtime 1 预置的 GStreamer 1.22（含 HLS / H.264 / AAC / ALSA 插件）与 `libraylib.so.600`，未在桌面端打包数百 MB 的 Windows/macOS GStreamer 运行时依赖，因此商店仅发布 Gizlet OS 掌机包。Linux 桌面仅用于开发预览与回归测试。
 
 ## 核心功能
 
-- **主页片库与动态分类**。保存点播源后，首页展示片库海报墙。按「片源」打开列表，选择已保存的点播源或「热门榜单」，按 `A` 应用并记住选择，按 `B` 取消。按 `L2` / `R2` 切换上一 / 下一分类，首尾循环。点海报进入选集。
+- **主页片库与分组分类**。保存点播源后，首页展示片库海报墙。「片源」列表可切换已保存的点播源或「热门榜单」。按 `L2` / `R2` 在大类间循环切换，按方向键选择第二行的细分分类。大类没有直属影片时会优先尝试有片的子类，例如从「综艺」进入「大陆综艺」。点海报进入选集。
 - **点播流畅起播**。多码率 HLS 优先选低码率，HLS 和 MP4 先预缓冲再推进播放。只提供一个清晰度的片源仍按原流解码，流畅度取决于该流和设备性能。播放结束或退出时，诊断日志记录再缓冲次数和缺帧数。
 - **百度网盘 / 夸克网盘**：用手机对应 App 扫一扫即可直接登录，支持目录浏览、封面墙/列表切换、盘内中文拼音搜索、播完 3 秒自动连播下一集 / 单集重播和断点续播。默认优先 480p 流畅转码流（自动兼容普通/VIP/SVIP 账号，最适合 R36S 640×480 屏幕与 Wi-Fi），可在设置或播放中按 `X` 一键切换 720p / 原画直连。
 - **全屏播放与自动隐藏 HUD**：视频画面全屏 `640×480` 铺满显示，半透明控制栏播放 4 秒后自动隐藏，随时按 `START` 显示/隐藏而不中断播放，错误页提供详细代理与解码诊断信息。
@@ -34,11 +34,11 @@ gizlet start io.github.kidd365.libretv
 | 按键 | 操作 |
 | --- | --- |
 | L / R (L1 / R1) | 在「发现 / 百度网盘 / 夸克网盘 / 最近 / 设置」5 个标签页之间切换，或在列表/拼音中翻页 |
-| L2 / R2 | 在「发现」切换上一 / 下一分类，桌面默认对应 `Z` / `C` |
+| L2 / R2 | 在「发现」切换上一 / 下一大类，桌面默认对应 `Z` / `C` |
 | 方向键 | 在海报墙、网盘封面、剧集和屏幕键盘中移动焦点 |
 | A | 确认或切换播放与暂停 |
 | B | 返回（在网盘子目录或搜索结果中返回上一级；其他标签页返回「发现」；输入页删除字符；不会退出整个程序） |
-| FN | 随时按掌机 `FN` 键保存进度并退出整个 LibreTV |
+| FN | 随时按掌机 `FN` 键保存进度并退出掌帧 |
 | X | 搜片 / 盘内搜索；网盘视频播放时快速切换画质并重试 |
 | Y | 刷新片单或网盘目录；播放时切换下一集 / 下一个视频 |
 | START | 打开「手机扫码配置」局域网页面；全屏播放时显示或隐藏控制栏 |
@@ -97,7 +97,7 @@ gizlet run io.github.kidd365.libretv --probe
 LIBRETV_TRACE=1 gizlet run io.github.kidd365.libretv --smoke http://HOST:PORT/vod.m3u8
 ```
 
-安装 `0.1.2` 后，把 `tools/handheld-check.sh` 和 `tools/sample-pss.sh` 一起复制到掌机的 `/home`。退出正在运行的 LibreTV，在掌机执行下方命令。`HOST:PORT` 填运行样片 HTTP 服务的电脑地址和端口。开发机可在样片目录运行 `python3 -m http.server 8000`。
+安装应用后，把 `tools/handheld-check.sh` 和 `tools/sample-pss.sh` 一起复制到掌机的 `/home`。退出正在运行的掌帧，在掌机执行下方命令。`HOST:PORT` 填运行样片 HTTP 服务的电脑地址和端口。开发机可在样片目录运行 `python3 -m http.server 8000`。
 
 ```sh
 cd /home
