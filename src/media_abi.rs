@@ -1,6 +1,6 @@
 use std::ffi::{c_char, c_void};
 
-pub const ABI: u32 = 4;
+pub const ABI: u32 = 5;
 pub const PAUSE: u32 = 1;
 pub const PLAY: u32 = 2;
 pub const SEEK: u32 = 3;
@@ -8,6 +8,7 @@ pub const SEEK_EXACT: u32 = 4;
 pub const NO_TIME: u64 = u64::MAX;
 
 pub const OPEN_SOFTWARE_DECODE: u32 = 1 << 0;
+pub const OPEN_SMOOTH_VOD: u32 = 1 << 1;
 
 pub const READY: u32 = 1;
 pub const SEEKABLE: u32 = 1 << 1;

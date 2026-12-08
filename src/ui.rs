@@ -3,6 +3,7 @@ use crate::catalog::Category;
 use crate::cloud::{self, Provider};
 use crate::input::{Editor, Purpose};
 use crate::playback;
+use crate::store::HOME_SOURCE_HOT;
 use crate::{App, Msg, Notice, QrPhase, Route, Tab};
 use rayui::ffi::Color;
 use rayui::keyboard::Key;
@@ -78,6 +79,9 @@ pub(super) fn view(app: &App) -> Element<Msg> {
             })
             .body(body)
             .overlay(toast_overlay(app));
+        if app.tab == Tab::Discover && app.home_source_picker_open {
+            home = home.overlay(Some(home_source_picker(app)));
+        }
         if let Some(hint) = back_hint {
             home = home.on_back_hint(Msg::Back, hint);
         }
@@ -113,94 +117,142 @@ fn toast_overlay(app: &App) -> Option<Element<Msg>> {
         .map(|(id, message, _)| toast(message.clone(), ("toast", *id)))
 }
 
+fn home_source_picker(app: &App) -> Element<Msg> {
+    let sources = app.direct_home_sources();
+    let selected = app
+        .active_home_source()
+        .and_then(|active| sources.iter().position(|source| source.key == active.key))
+        .map_or(0, |index| index + 1);
+    let labels = std::iter::once(tr(app.english, "热门榜单", "Hot Picks").to_owned())
+        .chain(sources.iter().map(|source| source.name.clone()))
+        .collect();
+    let keys: Vec<_> = std::iter::once(HOME_SOURCE_HOT.to_owned())
+        .chain(sources.into_iter().map(|source| source.key))
+        .collect();
+    picker(
+        tr(app.english, "选择首页片源", "Choose a home source"),
+        labels,
+        selected,
+        move |index| Msg::SelectHomeSource(keys[index].clone()),
+    )
+    .on_back(Msg::CloseHomeSources)
+    .into()
+}
+
 fn discover(app: &App) -> Element<Msg> {
     let english = app.english;
     let search_hint = tr(english, "搜片", "Search");
-    let has_direct_sources = !app.direct_home_sources().is_empty();
+    let show_sources =
+        !app.direct_home_sources().is_empty() || !app.library.source_manifest.is_empty();
     let active_source = app.active_home_source();
 
-    let bar: Element<Msg> = if has_direct_sources {
-        let switcher_label = if let Some(source) = active_source.as_ref() {
-            if english {
-                format!("Src: {}", short(&source.name, 8))
-            } else {
-                format!("源: {}", short(&source.name, 8))
-            }
+    let category_chip = |label: &str, selected: bool, message| {
+        let item = chip(label, selected)
+            .on_press(message)
+            .on_secondary(Msg::Edit(Purpose::Search), search_hint);
+        if selected && app.category_focus.is_some() {
+            item.autofocus()
         } else {
-            tr(english, "热门榜单", "Hot Picks").to_owned()
-        };
-        let mut strip_items: Vec<Element<Msg>> = vec![
-            button(switcher_label)
-                .key("home-source-switch")
-                .button_style(ButtonStyle::Tonal)
-                .on_press_hint(Msg::CycleHomeSource, tr(english, "切源", "Switch Source"))
-                .on_secondary(Msg::Edit(Purpose::Search), search_hint),
-            button(search_hint)
-                .key("discover-search-btn")
-                .button_style(ButtonStyle::Tonal)
-                .on_press(Msg::Edit(Purpose::Search))
-                .on_secondary(Msg::Edit(Purpose::Search), search_hint),
-        ];
-        if let Some(source) = active_source.as_ref() {
-            strip_items.push(
-                chip(
-                    tr(english, "全部", "All"),
-                    app.vod_selected_category.is_none(),
-                )
-                .key(("vod-cat-all", source.key.as_str()))
-                .on_press(Msg::SelectVodCategory(None))
-                .on_secondary(Msg::Edit(Purpose::Search), search_hint),
-            );
-            for category in app.current_vod_categories() {
-                let selected = app.vod_selected_category.as_deref() == Some(category.id.as_str());
-                strip_items.push(
-                    chip(short(&category.name, 8), selected)
-                        .key(("vod-cat", source.key.as_str(), category.id.as_str()))
-                        .on_press(Msg::SelectVodCategory(Some(category.id.clone())))
-                        .on_secondary(Msg::Edit(Purpose::Search), search_hint),
-                );
-            }
-        } else {
-            for &category in &Category::ALL {
-                strip_items.push(
-                    chip(category.label(english), category == app.category)
-                        .key(("cat", category as u8))
-                        .on_press(Msg::SelectCategory(category))
-                        .on_secondary(Msg::Edit(Purpose::Search), search_hint),
-                );
-            }
+            item
         }
-        row(strip_items)
-            .key("discover-bar")
-            .gap(8.0)
-            .pad(SCROLL_CONTROL_PAD)
-            .align(Align::Center)
-            .fill_width()
-            .scroll()
+    };
+    let categories: Vec<_> = if let Some(source) = active_source.as_ref() {
+        std::iter::once(
+            category_chip(
+                tr(english, "全部", "All"),
+                app.vod_selected_category.is_none(),
+                Msg::SelectVodCategory(None),
+            )
+            .key(("vod-cat-all", source.key.as_str())),
+        )
+        .chain(app.current_vod_categories().iter().map(|category| {
+            category_chip(
+                &short(&category.name, 8),
+                app.vod_selected_category.as_deref() == Some(category.id.as_str()),
+                Msg::SelectVodCategory(Some(category.id.clone())),
+            )
+            .key(("vod-cat", source.key.as_str(), category.id.as_str()))
+        }))
+        .collect()
     } else {
-        let mut bar_items: Vec<Element<Msg>> = Category::ALL
+        Category::ALL
             .iter()
             .map(|&category| {
-                chip(category.label(english), category == app.category)
-                    .key(("cat", category as u8))
-                    .on_press(Msg::SelectCategory(category))
-                    .on_secondary(Msg::Edit(Purpose::Search), search_hint)
+                category_chip(
+                    category.label(english),
+                    category == app.category,
+                    Msg::SelectCategory(category),
+                )
+                .key(("cat", category as u8))
             })
-            .collect();
-        bar_items.push(spacer().fill_width());
-        bar_items.push(
-            button(search_hint)
-                .key("discover-search-btn")
-                .button_style(ButtonStyle::Tonal)
-                .on_press(Msg::Edit(Purpose::Search))
-                .on_secondary(Msg::Edit(Purpose::Search), search_hint),
-        );
-        row(bar_items).gap(8.0).align(Align::Center).fill_width()
+            .collect()
     };
+    let categories = row(categories)
+        .key("discover-categories")
+        .gap(8.0)
+        .pad(SCROLL_CONTROL_PAD)
+        .align(Align::Center)
+        .fill_width()
+        .scroll();
 
-    let mut body = column([bar])
-        .gap(if has_direct_sources { 2.0 } else { 12.0 })
+    let search = button(search_hint)
+        .key("discover-search-btn")
+        .button_style(ButtonStyle::Tonal)
+        .on_press(Msg::Edit(Purpose::Search))
+        .on_secondary(Msg::Edit(Purpose::Search), search_hint);
+    let mut body = column([])
+        .key(("discover-body", app.category_focus))
+        .gap(2.0)
         .fill();
+    if show_sources {
+        let source_name = active_source.as_ref().map_or_else(
+            || tr(english, "热门榜单", "Hot Picks").to_owned(),
+            |source| short(&source.name, 18),
+        );
+        let source_label = if english {
+            format!("Source: {source_name}")
+        } else {
+            format!("片源：{source_name}")
+        };
+        let mut toolbar = vec![
+            button(source_label)
+                .key("home-source-switch")
+                .icon(Icon::ChevronDown)
+                .button_style(ButtonStyle::Tonal)
+                .on_press_hint(
+                    Msg::OpenHomeSources,
+                    tr(english, "选择片源", "Choose Source"),
+                )
+                .on_secondary(Msg::Edit(Purpose::Search), search_hint),
+            spacer().fill_width(),
+        ];
+        if active_source.is_none() || !app.current_vod_categories().is_empty() {
+            toolbar.push(quiet(tr(english, "L2 / R2 切分类", "L2 / R2 Categories")));
+        }
+        toolbar.push(search);
+        body = body
+            .child(
+                row(toolbar)
+                    .key("discover-source-bar")
+                    .gap(10.0)
+                    .align(Align::Center)
+                    .padding(Insets::xy(SCROLL_CONTROL_PAD, 2.0))
+                    .fill_width(),
+            )
+            .child(categories);
+    } else {
+        body = body.child(
+            row([categories, search])
+                .key("discover-source-bar")
+                .gap(8.0)
+                .align(Align::Center)
+                .padding(Insets {
+                    right: SCROLL_CONTROL_PAD,
+                    ..Insets::default()
+                })
+                .fill_width(),
+        );
+    }
 
     if let Some(source) = active_source {
         let current_page = app.current_vod_page();
@@ -234,10 +286,10 @@ fn discover(app: &App) -> Element<Msg> {
                             primary(tr(english, "重新加载", "Retry"), Msg::RefreshDiscover)
                                 .on_secondary(Msg::Edit(Purpose::Search), search_hint)
                                 .autofocus(),
-                            button(tr(english, "切换片源 / 热榜", "Switch Source"))
+                            button(tr(english, "选择片源", "Choose Source"))
                                 .button_style(ButtonStyle::Tonal)
                                 .fill_width()
-                                .on_press(Msg::CycleHomeSource)
+                                .on_press(Msg::OpenHomeSources)
                                 .on_secondary(Msg::Edit(Purpose::Search), search_hint),
                             button(tr(english, "手机扫码配源", "Phone Setup"))
                                 .button_style(ButtonStyle::Tonal)
@@ -277,10 +329,10 @@ fn discover(app: &App) -> Element<Msg> {
                     );
                 }
                 actions.push(
-                    button(tr(english, "切换到热门榜单", "Hot Picks"))
+                    button(tr(english, "选择片源", "Choose Source"))
                         .button_style(ButtonStyle::Tonal)
                         .fill_width()
-                        .on_press(Msg::UseHotDiscover)
+                        .on_press(Msg::OpenHomeSources)
                         .on_secondary(Msg::Edit(Purpose::Search), search_hint),
                 );
                 actions.push(

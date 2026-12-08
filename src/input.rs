@@ -1,8 +1,46 @@
 use rayui::keyboard::Key;
+use rayui::platform::input::{Button, Controls};
 use rayui::prelude::{Keyboard, KeyboardEvent, KeyboardMsg, TextInput};
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::PathBuf;
+
+#[derive(Default)]
+pub struct CategoryTriggers {
+    controls: Option<Controls>,
+    previous: Option<[bool; 2]>,
+}
+
+impl CategoryTriggers {
+    pub fn poll(&mut self, now: f64, enabled: bool) -> Option<i8> {
+        if !enabled {
+            self.controls = None;
+            self.previous = None;
+            return None;
+        }
+        let controls = self.controls.get_or_insert_with(Controls::default);
+        let raw = controls.read_raw(now, false);
+        let buttons = [Button::L2, Button::R2];
+        let down = buttons.map(|button| raw.pad.down(button) || raw.keys.down(button));
+        let presses = buttons.map(|button| controls.presses().down(button));
+        category_trigger_step(&mut self.previous, down, presses)
+    }
+}
+
+fn category_trigger_step(
+    previous: &mut Option<[bool; 2]>,
+    down: [bool; 2],
+    presses: [bool; 2],
+) -> Option<i8> {
+    let old = previous.replace(down)?;
+    let left = presses[0] || (down[0] && !old[0]);
+    let right = presses[1] || (down[1] && !old[1]);
+    match (left, right) {
+        (true, false) => Some(-1),
+        (false, true) => Some(1),
+        _ => None,
+    }
+}
 
 pub struct Dictionary(HashMap<String, Vec<char>>);
 
@@ -149,5 +187,30 @@ impl Editor {
         self.keys.type_char(character);
         self.syllable.clear();
         self.page = 0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::category_trigger_step;
+
+    #[test]
+    fn category_triggers_ignore_entry_holds_and_detect_short_taps() {
+        let mut previous = None;
+        let idle = [false; 2];
+        let left = [true, false];
+        assert_eq!(category_trigger_step(&mut previous, left, idle), None);
+        assert_eq!(category_trigger_step(&mut previous, left, idle), None);
+        assert_eq!(category_trigger_step(&mut previous, idle, idle), None);
+        assert_eq!(category_trigger_step(&mut previous, left, idle), Some(-1));
+        assert_eq!(category_trigger_step(&mut previous, left, idle), None);
+        assert_eq!(
+            category_trigger_step(&mut previous, idle, [false, true]),
+            Some(1)
+        );
+        assert_eq!(
+            category_trigger_step(&mut previous, [true; 2], [true; 2]),
+            None
+        );
     }
 }

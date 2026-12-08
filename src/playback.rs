@@ -388,6 +388,7 @@ pub struct Request {
     pub proxy: Option<(Url, Session)>,
     pub headers: Vec<(String, String)>,
     pub manifest: Option<String>,
+    pub smooth_vod: bool,
 }
 
 struct Native {
@@ -430,11 +431,14 @@ impl Native {
         };
         let uri = CString::new(uri.as_str())
             .map_err(|_| (Error::Format, Some("Invalid playback URI".into())))?;
-        let open_flags = if software_decode {
+        let mut open_flags = if software_decode {
             abi::OPEN_SOFTWARE_DECODE
         } else {
             0
         };
+        if request.smooth_vod {
+            open_flags |= abi::OPEN_SMOOTH_VOD;
+        }
         let mut code = [0 as c_char; 256];
         let handle = unsafe { (media.open)(uri.as_ptr(), open_flags, code.as_mut_ptr(), code.len()) };
         let handle = NonNull::new(handle).ok_or_else(|| {
@@ -663,6 +667,7 @@ pub struct Playback {
     last_position: Option<u64>,
     last_motion: Instant,
     decoder_ready: bool,
+    rebuffer_count: u32,
     software_decode: bool,
     sw_fallback_used: bool,
     audio_retries: u8,
@@ -673,9 +678,10 @@ impl Playback {
     pub fn open(request: Request, resume_ms: u64) -> Self {
         let force_sw = std::env::var_os("LIBRETV_SOFTWARE_DECODE").is_some();
         diag_log(&format!(
-            "open host={} manifest={} sw={} resume_ms={}",
+            "open host={} manifest={} smooth_vod={} sw={} resume_ms={}",
             sanitize_url_for_log(&request.url),
             request.manifest.is_some(),
+            request.smooth_vod,
             force_sw,
             resume_ms
         ));
@@ -699,6 +705,7 @@ impl Playback {
             last_position: None,
             last_motion: now,
             decoder_ready: false,
+            rebuffer_count: 0,
             software_decode: force_sw,
             sw_fallback_used: force_sw,
             audio_retries: 0,
@@ -814,6 +821,14 @@ impl Playback {
                 }
             }
         }
+        if self.decoder_ready
+            && !self.paused
+            && self.seeking.is_none()
+            && previous.0.buffering == 100
+            && self.info.buffering < 100
+        {
+            self.rebuffer_count = self.rebuffer_count.saturating_add(1);
+        }
         if let Some(native) = self.native.as_mut().filter(|_| self.error.is_none()) {
             {
                 let was_uploaded = self.surface.frames.uploaded;
@@ -834,8 +849,8 @@ impl Playback {
                         if decoder.is_empty() { "-" } else { &decoder },
                         self.info.flags & abi::HW_DECODER != 0,
                         self.software_decode,
-                        self.info.width,
-                        self.info.height,
+                        self.surface.texture.map_or(0, |texture| texture.width),
+                        self.surface.texture.map_or(0, |texture| texture.height),
                         first_ms
                     ));
                 }
@@ -1022,10 +1037,11 @@ impl Drop for Playback {
             self.surface.frames.discontinuities,
         ));
         diag_log(&format!(
-            "close uploaded={} missing={} discont={} sw_mode={} hw={}",
+            "close uploaded={} missing={} discont={} rebuffer_count={} sw_mode={} hw={}",
             self.surface.frames.uploaded,
             self.surface.frames.missing,
             self.surface.frames.discontinuities,
+            self.rebuffer_count,
             self.software_decode,
             self.info.flags & abi::HW_DECODER != 0,
         ));
@@ -1395,6 +1411,7 @@ mod tests {
             proxy: None,
             headers: vec![("User-Agent".into(), "pan.baidu.com".into())],
             manifest: Some(raw_manifest),
+            smooth_vod: false,
         });
         stop.store(true, Ordering::Relaxed);
         let _ = handle.join();
@@ -1482,6 +1499,7 @@ mod tests {
                 proxy: None,
                 headers: vec![("User-Agent".into(), "netdisk".into())],
                 manifest: None,
+                smooth_vod: false,
             });
             stop.store(true, Ordering::Relaxed);
             let _ = handle.join();
@@ -1529,6 +1547,7 @@ mod tests {
                 proxy: None,
                 headers: vec![("User-Agent".into(), "netdisk".into())],
                 manifest: None,
+                smooth_vod: false,
             })
             .expect("open non-seekable MP4 through Relay");
             let mut info = super::Info::default();

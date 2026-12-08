@@ -17,6 +17,34 @@ const ALSA_LATENCY_TIME_US: i64 = 40_000;
 const ALSA_DRIFT_TOLERANCE_US: i64 = 60_000;
 const HLS_MAX_BITRATE: u32 = 2_000_000;
 const HLS_START_BITRATE: u32 = 1_000_000;
+const VOD_START_BITRATE: u32 = 650_000;
+const VOD_MAX_BITRATE: u32 = 850_000;
+const VOD_HLS_PREROLL_SECS: u64 = 5;
+const VOD_HLS_READ_AHEAD_SECS: u64 = 14;
+const VOD_HTTP_BUFFER_SECS: u64 = 8;
+const VOD_HTTP_BUFFER_BYTES: i32 = 6 * 1024 * 1024;
+
+fn configure_hls(element: &gst::Element, smooth_vod: bool) {
+    let (start, max, high, limit) = if smooth_vod {
+        (
+            VOD_START_BITRATE,
+            VOD_MAX_BITRATE,
+            VOD_HLS_READ_AHEAD_SECS,
+            16,
+        )
+    } else {
+        (HLS_START_BITRATE, HLS_MAX_BITRATE, 10, 12)
+    };
+    let second = gst::ClockTime::SECOND.nseconds();
+    element.set_property("start-bitrate", start);
+    element.set_property("max-bitrate", max);
+    element.set_property("max-buffering-time", limit * second);
+    element.set_property("high-watermark-time", high * second);
+    if smooth_vod {
+        element.set_property("low-watermark-time", VOD_HLS_PREROLL_SECS * second);
+        element.set_property("bandwidth-target-ratio", 0.65f32);
+    }
+}
 
 fn media_op_lock() -> &'static Mutex<()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -284,7 +312,9 @@ struct Player {
     info: Info,
     failure: Option<String>,
     pending_preroll: bool,
+    prerolled: bool,
     wants_playback: bool,
+    requested_state: gst::State,
     last_query: Option<Instant>,
 }
 
@@ -299,6 +329,7 @@ impl Player {
             env_flag_enabled("LIBRETV_SOFTWARE_DECODE"),
             env_flag_enabled("LIBRETV_HW_DECODE"),
         );
+        let smooth_vod = open_flags & OPEN_SMOOTH_VOD != 0;
         apply_decode_mode(decode_mode);
         let caps = gst::Caps::builder("video/x-raw")
             .field("format", "RGBA")
@@ -323,6 +354,13 @@ impl Player {
         pipeline.set_property("uri", uri);
         pipeline.set_property("video-sink", &video_sink);
         pipeline.set_property_from_str("flags", "soft-volume+audio+video+buffering");
+        if smooth_vod {
+            pipeline.set_property(
+                "buffer-duration",
+                (VOD_HTTP_BUFFER_SECS * gst::ClockTime::SECOND.nseconds()) as i64,
+            );
+            pipeline.set_property("buffer-size", VOD_HTTP_BUFFER_BYTES);
+        }
         if std::env::var_os("GIZLET_APP_DIR").is_some()
             || std::env::var_os("LIBRETV_TEST_AUDIO").is_some()
         {
@@ -347,26 +385,7 @@ impl Player {
                 if let Some(factory) = element.factory() {
                     let factory_name = factory.name();
                     match factory_name.as_str() {
-                        "hlsdemux2" => {
-                            if element.has_property("max-bitrate", None) {
-                                element.set_property("max-bitrate", HLS_MAX_BITRATE);
-                            }
-                            if element.has_property("start-bitrate", None) {
-                                element.set_property("start-bitrate", HLS_START_BITRATE);
-                            }
-                            if element.has_property("max-buffering-time", None) {
-                                element.set_property(
-                                    "max-buffering-time",
-                                    12 * gst::ClockTime::SECOND.nseconds(),
-                                );
-                            }
-                            if element.has_property("high-watermark-time", None) {
-                                element.set_property(
-                                    "high-watermark-time",
-                                    10 * gst::ClockTime::SECOND.nseconds(),
-                                );
-                            }
-                        }
+                        "hlsdemux2" => configure_hls(&element, smooth_vod),
                         "avdec_h264" | "avdec_h265" => {
                             if element.has_property("max-threads", None) {
                                 element.set_property_from_str("max-threads", "3");
@@ -404,23 +423,34 @@ impl Player {
             bus,
             sink,
             decoders,
-            info: Info::default(),
+            info: Info {
+                buffering: 100,
+                ..Info::default()
+            },
             failure: None,
             pending_preroll: true,
+            prerolled: false,
             wants_playback: true,
+            requested_state: gst::State::Paused,
             last_query: None,
         };
-        if player.pipeline.set_state(gst::State::Playing).is_err() {
-            player.poll();
-            return Err(player
-                .failure
-                .clone()
-                .unwrap_or_else(|| "gst-start|pipeline failed to start".to_owned()));
+        match player.pipeline.set_state(gst::State::Paused) {
+            Ok(gst::StateChangeSuccess::Async) => {}
+            Ok(_) => player.prerolled = true,
+            Err(_) => {
+                player.poll();
+                return Err(player
+                    .failure
+                    .take()
+                    .unwrap_or_else(|| "gst-start|pipeline failed to start".to_owned()));
+            }
         }
         Ok(player)
     }
 
     fn poll(&mut self) {
+        let was_buffering = self.info.buffering < 100;
+        let mut clock_lost = false;
         if let Ok(tracker) = self.decoders.lock() {
             if tracker.used_hw_video {
                 self.info.flags |= HW_DECODER;
@@ -494,31 +524,34 @@ impl Player {
                     self.info.flags |= FAILED;
                 }
                 MessageView::Eos(_) => self.info.flags |= ENDED,
-                MessageView::AsyncDone(_) => {
+                MessageView::AsyncDone(done) if done.src() == Some(self.pipeline.upcast_ref()) => {
+                    self.prerolled = true;
                     self.pending_preroll = true;
                     self.last_query = None;
                 }
-                MessageView::ClockLost(_) => {
-                    if self.wants_playback && self.info.flags & FAILED == 0 {
-                        let _ = self.pipeline.set_state(gst::State::Paused);
-                        self.apply_playback();
-                    }
-                }
+                MessageView::ClockLost(_) => clock_lost = true,
                 MessageView::Buffering(message) => {
                     let (mode, _, _, _) = message.buffering_stats();
-                    let buffering = if mode == gst::BufferingMode::Live {
+                    self.info.buffering = if mode == gst::BufferingMode::Live {
                         100
                     } else {
                         message.percent().clamp(0, 100) as u32
                     };
-                    let crossed = (self.info.buffering == 100) != (buffering == 100);
-                    self.info.buffering = buffering;
-                    if crossed && self.info.flags & READY != 0 && self.info.flags & FAILED == 0 {
-                        self.apply_playback();
-                    }
                 }
                 _ => {}
             }
+        }
+        if was_buffering != (self.info.buffering < 100) && env_flag_enabled("LIBRETV_TRACE") {
+            eprintln!(
+                "libretv buffering={} position_ms={}",
+                self.info.buffering, self.info.position_ms,
+            );
+        }
+        if self.info.flags & (FAILED | ENDED) == 0 {
+            if clock_lost && self.requested_state == gst::State::Playing {
+                let _ = self.set_state(gst::State::Paused);
+            }
+            self.apply_playback();
         }
         if self
             .last_query
@@ -572,9 +605,6 @@ impl Player {
         if width == 0 || height == 0 || stride < row_bytes {
             return None;
         }
-        if self.info.flags & READY == 0 && self.info.buffering == 0 {
-            self.info.buffering = 100;
-        }
         let ratio = format.par();
         let aspect = (width as f32 * ratio.numer() as f32 / (height as f32 * ratio.denom() as f32))
             .clamp(0.2, 5.0);
@@ -607,15 +637,24 @@ impl Player {
         Some(())
     }
 
-    fn apply_playback(&self) -> bool {
-        let state = if self.wants_playback
-            && (self.info.buffering == 100 || self.info.flags & READY == 0)
-        {
+    fn set_state(&mut self, state: gst::State) -> bool {
+        if self.requested_state == state {
+            return true;
+        }
+        if self.pipeline.set_state(state).is_err() {
+            return false;
+        }
+        self.requested_state = state;
+        true
+    }
+
+    fn apply_playback(&mut self) -> bool {
+        let state = if self.wants_playback && self.prerolled && self.info.buffering == 100 {
             gst::State::Playing
         } else {
             gst::State::Paused
         };
-        self.pipeline.set_state(state).is_ok()
+        self.set_state(state)
     }
 
     fn control(&mut self, command: u32, position: u64) -> bool {
@@ -636,6 +675,7 @@ impl Player {
                 );
                 if result.is_ok() {
                     self.info.flags &= !ENDED;
+                    self.info.buffering = 100;
                     self.pending_preroll = false;
                     self.last_query = None;
                 }
@@ -794,9 +834,11 @@ mod tests {
     use super::{
         build_video_sink, classify_gst_error, extract_debug_hint, is_hw_video_decoder,
         resolve_decode_mode, target_hw_decoder_rank, DecodeMode, DecoderTracker, GstErrorKind,
-        OPEN_SOFTWARE_DECODE, VIDEO_MAX_HEIGHT, VIDEO_MAX_LATENESS_NS, VIDEO_MAX_WIDTH,
+        Info, Player, OPEN_SOFTWARE_DECODE, PAUSE, PLAY, VIDEO_MAX_HEIGHT, VIDEO_MAX_LATENESS_NS,
+        VIDEO_MAX_WIDTH,
     };
     use gst::prelude::*;
+    use std::sync::{Arc, Mutex};
 
     #[test]
     fn classifies_alsa_and_playsink_audio_failures_as_gst_audio() {
@@ -897,6 +939,61 @@ mod tests {
             target_hw_decoder_rank(DecodeMode::AllowHardware, gst::Rank::PRIMARY),
             gst::Rank::PRIMARY
         );
+    }
+
+    #[test]
+    fn playback_waits_for_buffering_and_honors_user_pause() {
+        gst::init().expect("gst init");
+        let pipeline = gst::Pipeline::new();
+        pipeline.set_state(gst::State::Paused).unwrap();
+        let mut player = Player {
+            bus: pipeline.bus().unwrap(),
+            pipeline: pipeline.upcast(),
+            sink: gst_app::AppSink::builder().build(),
+            decoders: Arc::new(Mutex::new(DecoderTracker::default())),
+            info: Info {
+                buffering: 100,
+                ..Info::default()
+            },
+            failure: None,
+            pending_preroll: true,
+            prerolled: false,
+            wants_playback: true,
+            requested_state: gst::State::Paused,
+            last_query: None,
+        };
+        let post_buffering = |player: &Player, percent| {
+            player
+                .bus
+                .post(gst::message::Buffering::new(percent))
+                .unwrap();
+        };
+        player
+            .bus
+            .post(
+                gst::message::AsyncDone::builder()
+                    .src(&player.pipeline)
+                    .build(),
+            )
+            .unwrap();
+        post_buffering(&player, 25);
+        player.poll();
+        assert_eq!(player.info.buffering, 25);
+        assert_eq!(player.requested_state, gst::State::Paused);
+
+        post_buffering(&player, 100);
+        player.poll();
+        assert_eq!(player.requested_state, gst::State::Playing);
+
+        post_buffering(&player, 10);
+        player.poll();
+        assert_eq!(player.requested_state, gst::State::Paused);
+        assert!(player.control(PAUSE, 0));
+        post_buffering(&player, 100);
+        player.poll();
+        assert_eq!(player.requested_state, gst::State::Paused);
+        assert!(player.control(PLAY, 0));
+        assert_eq!(player.requested_state, gst::State::Playing);
     }
 
     #[test]

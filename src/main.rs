@@ -15,7 +15,7 @@ use crate::api::{Client, Detail, Episode, Film, Session, Source};
 use crate::catalog::{CatalogCache, Category, PosterItem, VodCard, VodCatalogPage, VodCategory};
 use crate::cloud::{Account, Accounts, Item as CloudItem, Listing, Provider, QrStart, QrStatus, Stream};
 use crate::companion::{Companion, ConfigUpdate};
-use crate::input::{Dictionary, Editor, Purpose};
+use crate::input::{CategoryTriggers, Dictionary, Editor, Purpose};
 use crate::playback::{Playback, Request};
 use crate::posters::{CoverJob, Posters};
 use crate::store::{CloudWatch, Library, Store, Watch, HOME_SOURCE_HOT};
@@ -237,6 +237,7 @@ fn main() {
                         proxy: None,
                         headers: Vec::new(),
                         manifest: None,
+                        smooth_vod: true,
                     })
                 })
         }
@@ -665,6 +666,9 @@ pub(crate) struct App {
     pub(crate) english: bool,
     // Discover
     pub(crate) category: Category,
+    category_triggers: CategoryTriggers,
+    pub(crate) category_focus: Option<bool>,
+    pub(crate) home_source_picker_open: bool,
     pub(crate) catalog_cache: CatalogCache,
     discover_fetched: HashSet<Category>,
     pub(crate) discover_loading: bool,
@@ -730,8 +734,9 @@ pub(crate) enum Msg {
     Back,
     Tab(Tab),
     SelectCategory(Category),
-    CycleHomeSource,
-    UseHotDiscover,
+    OpenHomeSources,
+    CloseHomeSources,
+    SelectHomeSource(String),
     SelectVodCategory(Option<String>),
     VodPageDelta(i8),
     OpenVodCard(usize),
@@ -813,6 +818,9 @@ impl App {
             companion_origin: Route::Home,
             english,
             category: Category::MovieWeekly,
+            category_triggers: CategoryTriggers::default(),
+            category_focus: None,
+            home_source_picker_open: false,
             catalog_cache,
             discover_fetched: HashSet::new(),
             discover_loading: false,
@@ -865,17 +873,18 @@ impl App {
             fn_exit: FnExitWatcher::open(),
             startup: start.map(|start| Startup { start, drew: false }),
         };
+        let loading_manifest = !app.library.source_manifest.is_empty();
         if let Some(active_source) = app.active_home_source() {
             app.restore_cached_vod_home(&active_source.key);
             app.load_vod_home(false);
-        } else if !app.library.source_manifest.is_empty()
-            && app.library.home_source_key.as_deref() != Some(HOME_SOURCE_HOT)
-        {
-            app.enqueue_discover_covers(Category::MovieWeekly);
-            app.start_media(MediaIntent::LoadManifest, None);
         } else {
             app.enqueue_discover_covers(Category::MovieWeekly);
-            app.load_discover(Category::MovieWeekly);
+            if !loading_manifest || app.library.home_source_key.as_deref() == Some(HOME_SOURCE_HOT) {
+                app.load_discover(Category::MovieWeekly);
+            }
+        }
+        if loading_manifest {
+            app.start_media(MediaIntent::LoadManifest, None);
         }
         app
     }
@@ -962,6 +971,7 @@ impl App {
         self.vod_error = None;
         self.vod_selected_category = None;
         self.vod_page = 1;
+        self.category_focus = None;
         if clear_cache {
             self.vod_pages.clear();
             self.vod_categories.clear();
@@ -1075,30 +1085,36 @@ impl App {
         }
     }
 
-    fn cycle_home_source(&mut self) {
-        let sources = self.direct_home_sources();
-        if sources.is_empty() {
+    fn select_home_source(&mut self, key: String) {
+        self.home_source_picker_open = false;
+        let selected = if key == HOME_SOURCE_HOT {
+            None
+        } else if let Some(source) = self
+            .direct_home_sources()
+            .into_iter()
+            .find(|source| source.key == key)
+        {
+            Some(source)
+        } else {
+            return;
+        };
+        let current = self.active_home_source();
+        let changed = current.as_ref().map(|source| &source.key)
+            != selected.as_ref().map(|source| &source.key);
+        if self.library.home_source_key.as_deref() != Some(key.as_str()) {
+            self.library.home_source_key = Some(key);
+            self.save();
+        }
+        if !changed {
             return;
         }
-        let next_key = if self.library.home_source_key.as_deref() == Some(HOME_SOURCE_HOT) {
-            Some(sources[0].key.clone())
-        } else {
-            let current_index = self
-                .active_home_source()
-                .and_then(|active| sources.iter().position(|source| source.key == active.key))
-                .unwrap_or(0);
-            if current_index + 1 < sources.len() {
-                Some(sources[current_index + 1].key.clone())
-            } else {
-                Some(HOME_SOURCE_HOT.to_owned())
-            }
-        };
-        self.library.home_source_key = next_key;
-        self.save();
         self.reset_vod_home_state(false);
-        if let Some(active) = self.active_home_source() {
-            let source_name = active.name.clone();
-            let source_key = active.key.clone();
+        if let Some(Source {
+            key: source_key,
+            name: source_name,
+            ..
+        }) = selected
+        {
             self.show_toast(if self.english {
                 format!("Source: {source_name}")
             } else {
@@ -1131,16 +1147,62 @@ impl App {
         }
     }
 
-    fn use_hot_discover(&mut self) {
-        self.library.home_source_key = Some(HOME_SOURCE_HOT.to_owned());
-        self.save();
-        self.reset_vod_home_state(false);
-        self.show_toast(if self.english {
-            "Switched to Hot Picks".to_owned()
+    fn select_hot_category(&mut self, category: Category) {
+        self.category = category;
+        self.discover_error = None;
+        self.enqueue_discover_covers(category);
+        if !self.discover_fetched.contains(&category) {
+            self.load_discover(category);
+        }
+    }
+
+    fn select_vod_category(&mut self, category_id: Option<String>) {
+        if self.vod_selected_category == category_id
+            && self.vod_page == 1
+            && (self.vod_loading || self.current_vod_page().is_some())
+        {
+            return;
+        }
+        self.vod_gen += 1;
+        self.vod_task = None;
+        self.vod_loading = false;
+        self.vod_error = None;
+        self.vod_selected_category = category_id;
+        self.vod_page = 1;
+        if let Some(items) = self.current_vod_page().map(|page| page.items.clone()) {
+            self.enqueue_vod_covers(&items);
         } else {
-            "已切换到：热门榜单".to_owned()
-        });
-        self.ensure_hot_discover_loaded();
+            self.load_vod_home(false);
+        }
+    }
+
+    fn step_discover_category(&mut self, step: i8) -> bool {
+        if self.is_vod_home_active() {
+            let categories = self.current_vod_categories();
+            if categories.is_empty() {
+                return false;
+            }
+            let selected = self
+                .vod_selected_category
+                .as_deref()
+                .and_then(|id| categories.iter().position(|category| category.id == id))
+                .map_or(0, |index| index + 1);
+            let next = step_category(selected, step, categories.len() + 1);
+            let category_id = next
+                .checked_sub(1)
+                .map(|index| categories[index].id.clone());
+            self.select_vod_category(category_id);
+        } else {
+            let index = Category::ALL
+                .iter()
+                .position(|category| *category == self.category)
+                .unwrap_or(0);
+            self.select_hot_category(
+                Category::ALL[step_category(index, step, Category::ALL.len())],
+            );
+        }
+        self.category_focus = Some(!self.category_focus.unwrap_or(false));
+        true
     }
 
     fn open_vod_card(&mut self, index: usize) {
@@ -1587,6 +1649,7 @@ impl App {
                             proxy: None,
                             headers: stream.headers,
                             manifest: stream.manifest,
+                            smooth_vod: false,
                         };
                         let source = PlaybackSource::Cloud {
                             provider,
@@ -1953,7 +2016,7 @@ impl App {
                     .home_source_key
                     .as_deref()
                     .is_some_and(|key| {
-                        key != HOME_SOURCE_HOT && merged.iter().any(|source| source.key == key)
+                        key == HOME_SOURCE_HOT || merged.iter().any(|source| source.key == key)
                     });
                 if !keep_existing {
                     self.library.home_source_key = None;
@@ -2100,16 +2163,24 @@ impl App {
                 self.connected_sources = Some(sources);
             }
             Ok(MediaData::ManifestLoaded(sources)) => {
+                let previous = self.active_home_source().map(|source| source.key);
                 let count = sources.len();
                 self.direct_sources = sources;
                 self.connected_sources = Some(count);
                 self.notice = Some((Notice::ManifestUpdated, None));
-                if self.active_home_source().is_some() {
-                    if self.current_vod_page().is_none() && !self.vod_loading {
+                if let Some(source) = self.active_home_source() {
+                    if previous.as_deref() != Some(source.key.as_str()) {
+                        self.reset_vod_home_state(false);
+                        self.restore_cached_vod_home(&source.key);
+                        self.load_vod_home(false);
+                    } else if self.current_vod_page().is_none() && !self.vod_loading {
                         self.reset_vod_home_state(false);
                         self.load_vod_home(true);
                     }
                 } else {
+                    if previous.is_some() {
+                        self.reset_vod_home_state(false);
+                    }
                     self.ensure_hot_discover_loaded();
                 }
             }
@@ -2357,6 +2428,7 @@ impl App {
                         proxy: None,
                         headers: Vec::new(),
                         manifest: None,
+                        smooth_vod: true,
                     },
                     PlaybackSource::Direct,
                     label.to_owned(),
@@ -2426,6 +2498,7 @@ impl App {
                 proxy,
                 headers: Vec::new(),
                 manifest: None,
+                smooth_vod: true,
             },
             source,
             label,
@@ -2710,7 +2783,10 @@ impl rayui::App for App {
         match message {
             Msg::Back => match self.route {
                 Route::Home => {
-                    if self.tab == Tab::Baidu && self.cloud_pane(Provider::Baidu).can_go_up() {
+                    if self.home_source_picker_open {
+                        self.home_source_picker_open = false;
+                    } else if self.tab == Tab::Baidu && self.cloud_pane(Provider::Baidu).can_go_up()
+                    {
                         self.cloud_up(Provider::Baidu);
                     } else if self.tab == Tab::Quark
                         && self.cloud_pane(Provider::Quark).can_go_up()
@@ -2756,6 +2832,7 @@ impl rayui::App for App {
                 }
             },
             Msg::Tab(tab) => {
+                self.home_source_picker_open = false;
                 self.tab = tab;
                 self.route = Route::Home;
                 self.notice = None;
@@ -2778,35 +2855,14 @@ impl rayui::App for App {
                     Tab::Recent | Tab::Settings => {}
                 }
             }
-            Msg::SelectCategory(category) => {
-                self.category = category;
-                self.discover_error = None;
-                self.enqueue_discover_covers(category);
-                if !self.discover_fetched.contains(&category) {
-                    self.load_discover(category);
-                }
+            Msg::SelectCategory(category) => self.select_hot_category(category),
+            Msg::OpenHomeSources => {
+                self.home_source_picker_open =
+                    self.route == Route::Home && self.tab == Tab::Discover;
             }
-            Msg::CycleHomeSource => self.cycle_home_source(),
-            Msg::UseHotDiscover => self.use_hot_discover(),
-            Msg::SelectVodCategory(category_id) => {
-                if self.vod_selected_category == category_id
-                    && self.vod_page == 1
-                    && self.current_vod_page().is_some()
-                {
-                    return;
-                }
-                self.vod_gen += 1;
-                self.vod_task = None;
-                self.vod_loading = false;
-                self.vod_error = None;
-                self.vod_selected_category = category_id;
-                self.vod_page = 1;
-                if let Some(items) = self.current_vod_page().map(|page| page.items.clone()) {
-                    self.enqueue_vod_covers(&items);
-                } else {
-                    self.load_vod_home(false);
-                }
-            }
+            Msg::CloseHomeSources => self.home_source_picker_open = false,
+            Msg::SelectHomeSource(key) => self.select_home_source(key),
+            Msg::SelectVodCategory(category_id) => self.select_vod_category(category_id),
             Msg::VodPageDelta(delta) => {
                 let target_page = if delta < 0 {
                     self.vod_page.saturating_sub(1).max(1)
@@ -3190,6 +3246,13 @@ impl rayui::App for App {
             return true;
         }
         let mut changed = self.posters.poll();
+        let can_step_category = self.route == Route::Home
+            && self.tab == Tab::Discover
+            && self.editor.is_none()
+            && !self.home_source_picker_open;
+        if let Some(step) = self.category_triggers.poll(cx.now, can_step_category) {
+            changed |= self.step_discover_category(step);
+        }
 
         // Discover task
         if let Some((generation, category, receiver)) = self.discover_task.as_ref() {
@@ -3672,6 +3735,10 @@ fn change_page(page: usize, delta: i8, count: usize) -> usize {
         .min(count.saturating_sub(1))
 }
 
+fn step_category(index: usize, delta: i8, count: usize) -> usize {
+    (index as isize + isize::from(delta)).rem_euclid(count as isize) as usize
+}
+
 impl Drop for App {
     fn drop(&mut self) {
         self.record();
@@ -3682,11 +3749,12 @@ impl Drop for App {
 #[cfg(test)]
 mod tests {
     use super::{
-        key_bit_is_set, natural_cmp, App, CloudPane, FnEdgeDetector, FnExitWatcher, Route, Tab,
-        BTN_MODE,
+        key_bit_is_set, natural_cmp, step_category, App, CloudPane, FnEdgeDetector, FnExitWatcher,
+        Route, Tab, BTN_MODE,
     };
     use crate::catalog::{CatalogCache, Category};
     use crate::cloud::{Accounts, Provider};
+    use crate::input::CategoryTriggers;
     use crate::posters::Posters;
     use crate::store::{Library, Store};
     use rayui::App as RayuiApp;
@@ -3708,6 +3776,9 @@ mod tests {
             companion_origin: Route::Home,
             english: false,
             category: Category::MovieWeekly,
+            category_triggers: CategoryTriggers::default(),
+            category_focus: None,
+            home_source_picker_open: false,
             catalog_cache: CatalogCache::default(),
             discover_fetched: HashSet::new(),
             discover_loading: false,
@@ -3772,6 +3843,14 @@ mod tests {
     fn natural_episode_ordering() {
         assert_eq!(natural_cmp("EP2.mp4", "EP10.mp4"), Ordering::Less);
         assert_eq!(natural_cmp("第03集.mkv", "第12集.mkv"), Ordering::Less);
+    }
+
+    #[test]
+    fn discover_category_steps_wrap_in_both_directions() {
+        assert_eq!(step_category(0, -1, 5), 4);
+        assert_eq!(step_category(4, 1, 5), 0);
+        assert_eq!(step_category(1, -1, 5), 0);
+        assert_eq!(step_category(1, 1, 5), 2);
     }
 
     #[test]
