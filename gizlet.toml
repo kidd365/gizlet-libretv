@@ -1,6 +1,6 @@
 id = "io.github.kidd365.libretv"
 name = "掌帧"
-version = "0.2.14"
+version = "0.2.15"
 description = "Browse a live poster wall on launch and stream from your own Baidu Netdisk, Quark Drive, or LibreTV server on Gizlet OS. Sign in by phone QR code with Chinese Pinyin search, auto-next episodes, and 480p/720p/original playback."
 runtime = 1
 color = "#FF9F7C"
