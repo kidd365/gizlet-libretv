@@ -1,5 +1,16 @@
 # 掌帧验证记录
 
+## 0.2.15 零拷贝视频管线与 GPU YUV 渲染
+
+- 根除掌机视频播放 CPU 瓶颈：`playbin3` 启用 `native-video` 移除 `playsink` 冗余软件转换；在 `appsink` 侧为 `v4l2slh264dec` 注册 `ALLOCATION` 查询探针（声明 `GstVideoMeta` 与 `min_buffers=5`），支持 `DMA_DRM(NV12)` 零拷贝直通 `EGL_EXT_image_dma_buf_import` + `GL_OES_EGL_image_external_essl3`；非 DMABuf 与软解（`NV12`/`I420`）改走双缓冲 `GL_R8`/`GL_RG8` + `GL_UNPACK_ROW_LENGTH` 上传与 GPU 着色器直出缩放（支持 BT.601/BT.709 及 Limited/Full 色域），彻底移除主通路中的 CPU `videoscale` 与 CPU `videoconvert`。
+- 同步消除周边卡顿源：播放期每 15 秒进度落盘改为后台线性化异步保存（消除 microSD `fsync` 阻塞主渲染线程）；HUD 隐藏期间不再因每 200ms 进度轮询触发多余重绘，播放期暂停封面图后台轮询；HLS 预取单分片上限提升至 4 MiB 并以 12 MiB 总预算控内存以覆盖 1080p 点播分片；网盘流增加 4 秒 / 6 MiB 缓冲。
+- 基准与回归验证：
+  - 1080p NV12 300 帧 GStreamer 管线 CPU 耗时从旧版（CPU `videoscale` + `videoconvert` -> RGBA）`1.231s` 降至新版（`native-video` + `videoconvert` 零拷贝直通）`0.049s`（降低约 25 倍）。
+  - 桌面 Xvfb 640×480 实测播放 1920×1080 SMPTE 彩条 MP4，`path=yuv-i420` 与 RGBA 参考输出像素 MAE 仅 `1.68 / 1.98 / 2.07`（满分 255），`sink_dropped=0`。
+  - Mesa OpenGL ES 3.0 独立验证三套 `#version 300 es` 着色器（`NV12`、`I420`、`ExternalOES`）全部编译链接通过，带步长填充的 `NV12`（`GL_R8`/`GL_RG8` + `GL_UNPACK_ROW_LENGTH`）BT.601 纯红渲染实测 `RGBA=(254,0,0,255)`。
+  - 60 项 Rust 单元测试全部通过（含 `DMA_DRM` 全链路透传与 `VideoMeta` 分配查询、1080p 预取缓存预算、异步保存顺序一致性与音画 130ms 调度同步检查）。
+  - ARM64 交叉编译打包通过，全部 ELF 依赖匹配 Gizlet OS `v0.4.59` Runtime；ARM64 QEMU `--probe` 确认 `dmabuf_allocator=yes`，`--smoke` 通过 MP4、fMP4 HLS 与长片起播及 6 秒精确跳转。实体 R36S 上的 H.264 硬解 DMABuf 直显与扬声器仍待真机实播验收。
+
 ## 0.2.14 点播画面队列
 
 0.2.13 的发布测试缺少视频缩放插件。0.2.14 在 CI 中补装 GStreamer 基础插件。

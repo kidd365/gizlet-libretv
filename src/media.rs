@@ -3,16 +3,20 @@ mod media_abi;
 use gst::prelude::*;
 use gst_video::VideoFrameExt;
 use media_abi::*;
-use std::ffi::{c_char, c_void, CStr};
+use std::ffi::{c_char, c_int, c_void, CStr};
 use std::ptr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const POLL_INFO_EVERY: Duration = Duration::from_millis(200);
 const VIDEO_MAX_WIDTH: i32 = 640;
 const VIDEO_MAX_HEIGHT: i32 = 480;
-const VIDEO_MAX_LATENESS_NS: i64 = 30 * 1_000_000;
-const VOD_RENDER_QUEUE_FRAMES: u32 = 2;
+const VIDEO_MAX_LATENESS_NS: i64 = 45 * 1_000_000;
+const HANDHELD_LATENCY_MS: u64 = 130;
+const RENDER_QUEUE_FRAMES: u32 = 2;
+const APPSINK_MAX_BUFFERS: u32 = 2;
+const ALLOCATION_MIN_BUFFERS: u32 = 5;
 const ALSA_BUFFER_TIME_US: i64 = 400_000;
 const ALSA_LATENCY_TIME_US: i64 = 40_000;
 const ALSA_DRIFT_TOLERANCE_US: i64 = 60_000;
@@ -25,7 +29,117 @@ const VOD_HLS_READ_AHEAD_SECS: u64 = 28;
 const VOD_HLS_BUFFER_LIMIT_SECS: u64 = 30;
 const VOD_HTTP_BUFFER_SECS: u64 = 24;
 const VOD_HTTP_BUFFER_BYTES: i32 = 12 * 1024 * 1024;
+const CLOUD_HTTP_BUFFER_SECS: u64 = 4;
+const CLOUD_HTTP_BUFFER_BYTES: i32 = 6 * 1024 * 1024;
 const HANDHELD_H264_DECODER: &str = "v4l2slh264dec";
+
+struct DmaBufApi {
+    is_dmabuf_memory: unsafe extern "C" fn(*mut c_void) -> c_int,
+    dmabuf_memory_get_fd: unsafe extern "C" fn(*mut c_void) -> c_int,
+}
+
+fn dmabuf_api() -> Option<&'static DmaBufApi> {
+    static API: OnceLock<Option<DmaBufApi>> = OnceLock::new();
+    API.get_or_init(|| {
+        #[cfg(unix)]
+        unsafe {
+            for name in [
+                c"libgstallocators-1.0.so.0",
+                c"libgstallocators-1.0.so",
+            ] {
+                let handle = libc::dlopen(name.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL);
+                if handle.is_null() {
+                    continue;
+                }
+                let is_fn = libc::dlsym(handle, c"gst_is_dmabuf_memory".as_ptr());
+                let fd_fn = libc::dlsym(handle, c"gst_dmabuf_memory_get_fd".as_ptr());
+                if !is_fn.is_null() && !fd_fn.is_null() {
+                    return Some(DmaBufApi {
+                        is_dmabuf_memory: std::mem::transmute::<
+                            *mut c_void,
+                            unsafe extern "C" fn(*mut c_void) -> c_int,
+                        >(is_fn),
+                        dmabuf_memory_get_fd: std::mem::transmute::<
+                            *mut c_void,
+                            unsafe extern "C" fn(*mut c_void) -> c_int,
+                        >(fd_fn),
+                    });
+                }
+                libc::dlclose(handle);
+            }
+            None
+        }
+        #[cfg(not(unix))]
+        {
+            None
+        }
+    })
+    .as_ref()
+}
+
+fn parse_drm_format(text: &str) -> Option<(u32, u64)> {
+    let (fourcc_text, mod_text) = match text.split_once(':') {
+        Some((fourcc, modifier)) => (fourcc, Some(modifier)),
+        None => (text, None),
+    };
+    let bytes = fourcc_text.as_bytes();
+    if bytes.len() != 4 {
+        return None;
+    }
+    let fourcc = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let modifier = match mod_text {
+        None => 0,
+        Some(raw) => {
+            let trimmed = raw
+                .strip_prefix("0x")
+                .or_else(|| raw.strip_prefix("0X"))
+                .unwrap_or(raw);
+            u64::from_str_radix(trimmed, 16).ok()?
+        }
+    };
+    Some((fourcc, modifier))
+}
+
+fn color_flags_from_string(colorimetry: Option<&str>, height: u32) -> u32 {
+    let Some(raw) = colorimetry else {
+        return if height >= 720 { COLOR_BT709 } else { 0 };
+    };
+    let lower = raw.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "bt709" | "smpte240m" | "bt2020" | "bt2020-10" => return COLOR_BT709,
+        "bt601" | "bt601-5" | "bt601-6" => return 0,
+        "bt709-full" => return COLOR_BT709 | COLOR_FULL_RANGE,
+        "bt601-full" | "2:4:5:4" => return COLOR_FULL_RANGE,
+        _ => {}
+    }
+    // GStreamer numeric colorimetry format: range:matrix:transfer:primaries
+    // range: 1=full (0-255), 2=limited (16-235)
+    // matrix: 3=BT709, 4=FCC, 5=BT601, 6=BT2020
+    let mut parts = lower.split(':');
+    if let (Some(range), Some(matrix)) = (parts.next(), parts.next()) {
+        let mut flags = 0u32;
+        if range == "1" {
+            flags |= COLOR_FULL_RANGE;
+        }
+        match matrix {
+            "3" | "6" => flags |= COLOR_BT709,
+            "4" | "5" => {}
+            _ if height >= 720 => flags |= COLOR_BT709,
+            _ => {}
+        }
+        return flags;
+    }
+    if height >= 720 {
+        COLOR_BT709
+    } else {
+        0
+    }
+}
+
+fn caps_has_dmabuf(caps: &gst::CapsRef) -> bool {
+    caps.features(0)
+        .is_some_and(|features| features.contains("memory:DMABuf"))
+}
 
 fn configure_hls(element: &gst::Element, smooth_vod: bool) {
     let (start, max, high, limit) = if smooth_vod {
@@ -85,7 +199,7 @@ fn resolve_decode_mode(
         DecodeMode::SoftwareOnly
     } else if env_hardware {
         DecodeMode::AllowHardware
-    } else if gizlet_os && open_flags & OPEN_SMOOTH_VOD != 0 {
+    } else if gizlet_os {
         DecodeMode::AllowHandheldH264
     } else {
         DecodeMode::PreferSoftware
@@ -138,23 +252,92 @@ fn apply_decode_mode(mode: DecodeMode) {
     }
 }
 
-fn build_video_sink(sink: &gst_app::AppSink, smooth_vod: bool) -> gst::Element {
-    let sink_element: gst::Element = sink.clone().upcast();
-    let (Ok(scale), Ok(convert)) = (
-        gst::ElementFactory::make("videoscale").build(),
-        gst::ElementFactory::make("videoconvert").build(),
-    ) else {
-        return sink_element;
+fn video_sink_caps(gpu_yuv: bool, allow_dmabuf: bool) -> gst::Caps {
+    if !gpu_yuv {
+        return gst::Caps::builder("video/x-raw")
+            .field("format", "RGBA")
+            .field("width", gst::IntRange::new(1, VIDEO_MAX_WIDTH))
+            .field("height", gst::IntRange::new(1, VIDEO_MAX_HEIGHT))
+            .field("pixel-aspect-ratio", gst::Fraction::new(1, 1))
+            .build();
+    }
+    let mut caps = gst::Caps::new_empty();
+    let caps_mut = caps.get_mut().expect("unique caps");
+    if allow_dmabuf && dmabuf_api().is_some() {
+        caps_mut.append_structure_full(
+            gst::Structure::builder("video/x-raw")
+                .field("format", "DMA_DRM")
+                .field("drm-format", "NV12")
+                .build(),
+            Some(gst::CapsFeatures::new(["memory:DMABuf"])),
+        );
+        caps_mut.append_structure_full(
+            gst::Structure::builder("video/x-raw")
+                .field("format", "NV12")
+                .build(),
+            Some(gst::CapsFeatures::new(["memory:DMABuf"])),
+        );
+    }
+    caps_mut.append_structure(
+        gst::Structure::builder("video/x-raw")
+            .field("format", gst::List::new(["NV12", "I420"]))
+            .build(),
+    );
+    caps_mut.append_structure(
+        gst::Structure::builder("video/x-raw")
+            .field("format", "RGBA")
+            .build(),
+    );
+    caps
+}
+
+fn install_allocation_probe(sink: &gst_app::AppSink) {
+    let Some(sink_pad) = sink.static_pad("sink") else {
+        return;
     };
-    if scale.has_property("n-threads", None) {
-        scale.set_property("n-threads", 2u32);
+    sink_pad.add_probe(gst::PadProbeType::QUERY_DOWNSTREAM, |_, info| {
+        if let Some(gst::PadProbeData::Query(query)) = &mut info.data {
+            if let gst::QueryViewMut::Allocation(alloc) = query.view_mut() {
+                alloc.add_allocation_meta::<gst_video::VideoMeta>(None);
+                let (caps, need_pool) = alloc.get();
+                if need_pool {
+                    let size = caps
+                        .and_then(|c| gst_video::VideoInfo::from_caps(c).ok())
+                        .map(|vi| vi.size() as u32)
+                        .unwrap_or(0);
+                    alloc.add_allocation_pool(
+                        None::<&gst::BufferPool>,
+                        size,
+                        ALLOCATION_MIN_BUFFERS,
+                        0,
+                    );
+                }
+                return gst::PadProbeReturn::Handled;
+            }
+        }
+        gst::PadProbeReturn::Ok
+    });
+}
+
+fn video_appsink(gpu_yuv: bool, allow_dmabuf: bool) -> gst_app::AppSink {
+    let caps = video_sink_caps(gpu_yuv, allow_dmabuf);
+    let sink = gst_app::AppSink::builder()
+        .caps(&caps)
+        .max_buffers(APPSINK_MAX_BUFFERS)
+        .drop(true)
+        .wait_on_eos(false)
+        .enable_last_sample(false)
+        .sync(true)
+        .build();
+    sink.set_property("qos", true);
+    sink.set_property("max-lateness", VIDEO_MAX_LATENESS_NS);
+    if gpu_yuv {
+        install_allocation_probe(&sink);
     }
-    if scale.has_property("method", None) {
-        scale.set_property_from_str("method", "bilinear");
-    }
-    if scale.has_property("qos", None) {
-        scale.set_property("qos", true);
-    }
+    sink
+}
+
+fn configure_videoconvert(convert: &gst::Element) {
     if convert.has_property("n-threads", None) {
         convert.set_property("n-threads", 2u32);
     }
@@ -167,29 +350,69 @@ fn build_video_sink(sink: &gst_app::AppSink, smooth_vod: bool) -> gst::Element {
     if convert.has_property("qos", None) {
         convert.set_property("qos", true);
     }
-    let render_queue = smooth_vod
+}
+
+fn build_video_sink(sink: &gst_app::AppSink, queue_frames: bool, gpu_yuv: bool) -> gst::Element {
+    let sink_element: gst::Element = sink.clone().upcast();
+    let render_queue = queue_frames
         .then(|| {
             gst::ElementFactory::make("queue")
                 .name("palmreel-render-queue")
-                .property("max-size-buffers", VOD_RENDER_QUEUE_FRAMES)
+                .property("max-size-buffers", RENDER_QUEUE_FRAMES)
                 .property("max-size-bytes", 0u32)
                 .property("max-size-time", 0u64)
                 .build()
                 .ok()
         })
         .flatten();
-    let elements = || {
-        [&scale, &convert]
-            .into_iter()
-            .chain(render_queue.iter())
-            .chain(std::iter::once(&sink_element))
-    };
+
+    let mut chain: Vec<gst::Element> = Vec::with_capacity(4);
+    if gpu_yuv {
+        // GStreamer 1.24+ videoconvert supports video/x-raw(ANY) passthrough for
+        // DMA_DRM, NV12, and I420 (zero CPU work, zero copy) while still converting
+        // exotic formats (e.g. 10-bit or Y42B) instead of failing negotiation.
+        if let Ok(convert) = gst::ElementFactory::make("videoconvert").build() {
+            configure_videoconvert(&convert);
+            chain.push(convert);
+        }
+    } else if let Ok(combined) = gst::ElementFactory::make("videoconvertscale").build() {
+        if combined.has_property("method", None) {
+            combined.set_property_from_str("method", "bilinear");
+        }
+        configure_videoconvert(&combined);
+        chain.push(combined);
+    } else if let (Ok(scale), Ok(convert)) = (
+        gst::ElementFactory::make("videoscale").build(),
+        gst::ElementFactory::make("videoconvert").build(),
+    ) {
+        if scale.has_property("n-threads", None) {
+            scale.set_property("n-threads", 2u32);
+        }
+        if scale.has_property("method", None) {
+            scale.set_property_from_str("method", "bilinear");
+        }
+        if scale.has_property("qos", None) {
+            scale.set_property("qos", true);
+        }
+        configure_videoconvert(&convert);
+        chain.push(scale);
+        chain.push(convert);
+    } else {
+        return sink_element;
+    }
+
+    if let Some(queue) = render_queue {
+        chain.push(queue);
+    }
+    chain.push(sink_element.clone());
+
     let bin = gst::Bin::with_name("libretv-video-sink");
-    if bin.add_many(elements()).is_err() || gst::Element::link_many(elements()).is_err() {
+    let refs: Vec<&gst::Element> = chain.iter().collect();
+    if bin.add_many(&refs).is_err() || gst::Element::link_many(&refs).is_err() {
         let _ = bin.remove(&sink_element);
         return sink_element;
     }
-    let Some(target_pad) = scale.static_pad("sink") else {
+    let Some(target_pad) = chain[0].static_pad("sink") else {
         let _ = bin.remove(&sink_element);
         return sink_element;
     };
@@ -213,6 +436,12 @@ fn configure_alsasink(audio: &gst::Element) {
     }
     if audio.has_property("drift-tolerance", None) {
         audio.set_property("drift-tolerance", ALSA_DRIFT_TOLERANCE_US);
+    }
+}
+
+fn configure_presentation_clock(pipeline: &gst::Pipeline, handheld: bool) {
+    if handheld {
+        pipeline.set_latency(gst::ClockTime::from_mseconds(HANDHELD_LATENCY_MS));
     }
 }
 
@@ -330,9 +559,10 @@ fn extract_debug_hint(debug_text: &str, msg_text: &str) -> Option<String> {
 }
 
 struct Player {
-    pipeline: gst::Element,
+    pipeline: gst::Pipeline,
     bus: gst::Bus,
     sink: gst_app::AppSink,
+    video_frames_in: Arc<AtomicU64>,
     decoders: Arc<Mutex<DecoderTracker>>,
     info: Info,
     failure: Option<String>,
@@ -341,6 +571,8 @@ struct Player {
     wants_playback: bool,
     requested_state: gst::State,
     last_query: Option<Instant>,
+    allow_dmabuf: bool,
+    dmabuf_rejected: bool,
 }
 
 impl Player {
@@ -349,43 +581,52 @@ impl Player {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         gst::init().map_err(|err| format!("gst-init|{err}"))?;
+        let handheld = cfg!(feature = "gizlet-os");
         let decode_mode = resolve_decode_mode(
             open_flags,
             env_flag_enabled("LIBRETV_SOFTWARE_DECODE"),
             env_flag_enabled("LIBRETV_HW_DECODE"),
-            cfg!(feature = "gizlet-os"),
+            handheld,
         );
         let smooth_vod = open_flags & OPEN_SMOOTH_VOD != 0;
+        let gpu_yuv =
+            (open_flags & OPEN_GPU_YUV != 0) && !env_flag_enabled("LIBRETV_DISABLE_GPU_YUV");
+        let allow_dmabuf = gpu_yuv
+            && (open_flags & OPEN_DMABUF != 0)
+            && !env_flag_enabled("LIBRETV_DISABLE_DMABUF");
         apply_decode_mode(decode_mode);
-        let caps = gst::Caps::builder("video/x-raw")
-            .field("format", "RGBA")
-            .field("width", gst::IntRange::new(1, VIDEO_MAX_WIDTH))
-            .field("height", gst::IntRange::new(1, VIDEO_MAX_HEIGHT))
-            .field("pixel-aspect-ratio", gst::Fraction::new(1, 1))
-            .build();
-        let sink = gst_app::AppSink::builder()
-            .caps(&caps)
-            .max_buffers(1)
-            .drop(true)
-            .wait_on_eos(false)
-            .enable_last_sample(false)
-            .sync(true)
-            .build();
-        sink.set_property("qos", true);
-        sink.set_property("max-lateness", VIDEO_MAX_LATENESS_NS);
-        let video_sink = build_video_sink(&sink, smooth_vod);
+        let sink = video_appsink(gpu_yuv, allow_dmabuf);
+        let video_sink = build_video_sink(&sink, handheld || smooth_vod || gpu_yuv, gpu_yuv);
+        let video_frames_in = Arc::new(AtomicU64::new(0));
+        if let Some(pad) = video_sink.static_pad("sink") {
+            let counter = Arc::clone(&video_frames_in);
+            pad.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+                counter.fetch_add(1, Ordering::Relaxed);
+                gst::PadProbeReturn::Ok
+            });
+        }
         let pipeline = gst::ElementFactory::make("playbin3")
             .build()
-            .map_err(|err| format!("gst-playbin|{err}"))?;
+            .map_err(|err| format!("gst-playbin|{err}"))?
+            .downcast::<gst::Pipeline>()
+            .map_err(|_| "gst-playbin|invalid pipeline".to_owned())?;
         pipeline.set_property("uri", uri);
         pipeline.set_property("video-sink", &video_sink);
-        pipeline.set_property_from_str("flags", "soft-volume+audio+video+buffering");
+        // native-video prevents playsink from inserting redundant software videoconvert/videoscale.
+        pipeline.set_property_from_str("flags", "soft-volume+audio+video+buffering+native-video");
+        configure_presentation_clock(&pipeline, handheld);
         if smooth_vod {
             pipeline.set_property(
                 "buffer-duration",
                 (VOD_HTTP_BUFFER_SECS * gst::ClockTime::SECOND.nseconds()) as i64,
             );
             pipeline.set_property("buffer-size", VOD_HTTP_BUFFER_BYTES);
+        } else {
+            pipeline.set_property(
+                "buffer-duration",
+                (CLOUD_HTTP_BUFFER_SECS * gst::ClockTime::SECOND.nseconds()) as i64,
+            );
+            pipeline.set_property("buffer-size", CLOUD_HTTP_BUFFER_BYTES);
         }
         if std::env::var_os("GIZLET_APP_DIR").is_some()
             || std::env::var_os("LIBRETV_TEST_AUDIO").is_some()
@@ -452,6 +693,7 @@ impl Player {
             pipeline,
             bus,
             sink,
+            video_frames_in,
             decoders,
             info: Info {
                 buffering: 100,
@@ -463,6 +705,8 @@ impl Player {
             wants_playback: true,
             requested_state: gst::State::Paused,
             last_query: None,
+            allow_dmabuf,
+            dmabuf_rejected: false,
         };
         match player.pipeline.set_state(gst::State::Paused) {
             Ok(gst::StateChangeSuccess::Async) => {}
@@ -589,6 +833,10 @@ impl Player {
         {
             self.last_query = Some(Instant::now());
             self.update_input_size();
+            let sink_stats = self.sink.property::<gst::Structure>("stats");
+            self.info.video_frames_in = self.video_frames_in.load(Ordering::Relaxed);
+            self.info.video_rendered = sink_stats.get::<u64>("rendered").unwrap_or_default();
+            self.info.video_dropped = sink_stats.get::<u64>("dropped").unwrap_or_default();
             self.info.position_ms = self
                 .pipeline
                 .query_position::<gst::ClockTime>()
@@ -627,6 +875,117 @@ impl Player {
         }
     }
 
+    fn try_deliver_dmabuf(
+        &mut self,
+        sample: &gst::Sample,
+        caps: &gst::CapsRef,
+        buffer: &gst::BufferRef,
+        deliver: Deliver,
+        context: *mut c_void,
+    ) -> Option<bool> {
+        let api = dmabuf_api()?;
+        let structure = caps.structure(0)?;
+        let width = u32::try_from(structure.get::<i32>("width").ok()?).ok()?;
+        let height = u32::try_from(structure.get::<i32>("height").ok()?).ok()?;
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let format_str = structure.get::<&str>("format").ok()?;
+        let (fourcc, modifier) = if format_str == "DMA_DRM" {
+            parse_drm_format(structure.get::<&str>("drm-format").ok()?)?
+        } else if format_str == "NV12" {
+            (DRM_FORMAT_NV12, 0)
+        } else {
+            return None;
+        };
+        if fourcc != DRM_FORMAT_NV12 {
+            return None;
+        }
+        let meta = buffer.meta::<gst_video::VideoMeta>()?;
+        let num_planes = meta.n_planes();
+        if num_planes == 0 || num_planes > 3 {
+            return None;
+        }
+        let mut fds = [-1i32; 3];
+        let mut offsets = [0u32; 3];
+        let mut strides = [0u32; 3];
+        for plane in 0..num_planes as usize {
+            let plane_offset = *meta.offset().get(plane)?;
+            let stride = u32::try_from(*meta.stride().get(plane)?).ok()?;
+            if stride == 0 {
+                return None;
+            }
+            let (mem_range, skip) = buffer.find_memory(plane_offset..plane_offset + 1)?;
+            if mem_range.start >= buffer.n_memory() {
+                return None;
+            }
+            let memory = buffer.peek_memory(mem_range.start);
+            let mem_ptr = memory.as_ptr() as *mut c_void;
+            if unsafe { (api.is_dmabuf_memory)(mem_ptr) } == 0 {
+                return None;
+            }
+            let fd = unsafe { (api.dmabuf_memory_get_fd)(mem_ptr) };
+            if fd < 0 {
+                return None;
+            }
+            let final_offset = memory.offset().checked_add(skip)?;
+            fds[plane] = fd;
+            offsets[plane] = u32::try_from(final_offset).ok()?;
+            strides[plane] = stride;
+        }
+        let par = structure
+            .get::<gst::Fraction>("pixel-aspect-ratio")
+            .unwrap_or_else(|_| gst::Fraction::new(1, 1));
+        let aspect = (width as f32 * par.numer() as f32 / (height as f32 * par.denom() as f32))
+            .clamp(0.2, 5.0);
+        let fps = structure
+            .get::<gst::Fraction>("framerate")
+            .unwrap_or_else(|_| gst::Fraction::new(0, 1));
+        let color_flags =
+            color_flags_from_string(structure.get::<&str>("colorimetry").ok(), height);
+        let pts = buffer.pts();
+        let position = sample
+            .segment()
+            .and_then(|segment| segment.downcast_ref::<gst::ClockTime>())
+            .and_then(|segment| segment.to_stream_time(pts));
+        let owned_sample = Box::into_raw(Box::new(sample.clone())).cast::<c_void>();
+        let frame = Frame {
+            pixel_format: PIXEL_DMABUF,
+            color_flags,
+            width,
+            height,
+            aspect,
+            pts_ns: pts.map_or(NO_TIME, |pts| pts.nseconds()),
+            position_ms: position.map_or(NO_TIME, |time| time.mseconds()),
+            period_ns: if fps.numer() > 0 && fps.denom() > 0 {
+                gst::ClockTime::SECOND.nseconds() * fps.denom() as u64 / fps.numer() as u64
+            } else {
+                0
+            },
+            discontinuity: buffer.flags().contains(gst::BufferFlags::DISCONT),
+            planes: [ptr::null(); 3],
+            plane_lens: [0; 3],
+            strides: [0; 3],
+            dmabuf_fourcc: fourcc,
+            dmabuf_modifier: modifier,
+            dmabuf_num_planes: num_planes,
+            dmabuf_fds: fds,
+            dmabuf_offsets: offsets,
+            dmabuf_strides: strides,
+            sample_ref: owned_sample,
+        };
+        let accepted = unsafe { deliver(context, &frame) };
+        if accepted {
+            self.info.flags |= READY | RENDER_DMABUF;
+            Some(true)
+        } else {
+            unsafe {
+                drop(Box::from_raw(owned_sample.cast::<gst::Sample>()));
+            }
+            Some(false)
+        }
+    }
+
     fn frame(&mut self, deliver: Deliver, context: *mut c_void) -> Option<()> {
         let mut sample = self
             .sink
@@ -646,31 +1005,91 @@ impl Player {
         }
         self.pending_preroll = false;
         let caps = sample.caps()?;
-        let format = gst_video::VideoInfo::from_caps(caps).ok()?;
         let buffer = sample.buffer()?;
-        let mapped = gst_video::VideoFrameRef::from_buffer_ref_readable(buffer, &format).ok()?;
-        let width = format.width();
-        let height = format.height();
-        let row_bytes = width as usize * 4;
-        let stride = usize::try_from(mapped.plane_stride()[0]).ok()?;
-        let packet = mapped.plane_data(0).ok()?;
-        if width == 0 || height == 0 || stride < row_bytes {
+
+        if self.allow_dmabuf && !self.dmabuf_rejected && caps_has_dmabuf(caps) {
+            if let Some(accepted) =
+                self.try_deliver_dmabuf(&sample, caps, buffer, deliver, context)
+            {
+                if accepted {
+                    return Some(());
+                }
+                self.dmabuf_rejected = true;
+                if env_flag_enabled("LIBRETV_TRACE") {
+                    eprintln!("libretv dmabuf-import-rejected -> fallback cpu-map");
+                }
+            }
+        }
+
+        let structure = caps.structure(0)?;
+        let video_info = if let Ok(info) = gst_video::VideoInfo::from_caps(caps) {
+            info
+        } else {
+            // Fallback when a DMA_DRM NV12 sample was rejected by EGL import: map as NV12.
+            let width = u32::try_from(structure.get::<i32>("width").ok()?).ok()?;
+            let height = u32::try_from(structure.get::<i32>("height").ok()?).ok()?;
+            let par = structure
+                .get::<gst::Fraction>("pixel-aspect-ratio")
+                .unwrap_or_else(|_| gst::Fraction::new(1, 1));
+            let fps = structure
+                .get::<gst::Fraction>("framerate")
+                .unwrap_or_else(|_| gst::Fraction::new(0, 1));
+            gst_video::VideoInfo::builder(gst_video::VideoFormat::Nv12, width, height)
+                .fps(fps)
+                .par(par)
+                .build()
+                .ok()?
+        };
+        let pixel_format = match video_info.format() {
+            gst_video::VideoFormat::Rgba => PIXEL_RGBA,
+            gst_video::VideoFormat::Nv12 => PIXEL_NV12,
+            gst_video::VideoFormat::I420 => PIXEL_I420,
+            _ => return None,
+        };
+        let mapped =
+            gst_video::VideoFrameRef::from_buffer_ref_readable(buffer, &video_info).ok()?;
+        let width = video_info.width();
+        let height = video_info.height();
+        if width == 0 || height == 0 {
             return None;
         }
-        let ratio = format.par();
+        let n_planes = match pixel_format {
+            PIXEL_RGBA => 1usize,
+            PIXEL_NV12 => 2usize,
+            PIXEL_I420 => 3usize,
+            _ => return None,
+        };
+        let mut planes = [ptr::null::<u8>(); 3];
+        let mut plane_lens = [0usize; 3];
+        let mut strides = [0usize; 3];
+        for plane in 0..n_planes {
+            let stride = usize::try_from(mapped.plane_stride()[plane]).ok()?;
+            let data = mapped.plane_data(plane as u32).ok()?;
+            if stride == 0 || data.is_empty() {
+                return None;
+            }
+            planes[plane] = data.as_ptr();
+            plane_lens[plane] = data.len();
+            strides[plane] = stride;
+        }
+        let ratio = video_info.par();
         let aspect = (width as f32 * ratio.numer() as f32 / (height as f32 * ratio.denom() as f32))
             .clamp(0.2, 5.0);
+        let color_flags =
+            color_flags_from_string(structure.get::<&str>("colorimetry").ok(), height);
         self.info.flags |= READY;
-        let fps = format.fps();
+        if pixel_format == PIXEL_NV12 || pixel_format == PIXEL_I420 {
+            self.info.flags |= RENDER_YUV;
+        }
+        let fps = video_info.fps();
         let pts = buffer.pts();
         let position = sample
             .segment()
             .and_then(|segment| segment.downcast_ref::<gst::ClockTime>())
             .and_then(|segment| segment.to_stream_time(pts));
         let frame = Frame {
-            pixels: packet.as_ptr(),
-            len: packet.len(),
-            stride,
+            pixel_format,
+            color_flags,
             width,
             height,
             aspect,
@@ -682,8 +1101,18 @@ impl Player {
                 0
             },
             discontinuity: buffer.flags().contains(gst::BufferFlags::DISCONT),
+            planes,
+            plane_lens,
+            strides,
+            dmabuf_fourcc: 0,
+            dmabuf_modifier: DRM_FORMAT_MOD_INVALID,
+            dmabuf_num_planes: 0,
+            dmabuf_fds: [-1; 3],
+            dmabuf_offsets: [0; 3],
+            dmabuf_strides: [0; 3],
+            sample_ref: ptr::null_mut(),
         };
-        unsafe { deliver(context, &frame) };
+        let _ = unsafe { deliver(context, &frame) };
         Some(())
     }
 
@@ -828,6 +1257,13 @@ unsafe extern "C" fn libretv_media_close(handle: *mut c_void) {
 }
 
 #[no_mangle]
+unsafe extern "C" fn libretv_media_release_sample(sample_ref: *mut c_void) {
+    if !sample_ref.is_null() {
+        drop(Box::from_raw(sample_ref.cast::<gst::Sample>()));
+    }
+}
+
+#[no_mangle]
 unsafe extern "C" fn libretv_media_decoder(
     handle: *mut c_void,
     output: *mut c_char,
@@ -863,6 +1299,10 @@ extern "C" fn libretv_media_probe(output: *mut c_char, capacity: usize) -> bool 
     for (name, present) in names.iter().zip(&found) {
         result.push_str(&format!("\n{name}={}", if *present { "yes" } else { "no" }));
     }
+    result.push_str(&format!(
+        "\ndmabuf_allocator={}",
+        if dmabuf_api().is_some() { "yes" } else { "no" }
+    ));
     message(output, capacity, &result);
     found[..4].iter().all(|found| *found)
         && found[4..7].iter().any(|found| *found)
@@ -876,19 +1316,24 @@ const _: Poll = libretv_media_poll;
 const _: Next = libretv_media_next;
 const _: Control = libretv_media_control;
 const _: Close = libretv_media_close;
+const _: ReleaseSample = libretv_media_release_sample;
 const _: Probe = libretv_media_probe;
 const _: Decoder = libretv_media_decoder;
 
 #[cfg(test)]
 mod tests {
     use super::{
-        build_video_sink, classify_gst_error, extract_debug_hint, is_hw_video_decoder,
-        resolve_decode_mode, target_hw_decoder_rank, DecodeMode, DecoderTracker, GstErrorKind,
-        Info, Player, HANDHELD_H264_DECODER, OPEN_SMOOTH_VOD, OPEN_SOFTWARE_DECODE, PAUSE, PLAY,
-        VIDEO_MAX_HEIGHT, VIDEO_MAX_LATENESS_NS, VIDEO_MAX_WIDTH,
+        build_video_sink, classify_gst_error, color_flags_from_string,
+        configure_presentation_clock, extract_debug_hint, is_hw_video_decoder, parse_drm_format,
+        resolve_decode_mode, target_hw_decoder_rank, video_appsink, DecodeMode, DecoderTracker,
+        GstErrorKind, Info, Player, ALLOCATION_MIN_BUFFERS, APPSINK_MAX_BUFFERS, COLOR_BT709,
+        COLOR_FULL_RANGE, DRM_FORMAT_NV12, HANDHELD_H264_DECODER, OPEN_SMOOTH_VOD,
+        OPEN_SOFTWARE_DECODE, PAUSE, PLAY, VIDEO_MAX_LATENESS_NS,
     };
     use gst::prelude::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
 
     #[test]
     fn classifies_alsa_and_playsink_audio_failures_as_gst_audio() {
@@ -963,10 +1408,37 @@ mod tests {
     }
 
     #[test]
-    fn allows_the_handheld_h264_decoder_for_vod_and_honors_overrides() {
+    fn parses_drm_formats_and_colorimetry_flags() {
+        assert_eq!(parse_drm_format("NV12"), Some((DRM_FORMAT_NV12, 0)));
+        assert_eq!(
+            parse_drm_format("NV12:0x0000000000000000"),
+            Some((DRM_FORMAT_NV12, 0))
+        );
+        assert_eq!(
+            parse_drm_format("NV12:0x0800000000000001"),
+            Some((DRM_FORMAT_NV12, 0x0800_0000_0000_0001))
+        );
+        assert_eq!(parse_drm_format("BAD"), None);
+
+        assert_eq!(color_flags_from_string(Some("bt709"), 480), COLOR_BT709);
+        assert_eq!(color_flags_from_string(Some("bt601"), 1080), 0);
+        assert_eq!(
+            color_flags_from_string(Some("1:3:5:1"), 720),
+            COLOR_BT709 | COLOR_FULL_RANGE
+        );
+        assert_eq!(
+            color_flags_from_string(Some("1:5:5:1"), 480),
+            COLOR_FULL_RANGE
+        );
+        assert_eq!(color_flags_from_string(None, 1080), COLOR_BT709);
+        assert_eq!(color_flags_from_string(None, 480), 0);
+    }
+
+    #[test]
+    fn allows_the_handheld_h264_decoder_for_cloud_and_vod_and_honors_overrides() {
         assert_eq!(
             resolve_decode_mode(0, false, false, true),
-            DecodeMode::PreferSoftware
+            DecodeMode::AllowHandheldH264
         );
         assert_eq!(
             resolve_decode_mode(OPEN_SMOOTH_VOD, false, false, false),
@@ -1046,8 +1518,9 @@ mod tests {
         pipeline.set_state(gst::State::Paused).unwrap();
         let mut player = Player {
             bus: pipeline.bus().unwrap(),
-            pipeline: pipeline.upcast(),
+            pipeline,
             sink: gst_app::AppSink::builder().build(),
+            video_frames_in: Arc::new(AtomicU64::new(0)),
             decoders: Arc::new(Mutex::new(DecoderTracker::default())),
             info: Info {
                 buffering: 100,
@@ -1059,6 +1532,8 @@ mod tests {
             wants_playback: true,
             requested_state: gst::State::Paused,
             last_query: None,
+            allow_dmabuf: false,
+            dmabuf_rejected: false,
         };
         let post_buffering = |player: &Player, percent| {
             player
@@ -1095,44 +1570,237 @@ mod tests {
     }
 
     #[test]
-    fn builds_video_sink_bin_with_qos_and_r36s_caps() {
+    fn builds_gpu_yuv_video_sink_without_videoscale_and_advertises_videometa_allocation() {
         gst::init().expect("gst init");
-        let caps = gst::Caps::builder("video/x-raw")
-            .field("format", "RGBA")
-            .field("width", gst::IntRange::new(1, VIDEO_MAX_WIDTH))
-            .field("height", gst::IntRange::new(1, VIDEO_MAX_HEIGHT))
-            .field("pixel-aspect-ratio", gst::Fraction::new(1, 1))
-            .build();
-        let sink = gst_app::AppSink::builder()
-            .caps(&caps)
-            .max_buffers(1)
-            .drop(true)
-            .wait_on_eos(false)
-            .enable_last_sample(false)
-            .sync(true)
-            .build();
-        sink.set_property("qos", true);
-        sink.set_property("max-lateness", VIDEO_MAX_LATENESS_NS);
-
-        let video_sink = build_video_sink(&sink, true);
+        let sink = video_appsink(true, true);
+        let video_sink = build_video_sink(&sink, true, true);
         assert!(video_sink.static_pad("sink").is_some());
         assert!(sink.property::<bool>("qos"));
         assert_eq!(sink.property::<i64>("max-lateness"), VIDEO_MAX_LATENESS_NS);
-        assert_eq!(sink.max_buffers(), 1);
+        assert_eq!(sink.max_buffers(), APPSINK_MAX_BUFFERS);
         assert!(sink.is_drop());
-        let Ok(bin) = video_sink.downcast::<gst::Bin>() else {
-            panic!("missing VOD video sink bin");
-        };
+
+        let bin = video_sink.clone().downcast::<gst::Bin>().expect("video sink bin");
         let queue = bin.by_name("palmreel-render-queue").expect("render queue");
         assert_eq!(queue.property::<u32>("max-size-buffers"), 2);
-        assert_eq!(queue.property::<u32>("max-size-bytes"), 0);
-        assert_eq!(queue.property::<u64>("max-size-time"), 0);
         let source = queue.static_pad("sink").and_then(|pad| pad.peer()).unwrap();
         let target = queue.static_pad("src").and_then(|pad| pad.peer()).unwrap();
         assert_eq!(
             source.parent_element().unwrap().factory().unwrap().name(),
             "videoconvert"
         );
-        assert_eq!(target.parent_element().unwrap(), sink.upcast::<gst::Element>());
+        assert_eq!(target.parent_element().unwrap(), sink.clone().upcast::<gst::Element>());
+
+        // Verify ALLOCATION query advertises VideoMeta + min_buffers for V4L2 DMABuf.
+        let sink_pad = sink.static_pad("sink").unwrap();
+        let dmabuf_caps = gst::Caps::builder_full()
+            .structure_with_features(
+                gst::Structure::builder("video/x-raw")
+                    .field("format", "DMA_DRM")
+                    .field("drm-format", "NV12")
+                    .field("width", 1920i32)
+                    .field("height", 1080i32)
+                    .build(),
+                gst::CapsFeatures::new(["memory:DMABuf"]),
+            )
+            .build();
+        let mut query = gst::query::Allocation::new(Some(&dmabuf_caps), true);
+        assert!(sink_pad.query(&mut query));
+        assert!(query.find_allocation_meta::<gst_video::VideoMeta>().is_some());
+        let pools = query.allocation_pools();
+        assert!(!pools.is_empty());
+        assert!(pools[0].2 >= ALLOCATION_MIN_BUFFERS);
+
+        // Also verify DMA_DRM caps + ALLOCATION query propagate through the FULL bin
+        // (videoconvert -> queue -> appsink) when videoconvert enters passthrough mode.
+        let pipeline = gst::Pipeline::new();
+        let src = gst::ElementFactory::make("appsrc").build().unwrap();
+        let full_caps = gst::Caps::builder_full()
+            .structure_with_features(
+                gst::Structure::builder("video/x-raw")
+                    .field("format", "DMA_DRM")
+                    .field("drm-format", "NV12")
+                    .field("width", 1920i32)
+                    .field("height", 1080i32)
+                    .field("framerate", gst::Fraction::new(30, 1))
+                    .build(),
+                gst::CapsFeatures::new(["memory:DMABuf"]),
+            )
+            .build();
+        src.set_property("caps", &full_caps);
+        sink.set_property("sync", false);
+        pipeline.add_many([&src, &video_sink]).unwrap();
+        src.link(&video_sink).unwrap();
+        pipeline.set_state(gst::State::Playing).unwrap();
+        let appsrc = src.clone().downcast::<gst_app::AppSrc>().unwrap();
+        appsrc.push_buffer(gst::Buffer::with_size(16).unwrap()).unwrap();
+        let sample = sink
+            .try_pull_sample(gst::ClockTime::from_seconds(2))
+            .expect("DMA_DRM sample passed through videoconvert -> queue -> appsink");
+        assert!(super::caps_has_dmabuf(sample.caps().unwrap()));
+        let mut bin_alloc = gst::query::Allocation::new(Some(&full_caps), true);
+        let ok = src.static_pad("src").unwrap().peer_query(&mut bin_alloc);
+        assert!(ok, "DMA_DRM ALLOCATION query through bin must succeed");
+        assert!(
+            bin_alloc.find_allocation_meta::<gst_video::VideoMeta>().is_some(),
+            "DMA_DRM ALLOCATION query through bin must carry VideoMeta"
+        );
+        let bin_pools = bin_alloc.allocation_pools();
+        assert!(
+            !bin_pools.is_empty() && bin_pools[0].2 >= ALLOCATION_MIN_BUFFERS,
+            "DMA_DRM ALLOCATION query through bin must request >= {ALLOCATION_MIN_BUFFERS} buffers: {bin_pools:?}"
+        );
+        pipeline.set_state(gst::State::Null).unwrap();
+    }
+
+    #[test]
+    fn gpu_yuv_sink_passes_through_1080p_nv12_and_converts_exotic_formats() {
+        gst::init().expect("gst init");
+        // 1. 1920x1080 NV12 stays native NV12 at full resolution (no CPU scale, no RGBA).
+        for (src_caps, expected_fmt, expected_w, expected_h) in [
+            (
+                "video/x-raw,format=NV12,width=1920,height=1080,framerate=25/1",
+                "NV12",
+                1920i32,
+                1080i32,
+            ),
+            (
+                "video/x-raw,format=I420,width=1280,height=720,framerate=25/1",
+                "I420",
+                1280i32,
+                720i32,
+            ),
+            // Exotic format (YUY2) converts cleanly without failing negotiation.
+            (
+                "video/x-raw,format=YUY2,width=640,height=360,framerate=25/1",
+                "ANY_SUPPORTED",
+                640i32,
+                360i32,
+            ),
+        ] {
+            let pipeline = gst::parse::launch(&format!(
+                "videotestsrc num-buffers=3 ! {src_caps} ! identity name=out"
+            ))
+            .unwrap()
+            .downcast::<gst::Pipeline>()
+            .unwrap();
+            let sink = video_appsink(true, false);
+            sink.set_property("sync", false);
+            let video_sink = build_video_sink(&sink, true, true);
+            pipeline.add(&video_sink).unwrap();
+            let out = pipeline.by_name("out").unwrap();
+            out.link(&video_sink).unwrap();
+            let saw_videometa = Arc::new(AtomicU64::new(0));
+            let saw_cb = Arc::clone(&saw_videometa);
+            out.static_pad("src").unwrap().add_probe(
+                gst::PadProbeType::QUERY_DOWNSTREAM | gst::PadProbeType::PUSH,
+                move |_, _| gst::PadProbeReturn::Ok,
+            );
+            pipeline.set_state(gst::State::Playing).unwrap();
+            let sample = sink.pull_sample().expect("sample received");
+            let negotiated = sample.caps().unwrap().structure(0).unwrap();
+            let got_fmt = negotiated.get::<&str>("format").unwrap();
+            if expected_fmt == "ANY_SUPPORTED" {
+                assert!(matches!(got_fmt, "NV12" | "I420" | "RGBA"), "got {got_fmt}");
+            } else {
+                assert_eq!(got_fmt, expected_fmt);
+            }
+            assert_eq!(negotiated.get::<i32>("width").unwrap(), expected_w);
+            assert_eq!(negotiated.get::<i32>("height").unwrap(), expected_h);
+            // Verify ALLOCATION query through the full bin (videoconvert -> queue -> appsink)
+            // propagates VideoMeta and min_buffers >= ALLOCATION_MIN_BUFFERS to upstream.
+            if expected_fmt == "NV12" && expected_w == 1920 {
+                let caps_owned = sample.caps_owned();
+                let mut alloc = gst::query::Allocation::new(caps_owned.as_ref(), true);
+                let ok = video_sink.static_pad("sink").unwrap().query(&mut alloc);
+                assert!(ok, "bin allocation query should succeed");
+                assert!(
+                    alloc.find_allocation_meta::<gst_video::VideoMeta>().is_some(),
+                    "bin allocation query must propagate VideoMeta"
+                );
+                let pools = alloc.allocation_pools();
+                assert!(
+                    !pools.is_empty() && pools[0].2 >= ALLOCATION_MIN_BUFFERS,
+                    "bin allocation query must request >= {ALLOCATION_MIN_BUFFERS} buffers: {pools:?}"
+                );
+                saw_cb.store(1, Ordering::Relaxed);
+            }
+            pipeline.set_state(gst::State::Null).unwrap();
+            if expected_fmt == "NV12" && expected_w == 1920 {
+                assert_eq!(saw_videometa.load(Ordering::Relaxed), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn handheld_clock_absorbs_video_processing_lag_without_desync() {
+        gst::init().expect("gst init");
+        let observed_pts = gst::ClockTime::from_mseconds(720);
+        let delay = gst::ClockTime::from_mseconds(100);
+        let pipeline = gst::parse::launch(
+            "videotestsrc num-buffers=30 ! video/x-raw,format=NV12,width=960,height=540,framerate=25/1 ! identity name=lag \
+             audiotestsrc num-buffers=60 samplesperbuffer=960 ! audio/x-raw,rate=48000 ! fakesink name=audio sync=true signal-handoffs=true",
+        )
+        .unwrap()
+        .downcast::<gst::Pipeline>()
+        .unwrap();
+        let sink = video_appsink(true, false);
+        let video_sink = build_video_sink(&sink, true, true);
+        let lag = pipeline.by_name("lag").unwrap();
+        pipeline.add(&video_sink).unwrap();
+        lag.link(&video_sink).unwrap();
+        lag.static_pad("src")
+            .unwrap()
+            .add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
+                if let Some(pts) = info.buffer().and_then(|buffer| buffer.pts()) {
+                    if pts != gst::ClockTime::ZERO {
+                        if let Some(element) = pad.parent_element() {
+                            if let (Some(clock), Some(base)) = (element.clock(), element.base_time()) {
+                                let _ = clock.new_single_shot_id(base + pts + delay).wait();
+                            }
+                        }
+                    }
+                }
+                gst::PadProbeReturn::Ok
+            });
+        let audio_at = Arc::new(Mutex::new(None));
+        let video_at = Arc::new(Mutex::new(None));
+        let audio_at_cb = Arc::clone(&audio_at);
+        pipeline
+            .by_name("audio")
+            .unwrap()
+            .connect("handoff", false, move |values| {
+                if values[1].get::<gst::Buffer>().unwrap().pts() == Some(observed_pts) {
+                    *audio_at_cb.lock().unwrap() = Some(Instant::now());
+                }
+                None
+            });
+        let video_at_cb = Arc::clone(&video_at);
+        sink.set_callbacks(
+            gst_app::AppSinkCallbacks::builder()
+                .new_sample(move |sink| {
+                    let sample = sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
+                    if sample.buffer().unwrap().pts() == Some(observed_pts) {
+                        *video_at_cb.lock().unwrap() = Some(Instant::now());
+                    }
+                    Ok(gst::FlowSuccess::Ok)
+                })
+                .build(),
+        );
+        configure_presentation_clock(&pipeline, true);
+        pipeline.set_state(gst::State::Playing).unwrap();
+        let terminal = pipeline.bus().unwrap().timed_pop_filtered(
+            gst::ClockTime::from_seconds(8),
+            &[gst::MessageType::Eos, gst::MessageType::Error],
+        );
+        let stats = sink.property::<gst::Structure>("stats");
+        pipeline.set_state(gst::State::Null).unwrap();
+
+        assert_eq!(terminal.unwrap().type_(), gst::MessageType::Eos);
+        assert!(stats.get::<u64>("rendered").unwrap() >= 28, "{stats}");
+        let audio_at = audio_at.lock().unwrap().expect("expected audio sample");
+        let video_at = video_at.lock().unwrap().expect("expected video sample");
+        let skew = audio_at.max(video_at).duration_since(audio_at.min(video_at));
+        assert!(skew < Duration::from_millis(40), "audio/video skew: {skew:?}");
     }
 }

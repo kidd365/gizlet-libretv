@@ -2101,7 +2101,7 @@ fn player(app: &App) -> Element<Msg> {
     };
     let media = &active.media;
     let title = short(&active.title(), 38);
-    let image_frame = media.texture();
+    let image_frame = media.video_frame();
     let position = media.position().unwrap_or(0);
     let duration = media.duration().unwrap_or(0);
     let at = if duration == 0 {
@@ -2118,17 +2118,8 @@ fn player(app: &App) -> Element<Msg> {
 
     let stage = custom(move |painter, rect, _| {
         painter.rect(rect.x, rect.y, rect.w, rect.h, 0.0, rgb(0x050608));
-        if let Some((texture, aspect)) = image_frame {
-            let width = rect.w.min(rect.h * aspect);
-            let height = width / aspect;
-            painter.texture(
-                texture,
-                rect.cx() - width / 2.0,
-                rect.cy() - height / 2.0,
-                width,
-                height,
-                rgb(0xffffff),
-            );
+        if let Some(frame) = image_frame {
+            frame.draw(painter, rect);
         }
     })
     .key("player-stage")

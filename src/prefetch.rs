@@ -8,7 +8,8 @@ use url::Url;
 
 const WORKERS: usize = 4;
 const WINDOW: usize = 8;
-const SEGMENT_LIMIT: u64 = 1280 * 1024;
+const SEGMENT_LIMIT: u64 = 4 * 1024 * 1024;
+const MAX_CACHE_BYTES: usize = 12 * 1024 * 1024;
 const FETCH_TIMEOUT: Duration = Duration::from_secs(12);
 const WAIT_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -190,11 +191,24 @@ impl Playlist {
 }
 
 impl State {
+    fn cached_bytes(&self) -> usize {
+        self.entries
+            .values()
+            .map(|seg| match seg {
+                Segment::Ready(bytes) => bytes.len(),
+                Segment::Downloading | Segment::Unavailable => 0,
+            })
+            .sum()
+    }
+
     fn next_job(&mut self) -> Option<Job> {
         let current = self.current?;
         let playlist = self.playlist.as_ref()?;
         let last = (current + WINDOW).min(playlist.segments.len());
-        let index = (current..last).find(|index| !self.entries.contains_key(index))?;
+        let cached = self.cached_bytes();
+        let index = (current..last).find(|&index| {
+            !self.entries.contains_key(&index) && (index == current || cached < MAX_CACHE_BYTES)
+        })?;
         self.entries.insert(index, Segment::Downloading);
         Some(Job {
             generation: self.generation,
@@ -330,5 +344,35 @@ mod tests {
         }
         let live = format!("#EXTM3U\n{media}");
         assert!(Playlist::parse(&live, |path| base.join(path).ok()).is_none());
+    }
+
+    #[test]
+    fn prefetch_supports_large_1080p_segments_and_caps_total_cache_bytes() {
+        let base = Url::parse("https://example.test/vod/").unwrap();
+        let manifest = format!(
+            "#EXTM3U\n{}#EXT-X-ENDLIST\n",
+            (0..8)
+                .map(|index| format!("#EXTINF:4,\n{index}.ts\n"))
+                .collect::<String>()
+        );
+        let playlist = Playlist::parse(&manifest, |path| base.join(path).ok()).unwrap();
+        let mut state = State {
+            playlist: Some(playlist),
+            current: Some(0),
+            ..State::default()
+        };
+        // Fill 4 segments x 3.2 MiB = 12.8 MiB (> MAX_CACHE_BYTES = 12 MiB).
+        let big = Arc::<[u8]>::from(vec![0x47; 3_200_000]);
+        for idx in 0..4 {
+            state.entries.insert(idx, Segment::Ready(big.clone()));
+        }
+        assert!(state.cached_bytes() >= MAX_CACHE_BYTES);
+        // Lookahead segments pause while cached bytes exceed the budget.
+        assert!(state.next_job().is_none());
+        // Advancing past index 0..3 frees budget and resumes lookahead.
+        state.current = Some(4);
+        state.entries.retain(|entry, _| *entry >= 4);
+        let job = state.next_job().expect("lookahead resumes once cache drains");
+        assert_eq!(job.index, 4);
     }
 }

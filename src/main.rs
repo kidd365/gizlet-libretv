@@ -11,6 +11,7 @@ mod qr;
 mod relay;
 mod store;
 mod ui;
+mod video_gl;
 
 use crate::api::{Client, Detail, Episode, Film, Session, Source};
 use crate::catalog::{
@@ -613,7 +614,7 @@ impl Active {
             return true;
         }
         if self.media.paused
-            || self.media.texture().is_none()
+            || !self.media.has_frame()
             || self.media.info.buffering < 100
             || self.media.seek_failed
         {
@@ -628,7 +629,7 @@ impl Active {
     }
 
     pub(crate) fn toggle_hud(&mut self) {
-        if self.hud_shown() && !self.media.paused && self.media.texture().is_some() {
+        if self.hud_shown() && !self.media.paused && self.media.has_frame() {
             self.hud_visible_until = None;
         } else {
             self.hud_visible_until = Some(Instant::now() + Duration::from_secs(5));
@@ -2968,6 +2969,14 @@ impl App {
     }
 
     fn record(&mut self) {
+        self.record_inner(false);
+    }
+
+    fn record_async(&mut self) {
+        self.record_inner(true);
+    }
+
+    fn record_inner(&mut self, async_save: bool) {
         let Some(active) = self.active.as_mut() else {
             return;
         };
@@ -2981,7 +2990,7 @@ impl App {
             active.media.position().unwrap_or(0)
         };
         active.last_saved = Instant::now();
-        match &active.source {
+        let updated = match &active.source {
             PlaybackSource::Film {
                 server_key,
                 film,
@@ -2994,7 +3003,7 @@ impl App {
                     position_ms,
                     duration_ms,
                 });
-                let _ = self.store.save(&self.library);
+                true
             }
             PlaybackSource::Cloud {
                 provider,
@@ -3011,9 +3020,16 @@ impl App {
                     position_ms,
                     duration_ms,
                 });
+                true
+            }
+            PlaybackSource::Direct => false,
+        };
+        if updated {
+            if async_save {
+                self.store.save_async(self.library.clone());
+            } else {
                 let _ = self.store.save(&self.library);
             }
-            PlaybackSource::Direct => {}
         }
     }
 }
@@ -3511,7 +3527,7 @@ impl rayui::App for App {
             cx.quit();
             return true;
         }
-        let mut changed = self.posters.poll();
+        let mut changed = self.route != Route::Playback && self.posters.poll();
         let can_step_category = self.route == Route::Home
             && self.tab == Tab::Discover
             && self.editor.is_none()
@@ -3710,9 +3726,11 @@ impl rayui::App for App {
         // Active video playback tick & resume persistence
         let mut trigger_auto_next = false;
         let mut should_record = false;
+        let mut should_record_async = false;
         if let Some(active) = self.active.as_mut() {
             let ended = active.media.ended();
-            changed |= active.media.tick();
+            let hud_visible = active.hud_shown();
+            changed |= active.media.tick(hud_visible);
             if !ended && active.media.ended() {
                 should_record = true;
                 if active.has_next(self.detail.as_ref()) {
@@ -3726,8 +3744,7 @@ impl rayui::App for App {
                 && active.media.error.is_none()
                 && active.last_saved.elapsed() >= SAVE_EVERY
             {
-                should_record = true;
-                changed = true;
+                should_record_async = true;
             }
             if let Some(rem) = active.auto_next_remaining_secs() {
                 if rem == 0 {
@@ -3748,6 +3765,8 @@ impl rayui::App for App {
         }
         if should_record {
             self.record();
+        } else if should_record_async {
+            self.record_async();
         }
         if trigger_auto_next {
             self.play_next_video();

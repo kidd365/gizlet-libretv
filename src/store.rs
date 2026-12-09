@@ -3,9 +3,13 @@ use crate::catalog::CatalogCache;
 use crate::cloud;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Condvar, Mutex, OnceLock};
+use std::thread;
 use url::Url;
 
 const HISTORY_LIMIT: usize = 24;
@@ -15,7 +19,7 @@ const FAVORITES_FILE_LIMIT: u64 = 2 * 1024 * 1024;
 const FILE_LIMIT: u64 = 128 * 1024;
 const CACHE_LIMIT: u64 = 1024 * 1024;
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Library {
     pub server: String,
@@ -111,6 +115,7 @@ pub struct CloudWatch {
     pub duration_ms: u64,
 }
 
+#[derive(Clone)]
 pub struct Store {
     directory: PathBuf,
 }
@@ -145,7 +150,35 @@ impl Store {
     }
 
     pub fn save(&self, library: &Library) -> io::Result<()> {
-        self.write("library.json", library)
+        let saver = background_library_saver();
+        let seq = saver.seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let mut written = saver
+            .written_seq
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Ok(mut pending) = saver.pending.lock() {
+            if pending
+                .as_ref()
+                .is_some_and(|(store, _, _)| store.directory == self.directory)
+            {
+                *pending = None;
+            }
+        }
+        let result = self.write("library.json", library);
+        if result.is_ok() {
+            let entry = written.entry(self.directory.clone()).or_insert(0);
+            *entry = (*entry).max(seq);
+        }
+        result
+    }
+
+    pub fn save_async(&self, library: Library) {
+        let saver = background_library_saver();
+        let seq = saver.seq.fetch_add(1, Ordering::SeqCst) + 1;
+        if let Ok(mut pending) = saver.pending.lock() {
+            *pending = Some((self.clone(), library, seq));
+            saver.ready.notify_one();
+        }
     }
 
     pub fn favorites(&self) -> io::Result<Vec<Favorite>> {
@@ -257,6 +290,61 @@ impl Store {
         File::open(&self.directory)?.sync_all()?;
         Ok(())
     }
+}
+
+struct BackgroundLibrarySaver {
+    seq: AtomicU64,
+    written_seq: Mutex<HashMap<PathBuf, u64>>,
+    pending: Mutex<Option<(Store, Library, u64)>>,
+    ready: Condvar,
+}
+
+fn background_library_saver() -> &'static BackgroundLibrarySaver {
+    static SAVER: OnceLock<BackgroundLibrarySaver> = OnceLock::new();
+    SAVER.get_or_init(|| {
+        let saver = BackgroundLibrarySaver {
+            seq: AtomicU64::new(0),
+            written_seq: Mutex::new(HashMap::new()),
+            pending: Mutex::new(None),
+            ready: Condvar::new(),
+        };
+        let _ = thread::Builder::new()
+            .name("palmreel-save".into())
+            .spawn(|| {
+                let saver = background_library_saver();
+                let mut guard = saver
+                    .pending
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                loop {
+                    while guard.is_none() {
+                        guard = saver
+                            .ready
+                            .wait(guard)
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    }
+                    let Some((store, library, seq)) = guard.take() else {
+                        continue;
+                    };
+                    drop(guard);
+                    {
+                        let mut written = saver
+                            .written_seq
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        let last = written.get(&store.directory).copied().unwrap_or(0);
+                        if seq > last && store.write("library.json", &library).is_ok() {
+                            written.insert(store.directory.clone(), seq);
+                        }
+                    }
+                    guard = saver
+                        .pending
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                }
+            });
+        saver
+    })
 }
 
 pub fn read_text_limited(path: &Path, limit: u64) -> io::Result<String> {
@@ -402,6 +490,46 @@ mod tests {
         ];
         assert_eq!(saved.resolve(&episodes).unwrap().key, 1);
         assert!(saved.resolve(&episodes[..1]).is_none());
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn async_save_persists_without_overwriting_newer_sync_save() {
+        let mut random = [0u8; 8];
+        getrandom::fill(&mut random).unwrap();
+        let directory = std::env::temp_dir().join(format!(
+            "palmreel-async-save-{:016x}",
+            u64::from_ne_bytes(random)
+        ));
+        let store = Store {
+            directory: directory.clone(),
+        };
+        let mut first = Library::default();
+        first.server = "https://first.example".into();
+        store.save_async(first);
+
+        let mut newer = Library::default();
+        newer.server = "https://newer.example".into();
+        store.save(&newer).unwrap();
+
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        let loaded = store.load().unwrap();
+        assert_eq!(loaded.server, "https://newer.example");
+
+        let mut latest = Library::default();
+        latest.server = "https://latest.example".into();
+        store.save_async(latest);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            if store.load().is_ok_and(|lib| lib.server == "https://latest.example") {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "async save did not flush within timeout"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
         let _ = std::fs::remove_dir_all(directory);
     }
 }

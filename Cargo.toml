@@ -1,6 +1,6 @@
 [package]
 name = "gizlet-libretv"
-version = "0.2.14"
+version = "0.2.15"
 edition = "2021"
 rust-version = "1.88"
 publish = false
@@ -21,7 +21,7 @@ required-features = ["client"]
 default = ["client"]
 client = ["dep:getrandom", "dep:image", "dep:libc", "dep:libloading", "dep:rayui", "dep:serde", "dep:serde_json", "dep:tiny_http", "dep:ureq", "dep:url"]
 gizlet-os = ["client", "rayui/gizlet-os"]
-media = ["dep:gst", "dep:gst-app", "dep:gst-video"]
+media = ["dep:gst", "dep:gst-app", "dep:gst-video", "dep:libc"]
 
 [dependencies]
 getrandom = { version = "0.3", optional = true }

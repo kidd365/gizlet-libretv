@@ -1,8 +1,8 @@
 use crate::api::{self, Session};
 use crate::media_abi::{self as abi, Frame, Info};
 use crate::relay::{fits_handheld, Relay};
+use crate::video_gl::{self, VideoCaps, VideoDraw, VideoSurface};
 use libloading::Library;
-use rayui::ffi;
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -88,14 +88,12 @@ fn can_retry_software(
     info: Info,
     detail: Option<&str>,
     decoder_ready: bool,
-    smooth_vod: bool,
 ) -> bool {
     let used_hw = info.flags & abi::HW_DECODER != 0;
-    if smooth_vod && used_hw && error == Error::Timeout {
-        return info.buffering == 100 && !decoder_ready;
+    if error == Error::Timeout {
+        return used_hw && info.buffering == 100 && !decoder_ready;
     }
-    (!decoder_ready || (smooth_vod && used_hw))
-        && should_fallback_software(error, info.flags, detail)
+    (!decoder_ready || used_hw) && should_fallback_software(error, info.flags, detail)
 }
 
 #[derive(Default)]
@@ -356,6 +354,7 @@ struct Media {
     next: abi::Next,
     control: abi::Control,
     close: abi::Close,
+    release_sample: abi::ReleaseSample,
     probe: abi::Probe,
     decoder: abi::Decoder,
     _library: Library,
@@ -407,6 +406,7 @@ impl Media {
                 next: symbol(&library, b"libretv_media_next")?,
                 control: symbol(&library, b"libretv_media_control")?,
                 close: symbol(&library, b"libretv_media_close")?,
+                release_sample: symbol(&library, b"libretv_media_release_sample")?,
                 probe: symbol(&library, b"libretv_media_probe")?,
                 decoder: symbol(&library, b"libretv_media_decoder")?,
                 _library: library,
@@ -441,12 +441,13 @@ unsafe impl Send for Native {}
 
 impl Native {
     fn open(request: Request) -> Result<Self, (Error, Option<String>)> {
-        Self::open_with_options(request, false)
+        Self::open_with_options(request, false, VideoCaps::default())
     }
 
     fn open_with_options(
         request: Request,
         software_decode: bool,
+        video_caps: VideoCaps,
     ) -> Result<Self, (Error, Option<String>)> {
         if !pipeline_gate().wait_closed(CLOSE_WAIT_CAP) {
             diag_log("warn previous pipeline close timed out after 6s");
@@ -491,6 +492,12 @@ impl Native {
         };
         if request.smooth_vod {
             open_flags |= abi::OPEN_SMOOTH_VOD;
+        }
+        if video_caps.gpu_yuv {
+            open_flags |= abi::OPEN_GPU_YUV;
+        }
+        if video_caps.dmabuf {
+            open_flags |= abi::OPEN_DMABUF;
         }
         let mut code = [0 as c_char; 256];
         let handle = unsafe { (media.open)(uri.as_ptr(), open_flags, code.as_mut_ptr(), code.len()) };
@@ -559,9 +566,7 @@ fn read_code(buffer: &[c_char]) -> String {
 
 #[derive(Default)]
 struct Surface {
-    texture: Option<ffi::Texture2D>,
-    padded: Vec<u8>,
-    aspect: f32,
+    video: VideoSurface,
     frames: FrameMetrics,
 }
 
@@ -598,104 +603,46 @@ impl FrameMetrics {
 }
 
 impl Surface {
-    fn update(&mut self, frame: &Frame) {
+    fn update(&mut self, frame: &Frame, release_sample: abi::ReleaseSample) -> bool {
         if self.frames.duplicate(frame.pts_ns)
-            && self.texture.is_some_and(|texture| {
-                texture.width as u32 == frame.width && texture.height as u32 == frame.height
-            })
+            && self.video.draw_handle().is_some()
+            && self.video.width as u32 == frame.width
+            && self.video.height as u32 == frame.height
         {
-            return;
-        }
-        let Some(row) = (frame.width as usize).checked_mul(4) else {
-            return;
-        };
-        let Ok(width) = i32::try_from(frame.width) else {
-            return;
-        };
-        let Ok(height) = i32::try_from(frame.height) else {
-            return;
-        };
-        let Some(required) = frame
-            .stride
-            .checked_mul(frame.height.saturating_sub(1) as usize)
-            .and_then(|length| length.checked_add(row))
-        else {
-            return;
-        };
-        if row == 0
-            || height <= 0
-            || frame.stride < row
-            || required > frame.len
-            || frame.pixels.is_null()
-            || frame.len > isize::MAX as usize
-        {
-            return;
-        }
-        let source = unsafe { std::slice::from_raw_parts(frame.pixels, frame.len) };
-        let packed = if frame.stride == row {
-            &source[..required]
-        } else {
-            self.padded.resize(row * height as usize, 0);
-            for (index, output) in self.padded.chunks_exact_mut(row).enumerate() {
-                let start = index * frame.stride;
-                output.copy_from_slice(&source[start..start + row]);
+            if frame.pixel_format == abi::PIXEL_DMABUF && !frame.sample_ref.is_null() {
+                unsafe { release_sample(frame.sample_ref) };
             }
-            &self.padded
-        };
-        if self
-            .texture
-            .is_some_and(|texture| texture.width != width || texture.height != height)
-        {
-            if let Some(texture) = self.texture.take() {
-                unsafe { ffi::UnloadTexture(texture) };
-            }
+            return true;
         }
-        if let Some(texture) = self.texture {
-            unsafe { ffi::UpdateTexture(texture, packed.as_ptr().cast()) };
-        } else {
-            let image = ffi::Image {
-                data: packed.as_ptr().cast_mut().cast(),
-                width,
-                height,
-                mipmaps: 1,
-                format: ffi::PixelFormat::PIXELFORMAT_UNCOMPRESSED_R8G8B8A8 as i32,
-            };
-            let texture = unsafe { ffi::LoadTextureFromImage(image) };
-            if texture.id == 0 {
-                return;
-            }
-            unsafe {
-                ffi::SetTextureFilter(texture, ffi::TextureFilter::TEXTURE_FILTER_BILINEAR as i32)
-            };
-            self.texture = Some(texture);
+        if !self.video.upload(frame, Some(release_sample)) {
+            return false;
         }
-        self.aspect = frame.aspect;
         self.frames
             .track(frame.pts_ns, frame.period_ns, frame.discontinuity);
+        true
     }
 }
 
-impl Drop for Surface {
-    fn drop(&mut self) {
-        if let Some(texture) = self.texture.take() {
-            unsafe { ffi::UnloadTexture(texture) };
-        }
-    }
+struct UploadCtx<'a> {
+    surface: &'a mut Surface,
+    release_sample: abi::ReleaseSample,
 }
 
-unsafe extern "C" fn upload(context: *mut c_void, frame: *const Frame) {
-    (&mut *context.cast::<Surface>()).update(&*frame);
+unsafe extern "C" fn upload(context: *mut c_void, frame: *const Frame) -> bool {
+    let ctx = &mut *context.cast::<UploadCtx<'_>>();
+    ctx.surface.update(&*frame, ctx.release_sample)
 }
 
 fn spawn_open(
     request: Request,
     software_decode: bool,
+    video_caps: VideoCaps,
 ) -> Option<Receiver<Result<Native, (Error, Option<String>)>>> {
     let (sender, receiver) = mpsc::sync_channel(1);
     let spawned = thread::Builder::new()
         .name("libretv-open".into())
         .spawn(move || {
-            let result = Native::open_with_options(request, software_decode);
+            let result = Native::open_with_options(request, software_decode, video_caps);
             if let Err(mpsc::SendError(Ok(native))) = sender.send(result) {
                 pipeline_gate().begin_close();
                 let _guard = CloseGuard;
@@ -707,6 +654,7 @@ fn spawn_open(
 
 pub struct Playback {
     request: Request,
+    video_caps: VideoCaps,
     opening: Option<Receiver<Result<Native, (Error, Option<String>)>>>,
     native: Option<Native>,
     surface: Surface,
@@ -734,19 +682,23 @@ pub struct Playback {
 impl Playback {
     pub fn open(request: Request, resume_ms: u64) -> Self {
         let force_sw = std::env::var_os("LIBRETV_SOFTWARE_DECODE").is_some();
+        let video_caps = video_gl::probe_caps();
         diag_log(&format!(
-            "open host={} manifest={} smooth_vod={} sw={} resume_ms={} version={}",
+            "open host={} manifest={} smooth_vod={} sw={} gpu_yuv={} dmabuf={} resume_ms={} version={}",
             sanitize_url_for_log(&request.url),
             request.manifest.is_some(),
             request.smooth_vod,
             force_sw,
+            video_caps.gpu_yuv,
+            video_caps.dmabuf,
             resume_ms,
             env!("CARGO_PKG_VERSION")
         ));
-        let opening = spawn_open(request.clone(), force_sw);
+        let opening = spawn_open(request.clone(), force_sw, video_caps);
         let now = Instant::now();
         Self {
             request,
+            video_caps,
             opening: opening.as_ref().map(|_| ()).and(opening),
             native: None,
             surface: Surface::default(),
@@ -808,13 +760,7 @@ impl Playback {
         }
         if !self.software_decode
             && !self.sw_fallback_used
-            && can_retry_software(
-                error,
-                self.info,
-                detail,
-                self.decoder_ready,
-                self.request.smooth_vod,
-            )
+            && can_retry_software(error, self.info, detail, self.decoder_ready)
         {
             let dec = self
                 .native
@@ -823,9 +769,12 @@ impl Playback {
                 .filter(|name| !name.is_empty())
                 .unwrap_or_else(|| "hw".to_owned());
             diag_log(&format!(
-                "hw-fallback decoder={} err={:?} detail={} -> sw",
+                "hw-fallback decoder={} err={:?} video_in={} sink_rendered={} sink_dropped={} detail={} -> sw",
                 dec,
                 error,
+                self.info.video_frames_in,
+                self.info.video_rendered,
+                self.info.video_dropped,
                 detail.unwrap_or("-")
             ));
             self.software_decode = true;
@@ -845,15 +794,21 @@ impl Playback {
         false
     }
 
-    pub fn tick(&mut self) -> bool {
+    pub fn tick(&mut self, hud_visible: bool) -> bool {
         let previous = (self.info, self.error, self.seek_failed);
+        let previous_visible = (
+            self.info.buffering < 100,
+            self.info.flags & (abi::READY | abi::ENDED | abi::FAILED),
+            self.error,
+            self.seek_failed,
+        );
         if let Some((due, sw)) = self.retry_at {
             if Instant::now() >= due {
                 self.retry_at = None;
                 self.info = Info::default();
                 self.elapsed = Instant::now();
                 self.last_motion = Instant::now();
-                self.opening = spawn_open(self.request.clone(), sw);
+                self.opening = spawn_open(self.request.clone(), sw, self.video_caps);
                 if self.opening.is_none() {
                     self.error = Some(Error::Runtime);
                 }
@@ -903,27 +858,36 @@ impl Playback {
         if let Some(native) = self.native.as_mut().filter(|_| self.error.is_none()) {
             {
                 let was_uploaded = self.surface.frames.uploaded;
-                native.next(upload, (&mut self.surface as *mut Surface).cast());
+                let mut ctx = UploadCtx {
+                    surface: &mut self.surface,
+                    release_sample: native.media.release_sample,
+                };
+                native.next(upload, (&mut ctx as *mut UploadCtx<'_>).cast());
                 drew_frame = self.surface.frames.uploaded != was_uploaded;
                 if drew_frame && !self.decoder_ready {
                     self.decoder_ready = true;
                     self.ready_at = Some(Instant::now());
                     let decoder = native.decoder_name();
                     let first_ms = self.elapsed.elapsed().as_millis();
+                    let path = if self.surface.video.render_path.is_empty() {
+                        "unknown"
+                    } else {
+                        self.surface.video.render_path
+                    };
                     trace(format_args!(
-                        "first-frame-ms={first_ms} decoder={} sw={}",
+                        "first-frame-ms={first_ms} decoder={} sw={} path={path}",
                         if decoder.is_empty() { "-" } else { &decoder },
                         self.software_decode
                     ));
                     diag_log(&format!(
-                        "ready decoder={} hw={} sw_mode={} input={}x{} size={}x{} first_frame_ms={}",
+                        "ready decoder={} hw={} sw_mode={} path={path} input={}x{} size={}x{} first_frame_ms={}",
                         if decoder.is_empty() { "-" } else { &decoder },
                         self.info.flags & abi::HW_DECODER != 0,
                         self.software_decode,
                         self.info.input_width,
                         self.info.input_height,
-                        self.surface.texture.map_or(0, |texture| texture.width),
-                        self.surface.texture.map_or(0, |texture| texture.height),
+                        self.surface.video.width,
+                        self.surface.video.height,
                         first_ms
                     ));
                 }
@@ -1010,14 +974,23 @@ impl Playback {
         }
         self.hold
             .update(!self.paused && !self.ended() && self.error.is_none());
-        drew_frame || previous != (self.info, self.error, self.seek_failed)
+        if hud_visible || !self.decoder_ready || self.seeking.is_some() {
+            drew_frame || previous != (self.info, self.error, self.seek_failed)
+        } else {
+            let current_visible = (
+                self.info.buffering < 100,
+                self.info.flags & (abi::READY | abi::ENDED | abi::FAILED),
+                self.error,
+                self.seek_failed,
+            );
+            drew_frame || previous_visible != current_visible
+        }
     }
 
     fn check_handheld_decode_rate(&mut self) {
         let required = abi::HW_DECODER | abi::SEEKABLE;
         let period = self.surface.frames.period;
-        if !self.request.smooth_vod
-            || self.sw_fallback_used
+        if self.sw_fallback_used
             || self.info.flags & required != required
             || !fits_handheld(self.info.input_width, self.info.input_height)
             || self.info.buffering < 100
@@ -1115,13 +1088,18 @@ impl Playback {
         self.info.flags & (abi::READY | abi::SEEKABLE) == (abi::READY | abi::SEEKABLE)
     }
 
-    pub fn texture(&self) -> Option<(ffi::Texture2D, f32)> {
-        self.surface
-            .texture
-            .map(|texture| (texture, self.surface.aspect))
+    pub fn has_frame(&self) -> bool {
+        self.surface.video.draw_handle().is_some()
+    }
+
+    pub fn video_frame(&self) -> Option<VideoDraw> {
+        self.surface.video.draw_handle()
     }
 
     fn close_async(&mut self) {
+        // Release any active DMABuf EGLImage/GstSample before closing the V4L2 pipeline
+        // so all capture buffers return cleanly to the driver pool.
+        self.surface.video.release_dmabuf_and_clear();
         if let Some(native) = self.native.take() {
             pipeline_gate().begin_close();
             let pending = PendingClose {
@@ -1152,8 +1130,13 @@ impl Drop for Playback {
             self.surface.frames.missing,
             self.surface.frames.discontinuities,
         ));
+        let path = if self.surface.video.render_path.is_empty() {
+            "none"
+        } else {
+            self.surface.video.render_path
+        };
         diag_log(&format!(
-            "close uploaded={} missing={} discont={} rebuffer_count={} sw_mode={} hw={}",
+            "close uploaded={} missing={} discont={} rebuffer_count={} sw_mode={} hw={} path={path}",
             self.surface.frames.uploaded,
             self.surface.frames.missing,
             self.surface.frames.discontinuities,
@@ -1161,6 +1144,12 @@ impl Drop for Playback {
             self.software_decode,
             self.info.flags & abi::HW_DECODER != 0,
         ));
+        if self.info.video_frames_in > 0 {
+            diag_log(&format!(
+                "video in={} sink_rendered={} sink_dropped={}",
+                self.info.video_frames_in, self.info.video_rendered, self.info.video_dropped,
+            ));
+        }
         if let Some((served, ready, missed)) = prefetch {
             diag_log(&format!("prefetch served={served} ready={ready} fallback={missed}"));
         }
@@ -1227,7 +1216,7 @@ pub fn probe() -> Result<(), Error> {
     }
 }
 
-unsafe extern "C" fn count_frame(context: *mut c_void, frame: *const Frame) {
+unsafe extern "C" fn count_frame(context: *mut c_void, frame: *const Frame) -> bool {
     let info = &mut *context.cast::<Stats>();
     let frame = &*frame;
     if frame.width > 0 && frame.height > 0 && info.last_pts != Some(frame.pts_ns) {
@@ -1237,6 +1226,7 @@ unsafe extern "C" fn count_frame(context: *mut c_void, frame: *const Frame) {
         info.last_pts = (frame.pts_ns != abi::NO_TIME).then_some(frame.pts_ns);
         info.position_ms = (frame.position_ms != abi::NO_TIME).then_some(frame.position_ms);
     }
+    true
 }
 
 #[derive(Default)]
@@ -1398,22 +1388,20 @@ mod tests {
     }
 
     #[test]
-    fn retries_a_handheld_vod_decoder_failure_without_retrying_network_stalls() {
+    fn retries_a_handheld_decoder_failure_without_retrying_network_stalls() {
         let hardware = abi::Info {
             flags: abi::HW_DECODER,
             buffering: 100,
             ..abi::Info::default()
         };
-        for (error, ready, smooth_vod, can_retry) in [
-            (Error::Format, true, true, true),
-            (Error::Format, true, false, false),
-            (Error::Connection, true, true, false),
-            (Error::Timeout, false, true, true),
+        for (error, ready, can_retry) in [
+            (Error::Format, true, true),
+            (Error::Codec, false, true),
+            (Error::Connection, true, false),
+            (Error::Timeout, true, false),
+            (Error::Timeout, false, true),
         ] {
-            assert_eq!(
-                can_retry_software(error, hardware, None, ready, smooth_vod),
-                can_retry
-            );
+            assert_eq!(can_retry_software(error, hardware, None, ready), can_retry);
         }
         assert!(!can_retry_software(
             Error::Timeout,
@@ -1423,6 +1411,11 @@ mod tests {
             },
             None,
             false,
+        ));
+        assert!(!can_retry_software(
+            Error::Format,
+            abi::Info::default(),
+            Some("not-negotiated"),
             true,
         ));
     }
