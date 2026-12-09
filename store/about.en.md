@@ -4,8 +4,9 @@ PalmReel opens directly to your saved VOD catalog on your Gizlet handheld. You c
 
 ## Main Features
 
+- **Handheld cinema UI & zero-crop posters.** A Warm Screening Room palette with a 4-column 2:3 poster wall that automatically picks portrait cover-fill or letterboxed widescreen contain fit so posters are never awkwardly cropped; title details pair Hero artwork and instant resume with a 4-column single-button episode grid (`X` toggles episode favorite).
 - **Home catalogs and grouped categories.** PalmReel reopens your last selected source or starts with your first saved source. Press `L2` or `R2` to move between main categories and use the D-pad to choose a subcategory.
-- **Favorites.** Save a title or an individual episode on the Episodes page. Press `R` from Discover to open Favorites.
+- **Favorites & Recent.** Save a title or an individual episode on the Episodes page. Press `R` from Discover to open Favorites, with mini-posters and aligned watch-progress bars in Recent.
 - **Handheld VOD playback.** PalmReel selects a 540p-or-lower HLS rendition when available. Supported direct HLS sources fetch upcoming segments in parallel and continue buffering while paused.
 - **Baidu Netdisk & Quark Drive**: Scan the on-screen QR code with the Baidu Netdisk or Quark phone app to browse your folders in poster-grid or list view, search files with built-in Chinese Pinyin input, auto-play the next episode in natural order, and resume from where you left off.
 - **Handheld-Friendly Streaming**: Defaults to smooth 480p transcoded streams suited for the 640×480 screen and handheld Wi-Fi, with instant `X` switching to 720p or original-quality direct playback.

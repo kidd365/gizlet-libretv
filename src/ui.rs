@@ -5,14 +5,69 @@ use crate::input::{Editor, Purpose};
 use crate::playback;
 use crate::{app_name, App, Msg, Notice, QrPhase, Route, Tab};
 use rayui::ffi::Color;
+use rayui::images::{Key as ImageKey, ALL_CORNERS, TOP_CORNERS};
 use rayui::keyboard::Key;
 use rayui::prelude::*;
+use rayui::theme::{mix as blend_color, rgba, Shape, TextStyle, TypeScale};
 
 pub(super) const CANDIDATES: usize = 8;
 pub(super) const RESULT_ROWS: usize = 12;
-pub(super) const EPISODE_ROWS: usize = 8;
+pub(super) const EPISODE_ROWS: usize = 16;
 const SCROLL_TILE_PAD: f32 = 14.0;
 const SCROLL_CONTROL_PAD: f32 = 12.0;
+const POSTER_CARD_HEIGHT: f32 = 344.0;
+const POSTER_ART_HEIGHT: f32 = 282.0;
+const CLOUD_CARD_HEIGHT: f32 = 222.0;
+const CLOUD_ART_HEIGHT: f32 = 162.0;
+
+pub(super) fn app_theme() -> Theme {
+    let mut theme = Theme::with_colors(ColorScheme {
+        dark: true,
+        background_top: rgb(0x16141B),
+        background_bottom: rgb(0x0C0B0F),
+        surface: rgb(0x201D26),
+        surface_variant: rgb(0x2C2834),
+        outline: rgb(0x3C3747),
+        on_surface: rgb(0xF6F3EE),
+        on_surface_variant: rgb(0xACA5B8),
+        faint: rgb(0x6E687A),
+        primary: rgb(0xFF9F7C),
+        primary_bright: rgb(0xFFD5C4),
+        on_primary: rgb(0x180F0C),
+        error: rgb(0xFF6B6B),
+        success: rgb(0x4ADE9B),
+        warning: rgb(0xFFB54D),
+        shadow: rgba(0x000000, 170),
+        scrim: rgba(0x060509, 190),
+    });
+    theme.typography = TypeScale {
+        display: TextStyle::new(48.0, Weight::Display),
+        headline: TextStyle::new(30.0, Weight::Display),
+        title: TextStyle::new(24.0, Weight::Display),
+        body: TextStyle::new(22.0, Weight::Regular),
+        body_strong: TextStyle::new(22.0, Weight::Bold),
+        label: TextStyle::new(21.0, Weight::Bold),
+        caption: TextStyle::new(18.0, Weight::Regular),
+    };
+    theme.shape = Shape {
+        small: 8.0,
+        medium: 12.0,
+        large: 16.0,
+        extra_large: 24.0,
+    };
+    theme.density = Density {
+        kind: DensityKind::Compact,
+        margin: 28.0,
+        gap: 12.0,
+        padding: 16.0,
+        row_height: 58.0,
+        control_height: 46.0,
+        min_target: 44.0,
+        top_bar: 64.0,
+        bottom_bar: 54.0,
+    };
+    theme
+}
 
 pub(super) fn view(app: &App) -> Element<Msg> {
     if let Some(editor) = app.editor.as_ref() {
@@ -118,6 +173,279 @@ fn toast_overlay(app: &App) -> Option<Element<Msg>> {
         .map(|(id, message, _)| toast(message.clone(), ("toast", *id)))
 }
 
+fn smart_fit_for(dims: Option<(u32, u32)>, box_portrait: bool) -> Fit {
+    let Some((iw, ih)) = dims else {
+        return Fit::Contain;
+    };
+    if iw == 0 || ih == 0 {
+        return Fit::Contain;
+    }
+    if box_portrait {
+        if iw * 100 <= ih * 108 {
+            Fit::Cover
+        } else {
+            Fit::Contain
+        }
+    } else if iw * 100 >= ih * 105 {
+        Fit::Cover
+    } else {
+        Fit::Contain
+    }
+}
+
+fn smart_poster_box(
+    cached: Option<(&std::path::Path, u32, u32)>,
+    fallback_title: &str,
+    accent: Color,
+    width: f32,
+    height: f32,
+    radius: f32,
+) -> Element<Msg> {
+    let src = cached.map(|(path, _, _)| ImageSource::File(path.to_path_buf()));
+    let dims = cached.map(|(_, w, h)| (w, h));
+    let fit = smart_fit_for(dims, height >= width);
+    let initials = poster_monogram(fallback_title);
+    let label = short(fallback_title, 10);
+    custom(move |painter, rect, _| {
+        let matte = blend_color(accent, rgb(0x131118), 0.78);
+        painter.shadow(rect.x, rect.y, rect.w, rect.h, radius, 8.0, 0.55);
+        painter.rect(rect.x, rect.y, rect.w, rect.h, radius, matte);
+        let tex = src.as_ref().and_then(|source| {
+            let px = painter.scale * painter.dpi;
+            let key = ImageKey::new(source, rect.w, rect.h, px, radius, ALL_CORNERS, fit);
+            painter.images.get(&key)
+        });
+        if let Some(tex) = tex {
+            painter.texture(tex, rect.x, rect.y, rect.w, rect.h, rgb(0xffffff));
+        } else {
+            painter.circle_gradient(
+                rect.x + rect.w * 0.75,
+                rect.y + rect.h * 0.22,
+                rect.h * 0.65,
+                alpha(accent, 0.28),
+                alpha(accent, 0.0),
+            );
+            painter.text_center(
+                &initials,
+                rect.cx(),
+                rect.cy() - 12.0,
+                42.0,
+                Weight::Display,
+                alpha(rgb(0xF6F3EE), 0.72),
+            );
+            let st = painter.theme.text(Type::Caption);
+            let fitted = painter.fit(&label, rect.w - 24.0, st.size, st.weight);
+            painter.text_center(
+                &fitted,
+                rect.cx(),
+                rect.cy() + 26.0,
+                st.size,
+                Weight::Bold,
+                alpha(rgb(0xACA5B8), 0.9),
+            );
+        }
+        painter.outline(rect.x, rect.y, rect.w, rect.h, radius, 1.0, rgba(0xFFFFFF, 26));
+    })
+    .width(Size::Fixed(width))
+    .height(Size::Fixed(height))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn poster_card(
+    title: String,
+    subtitle: String,
+    badge: Option<String>,
+    accent: Color,
+    cached: Option<(&std::path::Path, u32, u32)>,
+    art_height: f32,
+    total_height: f32,
+    is_folder: bool,
+) -> Element<Msg> {
+    let src = cached.map(|(path, _, _)| ImageSource::File(path.to_path_buf()));
+    let dims = cached.map(|(_, w, h)| (w, h));
+    let fit = smart_fit_for(dims, art_height >= 200.0);
+    let monogram = poster_monogram(&title);
+    let card_el = custom(move |painter, rect, states| {
+        let c = painter.colors();
+        let radius = painter.theme.shape.medium;
+        let footer_h = (rect.h - art_height).max(46.0);
+        let art_h = (rect.h - footer_h).max(40.0);
+
+        let art_tex = src.as_ref().and_then(|source| {
+            let px = painter.scale * painter.dpi;
+            let key = ImageKey::new(source, rect.w, art_h, px, radius, TOP_CORNERS, fit);
+            painter.images.get(&key)
+        });
+
+        let grow = states.pop * 3.0 + if states.focused { 3.0 } else { 0.0 };
+        let r = rect.grow(grow);
+        let cur_art_h = (r.h - footer_h).max(40.0);
+
+        if states.focused {
+            painter.focus_ring(r.x, r.y, r.w, r.h, radius, states.pop);
+        }
+
+        let footer_fill = if states.hovered || states.focused {
+            c.surface_variant
+        } else {
+            c.surface
+        };
+        painter.shadow(
+            r.x,
+            r.y,
+            r.w,
+            r.h,
+            radius,
+            if states.focused { 10.0 } else { 5.0 },
+            if states.focused { 0.72 } else { 0.45 },
+        );
+        painter.rect(r.x, r.y, r.w, r.h, radius, footer_fill);
+
+        let matte = blend_color(accent, rgb(0x121017), 0.76);
+        if let Some(tex) = art_tex {
+            // Paint a dark cinema matte behind Contain images so letterbox areas blend seamlessly.
+            painter.rect(r.x, r.y, r.w, cur_art_h, radius, matte);
+            painter.rect(r.x, r.y + cur_art_h - radius, r.w, radius, 0.0, matte);
+            painter.texture(tex, r.x, r.y, r.w, cur_art_h, rgb(0xffffff));
+        } else {
+            let bg = if is_folder {
+                blend_color(accent, rgb(0x1B1824), 0.55)
+            } else {
+                matte
+            };
+            painter.rect(r.x, r.y, r.w, cur_art_h, radius, bg);
+            painter.rect(r.x, r.y + cur_art_h - radius, r.w, radius, 0.0, bg);
+            painter.circle_gradient(
+                r.x + r.w * 0.78,
+                r.y + cur_art_h * 0.22,
+                cur_art_h * 0.72,
+                alpha(accent, 0.34),
+                alpha(accent, 0.0),
+            );
+            if is_folder {
+                let fw = 52.0;
+                let fh = 38.0;
+                let fx = r.cx() - fw / 2.0;
+                let fy = r.y + cur_art_h / 2.0 - fh / 2.0 + 4.0;
+                painter.rect(fx, fy - 7.0, 22.0, 12.0, 4.0, alpha(rgb(0xF6F3EE), 0.78));
+                painter.rect(fx, fy, fw, fh, 7.0, alpha(rgb(0xF6F3EE), 0.90));
+                painter.rect(
+                    fx + 4.0,
+                    fy + 6.0,
+                    fw - 8.0,
+                    fh - 10.0,
+                    5.0,
+                    alpha(accent, 0.55),
+                );
+            } else {
+                painter.text_center(
+                    &monogram,
+                    r.cx(),
+                    r.y + cur_art_h * 0.48,
+                    36.0,
+                    Weight::Display,
+                    alpha(rgb(0xF6F3EE), 0.78),
+                );
+            }
+        }
+
+        if let Some(badge_text) = badge.as_deref().filter(|text| !text.is_empty()) {
+            let cap_size = 15.5;
+            let tw = painter.measure(badge_text, cap_size, Weight::Bold);
+            let bw = (tw + 14.0).min(r.w - 16.0);
+            let bh = 24.0;
+            let bx = r.right() - bw - 8.0;
+            let by = r.y + 8.0;
+            painter.rect(bx, by, bw, bh, bh / 2.0, rgba(0x0B0A0F, 208));
+            painter.outline(bx, by, bw, bh, bh / 2.0, 1.0, rgba(0xFFFFFF, 34));
+            let text_color = if badge_text.starts_with('★') {
+                c.warning
+            } else {
+                c.on_surface
+            };
+            let fitted = painter.fit(badge_text, bw - 10.0, cap_size, Weight::Bold);
+            painter.text_center(&fitted, bx + bw / 2.0, by + bh / 2.0, cap_size, Weight::Bold, text_color);
+        }
+
+        // Subtle separator between artwork and footer + hairline card border.
+        painter.rect(
+            r.x,
+            r.y + cur_art_h,
+            r.w,
+            1.0,
+            0.0,
+            rgba(0xFFFFFF, if states.focused { 36 } else { 18 }),
+        );
+        painter.outline(
+            r.x,
+            r.y,
+            r.w,
+            r.h,
+            radius,
+            1.0,
+            if states.focused {
+                alpha(c.primary, 0.85)
+            } else {
+                rgba(0xFFFFFF, 20)
+            },
+        );
+
+        let pad = 10.0;
+        let fy = r.y + cur_art_h;
+        let title_size = 19.5;
+        let sub_size = 15.5;
+        let title_color = if states.focused {
+            rgb(0xFFFFFF)
+        } else {
+            c.on_surface
+        };
+        let fitted_title = painter.fit(&title, r.w - pad * 2.0, title_size, Weight::Bold);
+        let has_sub = !subtitle.is_empty();
+        let title_cy = if has_sub {
+            fy + footer_h * 0.36
+        } else {
+            fy + footer_h * 0.50
+        };
+        painter.text_mid(&fitted_title, r.x + pad, title_cy, title_size, Weight::Bold, title_color);
+        if has_sub {
+            let fitted_sub = painter.fit(&subtitle, r.w - pad * 2.0, sub_size, Weight::Regular);
+            painter.text_mid(
+                &fitted_sub,
+                r.x + pad,
+                fy + footer_h * 0.72,
+                sub_size,
+                Weight::Regular,
+                c.on_surface_variant,
+            );
+        }
+
+        if states.focused {
+            painter.rect(
+                r.x + 14.0,
+                r.bottom() - 3.5,
+                (r.w - 28.0).max(12.0),
+                3.0,
+                1.5,
+                c.primary,
+            );
+        }
+    });
+
+    card_el
+        .height(Size::Fixed(total_height))
+        .fill_width()
+        .focusable()
+}
+
+fn poster_monogram(title: &str) -> String {
+    let ch = title
+        .trim()
+        .chars()
+        .find(|c| c.is_alphanumeric())
+        .unwrap_or('影');
+    ch.to_uppercase().collect()
+}
+
 fn home_source_picker(app: &App) -> Option<Element<Msg>> {
     let sources = app.direct_home_sources();
     if sources.is_empty() {
@@ -129,14 +457,34 @@ fn home_source_picker(app: &App) -> Option<Element<Msg>> {
         .unwrap_or(0);
     let labels = sources.iter().map(|source| short(&source.name, 26)).collect();
     let keys: Vec<_> = sources.into_iter().map(|source| source.key).collect();
-    Some(picker(
-        tr(app.english, "选择首页片源", "Choose a home source"),
-        labels,
-        selected,
-        move |index| Msg::SelectHomeSource(keys[index].clone()),
+    Some(
+        picker(
+            tr(app.english, "选择首页片源", "Choose a home source"),
+            labels,
+            selected,
+            move |index| Msg::SelectHomeSource(keys[index].clone()),
+        )
+        .on_back(Msg::CloseHomeSources)
+        .into(),
     )
-    .on_back(Msg::CloseHomeSources)
-    .into())
+}
+
+fn compact_chip(
+    label: String,
+    selected: bool,
+    autofocus: bool,
+    search_hint: &'static str,
+    on_press: Msg,
+) -> Element<Msg> {
+    let el = chip(label, selected)
+        .height(Size::Fixed(38.0))
+        .on_press(on_press)
+        .on_secondary(Msg::Edit(Purpose::Search), search_hint);
+    if autofocus {
+        el.autofocus()
+    } else {
+        el
+    }
 }
 
 fn discover(app: &App) -> Element<Msg> {
@@ -150,32 +498,30 @@ fn discover(app: &App) -> Element<Msg> {
     let group_id = active_source
         .as_ref()
         .and_then(|source| app.current_vod_group(&source.key));
+    let has_subcategories = active_source.as_ref().is_some_and(|source| {
+        group_id.is_some_and(|gid| !app.vod_children(&source.key, gid).is_empty())
+    });
 
-    let category_chip = |label: &str, selected: bool, focus: bool, message| {
-        let item = chip(label, selected)
-            .on_press(message)
-            .on_secondary(Msg::Edit(Purpose::Search), search_hint);
-        if focus && selected && app.category_focus.is_some() {
-            item.autofocus()
-        } else {
-            item
-        }
-    };
     let categories: Vec<_> = if let Some(source) = active_source.as_ref() {
         std::iter::once(
-            category_chip(
-                tr(english, "全部", "All"),
+            compact_chip(
+                tr(english, "全部", "All").to_owned(),
                 app.vod_selected_category.is_none(),
-                true,
+                app.vod_selected_category.is_none()
+                    && app.category_focus.is_some()
+                    && has_subcategories,
+                search_hint,
                 Msg::SelectVodCategory(None),
             )
             .key(("vod-cat-all", source.key.as_str())),
         )
         .chain(groups.iter().map(|category| {
-            category_chip(
-                &short(&category.name, 8),
-                group_id == Some(category.id.as_str()),
-                true,
+            let selected = group_id == Some(category.id.as_str());
+            compact_chip(
+                short(&category.name, 8),
+                selected,
+                selected && app.category_focus.is_some() && has_subcategories,
+                search_hint,
                 Msg::SelectVodCategory(Some(category.id.clone())),
             )
             .key(("vod-cat", source.key.as_str(), category.id.as_str()))
@@ -185,118 +531,104 @@ fn discover(app: &App) -> Element<Msg> {
         Category::ALL
             .iter()
             .map(|&category| {
-                category_chip(
-                    category.label(english),
+                compact_chip(
+                    category.label(english).to_owned(),
                     category == app.category,
-                    true,
+                    false,
+                    search_hint,
                     Msg::SelectCategory(category),
                 )
                 .key(("cat", category as u8))
             })
             .collect()
     };
-    let categories = row(categories)
+    let categories_bar = row(categories)
         .key("discover-categories")
-        .gap(8.0)
-        .pad(SCROLL_CONTROL_PAD)
+        .gap(6.0)
+        .padding(Insets::xy(4.0, 6.0))
         .align(Align::Center)
         .fill_width()
         .scroll();
 
     let search = button(search_hint)
         .key("discover-search-btn")
+        .height(Size::Fixed(38.0))
         .button_style(ButtonStyle::Tonal)
         .on_press(Msg::Edit(Purpose::Search))
         .on_secondary(Msg::Edit(Purpose::Search), search_hint);
-    let mut body = column([])
-        .key(("discover-body", app.category_focus))
-        .gap(2.0)
-        .fill();
+
+    let mut top_controls = Vec::new();
     if let Some(source) = active_source.as_ref() {
-        let source_name = short(&source.name, 18);
-        let source_label = if english {
-            format!("Source: {source_name}")
-        } else {
-            format!("片源：{source_name}")
-        };
-        let mut toolbar = vec![
-            button(source_label)
-                .key("home-source-switch")
+        let ready = !app
+            .current_vod_page()
+            .map(|page| page.items.as_slice())
+            .unwrap_or(&[])
+            .is_empty();
+        top_controls.push(
+            button(short(&source.name, 10))
+                .key(("home-source-switch", ready))
+                .height(Size::Fixed(38.0))
                 .icon(Icon::ChevronDown)
                 .button_style(ButtonStyle::Tonal)
                 .on_press_hint(
                     Msg::OpenHomeSources,
-                    tr(english, "选择片源", "Choose Source"),
+                    tr(english, "切源", "Source"),
                 )
                 .on_secondary(Msg::Edit(Purpose::Search), search_hint),
-            spacer().fill_width(),
-        ];
-        if !groups.is_empty() {
-            toolbar.push(quiet(tr(english, "L2 / R2 切分类", "L2 / R2 Categories")));
-        }
-        toolbar.push(search);
-        body = body
-            .child(
-                row(toolbar)
-                    .key("discover-source-bar")
-                    .gap(10.0)
-                    .align(Align::Center)
-                    .padding(Insets::xy(SCROLL_CONTROL_PAD, 2.0))
-                    .fill_width(),
-            )
-            .child(categories);
-    } else {
-        body = body.child(
-            row([categories, search])
-                .key("discover-source-bar")
-                .gap(8.0)
-                .align(Align::Center)
-                .padding(Insets {
-                    right: SCROLL_CONTROL_PAD,
-                    ..Insets::default()
-                })
-                .fill_width(),
         );
     }
+    top_controls.push(categories_bar);
+    top_controls.push(search);
+
+    let mut body = column([row(top_controls)
+        .key("discover-source-bar")
+        .gap(8.0)
+        .padding(Insets::xy(SCROLL_TILE_PAD, 2.0))
+        .align(Align::Center)
+        .fill_width()])
+    .key(("discover-body", app.category_focus))
+    .gap(4.0)
+    .fill();
 
     if let Some(source) = active_source {
-        let mut has_subcategories = false;
         if let Some(group_id) = group_id {
             let children = app.vod_children(&source.key, group_id);
-            has_subcategories = !children.is_empty();
-            if has_subcategories {
+            if !children.is_empty() {
                 let direct = (!app.is_vod_category_empty(&source.key, group_id)).then(|| {
-                    category_chip(
-                        tr(english, "本类影片", "Main category"),
+                    compact_chip(
+                        tr(english, "本类", "Main").to_owned(),
                         app.vod_selected_category.as_deref() == Some(group_id),
                         false,
+                        search_hint,
                         Msg::SelectVodCategory(Some(group_id.to_owned())),
                     )
                     .key(("vod-direct", source.key.as_str(), group_id))
                 });
-                let subdivisions = direct.into_iter().chain(children.into_iter().map(
-                    |child| {
-                        category_chip(
-                            &short(&child.name, 12),
-                            app.vod_selected_category.as_deref() == Some(child.id.as_str()),
-                            false,
-                            Msg::SelectVodCategory(Some(child.id.clone())),
-                        )
-                        .key(("vod-child", source.key.as_str(), child.id.as_str()))
-                    },
-                ));
+                let subdivisions = direct.into_iter().chain(children.into_iter().map(|child| {
+                    compact_chip(
+                        short(&child.name, 10),
+                        app.vod_selected_category.as_deref() == Some(child.id.as_str()),
+                        false,
+                        search_hint,
+                        Msg::SelectVodCategory(Some(child.id.clone())),
+                    )
+                    .key(("vod-child", source.key.as_str(), child.id.as_str()))
+                }));
                 body = body.child(
                     row([
-                        quiet(tr(english, "细分", "Subcategories")),
+                        text(tr(english, "细分", "Sub"))
+                            .style(Type::Caption)
+                            .role(Role::OnSurfaceVariant),
                         row(subdivisions)
-                            .gap(8.0)
-                            .padding(Insets::xy(8.0, 6.0))
+                            .gap(6.0)
+                            .padding(Insets::xy(4.0, 6.0))
                             .align(Align::Center)
                             .fill_width()
                             .scroll(),
                     ])
                     .key(("vod-subcategories", source.key.as_str(), group_id))
-                    .padding(Insets::xy(SCROLL_CONTROL_PAD, 0.0))
+                    .gap(6.0)
+                    .padding(Insets::xy(SCROLL_TILE_PAD, 0.0))
                     .align(Align::Center)
                     .fill_width(),
                 );
@@ -370,9 +702,12 @@ fn discover(app: &App) -> Element<Msg> {
                 let mut actions = Vec::new();
                 if app.vod_selected_category.is_some() {
                     actions.push(
-                        primary(tr(english, "回到「全部」", "Show All"), Msg::SelectVodCategory(None))
-                            .on_secondary(Msg::Edit(Purpose::Search), search_hint)
-                            .autofocus(),
+                        primary(
+                            tr(english, "回到「全部」", "Show All"),
+                            Msg::SelectVodCategory(None),
+                        )
+                        .on_secondary(Msg::Edit(Purpose::Search), search_hint)
+                        .autofocus(),
                     );
                 } else {
                     actions.push(
@@ -401,11 +736,21 @@ fn discover(app: &App) -> Element<Msg> {
             }
         } else {
             if app.vod_loading {
-                body = body.child(quiet(if english {
-                    format!("Refreshing {}…", short(&source.name, 20))
-                } else {
-                    format!("正在同步「{}」最新片库…", short(&source.name, 18))
-                }));
+                body = body.child(
+                    row([
+                        spinner(),
+                        text(if english {
+                            format!("Refreshing {}…", short(&source.name, 20))
+                        } else {
+                            format!("正在同步「{}」最新片库…", short(&source.name, 18))
+                        })
+                        .style(Type::Caption)
+                        .role(Role::OnSurfaceVariant),
+                    ])
+                    .gap(8.0)
+                    .padding(Insets::xy(SCROLL_TILE_PAD, 0.0))
+                    .align(Align::Center),
+                );
             }
             let page_num = current_page
                 .map(|page| page.page.max(1))
@@ -418,15 +763,6 @@ fn discover(app: &App) -> Element<Msg> {
                 .iter()
                 .enumerate()
                 .map(|(index, card)| {
-                    let mut card_tile =
-                        tile(short(&card.film.name, 18), accent_color(&card.film.name))
-                            .key(("vod-card", source.key.as_str(), cat_key, page_num, index))
-                            .height(Size::Fixed(if has_subcategories { 268.0 } else { 295.0 }))
-                            .on_press_hint(
-                                Msg::OpenVodCard(index),
-                                tr(english, "选集播放", "Episodes"),
-                            )
-                            .on_secondary(Msg::Edit(Purpose::Search), search_hint);
                     let mut detail_parts = Vec::new();
                     if let Some(kind) = card.type_name.as_deref().filter(|text| !text.is_empty()) {
                         detail_parts.push(kind);
@@ -434,26 +770,45 @@ fn discover(app: &App) -> Element<Msg> {
                     if let Some(year) = card.film.year.as_deref().filter(|text| !text.is_empty()) {
                         detail_parts.push(year);
                     }
-                    if !detail_parts.is_empty() {
-                        card_tile = card_tile.detail(short(&detail_parts.join(" · "), 16));
+                    let subtitle = if detail_parts.is_empty() {
+                        String::new()
+                    } else {
+                        short(&detail_parts.join(" · "), 16)
+                    };
+                    let badge = card
+                        .film
+                        .remarks
+                        .as_deref()
+                        .filter(|text| !text.is_empty())
+                        .map(|text| short(text, 10));
+                    let cached = card
+                        .film
+                        .poster
+                        .as_deref()
+                        .and_then(|url| app.posters.entry(url));
+                    let mut card_el = poster_card(
+                        short(&card.film.name, 18),
+                        subtitle,
+                        badge,
+                        accent_color(&card.film.name),
+                        cached,
+                        POSTER_ART_HEIGHT,
+                        POSTER_CARD_HEIGHT,
+                        false,
+                    )
+                    .key(("vod-card", source.key.as_str(), cat_key, page_num, index))
+                    .on_press_hint(
+                        Msg::OpenVodCard(index),
+                        tr(english, "选集播放", "Episodes"),
+                    )
+                    .on_secondary(Msg::Edit(Purpose::Search), search_hint);
+                    if index == 0 && !(app.category_focus.is_some() && has_subcategories) {
+                        card_el = card_el.autofocus();
                     }
-                    if let Some(remarks) =
-                        card.film.remarks.as_deref().filter(|text| !text.is_empty())
-                    {
-                        card_tile = card_tile.badge(short(remarks, 10));
-                    }
-                    if let Some(url) = card.film.poster.as_deref() {
-                        if let Some(path) = app.posters.path(url) {
-                            card_tile = card_tile.image(ImageSource::File(path.to_path_buf()));
-                        }
-                    }
-                    if index == 0 {
-                        card_tile = card_tile.autofocus();
-                    }
-                    card_tile
+                    card_el
                 })
                 .collect();
-            let mut scroll_children = vec![grid(4, tiles).gap(12.0).fill_width()];
+            let mut scroll_children = vec![grid(4, tiles).gap(14.0).fill_width()];
             if page_num > 1 || page_num < page_count {
                 scroll_children.push(
                     row([
@@ -540,38 +895,50 @@ fn discover(app: &App) -> Element<Msg> {
             }
         } else {
             if app.discover_loading {
-                body = body.child(quiet(tr(
-                    english,
-                    "正在同步最新片单…",
-                    "Refreshing poster feed…",
-                )));
+                body = body.child(
+                    row([
+                        spinner(),
+                        text(tr(english, "正在同步最新片单…", "Refreshing poster feed…"))
+                            .style(Type::Caption)
+                            .role(Role::OnSurfaceVariant),
+                    ])
+                    .gap(8.0)
+                    .padding(Insets::xy(SCROLL_TILE_PAD, 0.0))
+                    .align(Align::Center),
+                );
             }
             let tiles: Vec<Element<Msg>> = posters
                 .iter()
                 .enumerate()
                 .map(|(index, item)| {
-                    let mut card_tile = tile(short(&item.title, 18), accent_color(&item.title))
-                        .key(("discover", app.category as u8, index))
-                        .height(Size::Fixed(295.0))
-                        .on_press_hint(Msg::OpenPoster(index), tr(english, "查看详情", "Details"))
-                        .on_secondary(Msg::Edit(Purpose::Search), search_hint);
-                    if !item.subtitle.is_empty() {
-                        card_tile = card_tile.detail(short(&item.subtitle, 16));
-                    }
-                    if let Some(rating) = item.rating.as_deref() {
-                        card_tile = card_tile.badge(format!("★ {rating}"));
-                    }
-                    if let Some(path) = app.posters.path(&item.cover) {
-                        card_tile = card_tile.image(ImageSource::File(path.to_path_buf()));
-                    }
+                    let subtitle = if item.subtitle.is_empty() {
+                        String::new()
+                    } else {
+                        short(&item.subtitle, 16)
+                    };
+                    let badge = item.rating.as_deref().map(|rating| format!("★ {rating}"));
+                    let cached = app.posters.entry(&item.cover);
+                    let mut card_el = poster_card(
+                        short(&item.title, 18),
+                        subtitle,
+                        badge,
+                        accent_color(&item.title),
+                        cached,
+                        POSTER_ART_HEIGHT,
+                        POSTER_CARD_HEIGHT,
+                        false,
+                    )
+                    .key(("discover", app.category as u8, index))
+                    .on_press_hint(Msg::OpenPoster(index), tr(english, "查看详情", "Details"))
+                    .on_secondary(Msg::Edit(Purpose::Search), search_hint);
                     if index == 0 {
-                        card_tile = card_tile.autofocus();
+                        card_el = card_el.autofocus();
                     }
-                    card_tile
+                    card_el
                 })
                 .collect();
             body = body.child(
-                column([grid(4, tiles).gap(12.0).fill_width()])
+                column([grid(4, tiles).gap(14.0).fill_width()])
                     .pad(SCROLL_TILE_PAD)
                     .fill()
                     .scroll(),
@@ -588,17 +955,14 @@ fn poster_detail(app: &App) -> Element<Msg> {
     let Some(poster) = app.selected_poster.as_ref() else {
         return quiet(tr(english, "未选择影片。", "No title selected."));
     };
-    let cover_el: Element<Msg> = if let Some(path) = app.posters.path(&poster.cover) {
-        image(ImageSource::File(path.to_path_buf()))
-            .aspect(0.71)
-            .fit(Fit::Cover)
-            .radius(16.0)
-            .width(Size::Fixed(245.0))
-    } else {
-        tile(short(&poster.title, 14), accent_color(&poster.title))
-            .width(Size::Fixed(245.0))
-            .height(Size::Fixed(345.0))
-    };
+    let cover_el = smart_poster_box(
+        app.posters.entry(&poster.cover),
+        &poster.title,
+        accent_color(&poster.title),
+        204.0,
+        296.0,
+        14.0,
+    );
 
     let mut meta_parts = Vec::new();
     if let Some(rating) = poster.rating.as_deref() {
@@ -685,7 +1049,8 @@ fn poster_detail(app: &App) -> Element<Msg> {
     }
 
     row([cover_el, info.pad(SCROLL_CONTROL_PAD).fill().scroll()])
-        .gap(10.0)
+        .gap(16.0)
+        .pad(8.0)
         .align(Align::Start)
         .fill()
 }
@@ -699,7 +1064,7 @@ fn cloud_tab(app: &App, provider: Provider) -> Element<Msg> {
     let pane = app.cloud_pane(provider);
     let header_title = short(
         &format!("{}  ·  {}", account.username, pane.breadcrumb(english)),
-        36,
+        40,
     );
     let quality_badge = match (app.library.quality, english) {
         (cloud::Quality::Smooth480, false) => "480p 流畅",
@@ -709,18 +1074,13 @@ fn cloud_tab(app: &App, provider: Provider) -> Element<Msg> {
         (cloud::Quality::Original, false) => "原画直连",
         (cloud::Quality::Original, true) => "Original",
     };
-    let header = row([
-        text(header_title).style(Type::BodyStrong).fill_width(),
-        quiet(quality_badge),
-    ])
-    .gap(12.0)
-    .align(Align::Center)
-    .fill_width();
 
     let mut actions = Vec::new();
     if pane.can_go_up() {
         actions.push(
-            button(tr(english, "返回上级", "Up"))
+            button(tr(english, "上级", "Up"))
+                .height(Size::Fixed(38.0))
+                .icon(Icon::ChevronLeft)
                 .button_style(ButtonStyle::Tonal)
                 .on_press(Msg::CloudUp(provider))
                 .on_secondary(Msg::CloudEditSearch(provider), search_hint),
@@ -728,39 +1088,59 @@ fn cloud_tab(app: &App, provider: Provider) -> Element<Msg> {
     }
     actions.push(
         button(search_hint)
+            .height(Size::Fixed(38.0))
             .button_style(ButtonStyle::Tonal)
             .on_press(Msg::CloudEditSearch(provider))
             .on_secondary(Msg::CloudEditSearch(provider), search_hint),
     );
     actions.push(
         button(tr(english, "刷新", "Refresh"))
+            .height(Size::Fixed(38.0))
             .button_style(ButtonStyle::Tonal)
             .on_press(Msg::CloudRefresh(provider))
             .on_secondary(Msg::CloudEditSearch(provider), search_hint),
     );
     actions.push(
         button(if app.library.cloud_grid {
-            tr(english, "视图: 封面", "View: Grid")
+            tr(english, "封面", "Grid")
         } else {
-            tr(english, "视图: 列表", "View: List")
+            tr(english, "列表", "List")
         })
+        .height(Size::Fixed(38.0))
         .button_style(ButtonStyle::Tonal)
         .on_press(Msg::ToggleCloudGrid)
         .on_secondary(Msg::CloudEditSearch(provider), search_hint),
     );
     actions.push(
         button(if app.library.cloud_video_only {
-            tr(english, "筛选: 仅视频", "Filter: Video")
+            tr(english, "仅视频", "Video")
         } else {
-            tr(english, "筛选: 全部", "Filter: All")
+            tr(english, "全部", "All")
         })
+        .height(Size::Fixed(38.0))
         .button_style(ButtonStyle::Tonal)
         .on_press(Msg::ToggleCloudVideoOnly)
         .on_secondary(Msg::CloudEditSearch(provider), search_hint),
     );
-    let toolbar = row(actions).gap(8.0).align(Align::Center).fill_width();
+    let header_bar = row([
+        text(header_title)
+            .style(Type::Caption)
+            .role(Role::OnSurfaceVariant)
+            .fill_width(),
+        text(quality_badge).style(Type::Caption).role(Role::Primary),
+    ])
+    .gap(8.0)
+    .padding(Insets::xy(SCROLL_TILE_PAD, 0.0))
+    .align(Align::Center)
+    .fill_width();
 
-    let mut body = column([header, toolbar]).gap(10.0).fill();
+    let toolbar = row(actions)
+        .gap(8.0)
+        .padding(Insets::xy(SCROLL_TILE_PAD, 2.0))
+        .align(Align::Center)
+        .fill_width();
+
+    let mut body = column([header_bar, toolbar]).gap(6.0).fill();
 
     if let Some(name) = pane.resolving.as_deref() {
         body = body.child(
@@ -866,18 +1246,12 @@ fn cloud_tab(app: &App, provider: Provider) -> Element<Msg> {
                     } else {
                         rgb(0x3a4350)
                     };
-                    let mut item_tile = tile(short(&item.name, 22), fallback_color)
-                        .key(("cloud", provider as u8, index))
-                        .height(Size::Fixed(205.0));
-                    if item.is_dir {
-                        item_tile = item_tile
-                            .badge(tr(english, "目录", "Folder"))
-                            .detail(tr(english, "打开目录", "Open folder"))
-                            .on_press_hint(
-                                Msg::CloudOpen(provider, index),
-                                tr(english, "打开", "Open"),
-                            )
-                            .on_secondary(Msg::CloudEditSearch(provider), search_hint);
+                    let (badge, detail, cached) = if item.is_dir {
+                        (
+                            Some(tr(english, "目录", "Folder").to_owned()),
+                            tr(english, "打开目录", "Open folder").to_owned(),
+                            None,
+                        )
                     } else if item.is_video {
                         let badge = item
                             .duration_sec
@@ -889,24 +1263,47 @@ fn cloud_tab(app: &App, provider: Provider) -> Element<Msg> {
                             cloud::format_size(item.size),
                             tr(english, "视频", "Video")
                         );
+                        let cached = item
+                            .thumb
+                            .as_deref()
+                            .and_then(|thumb| app.posters.entry(thumb));
+                        (Some(badge), detail, cached)
+                    } else {
+                        (
+                            Some(tr(english, "文件", "File").to_owned()),
+                            cloud::format_size(item.size),
+                            None,
+                        )
+                    };
+
+                    let mut item_tile = poster_card(
+                        short(&item.name, 22),
+                        detail,
+                        badge,
+                        fallback_color,
+                        cached,
+                        CLOUD_ART_HEIGHT,
+                        CLOUD_CARD_HEIGHT,
+                        item.is_dir,
+                    )
+                    .key(("cloud", provider as u8, index));
+
+                    if item.is_dir {
                         item_tile = item_tile
-                            .badge(badge)
-                            .detail(detail)
+                            .on_press_hint(
+                                Msg::CloudOpen(provider, index),
+                                tr(english, "打开", "Open"),
+                            )
+                            .on_secondary(Msg::CloudEditSearch(provider), search_hint);
+                    } else if item.is_video {
+                        item_tile = item_tile
                             .on_press_hint(
                                 Msg::CloudOpen(provider, index),
                                 tr(english, "播放", "Play"),
                             )
                             .on_secondary(Msg::CloudEditSearch(provider), search_hint);
-                        if let Some(thumb) = item.thumb.as_deref() {
-                            if let Some(path) = app.posters.path(thumb) {
-                                item_tile = item_tile.image(ImageSource::File(path.to_path_buf()));
-                            }
-                        }
                     } else {
-                        item_tile = item_tile
-                            .badge(tr(english, "文件", "File"))
-                            .detail(cloud::format_size(item.size))
-                            .disabled(true);
+                        item_tile = item_tile.disabled(true);
                     }
                     if index == 0 {
                         item_tile = item_tile.autofocus();
@@ -914,7 +1311,7 @@ fn cloud_tab(app: &App, provider: Provider) -> Element<Msg> {
                     item_tile
                 })
                 .collect();
-            column([grid(3, tiles).gap(12.0).fill_width()])
+            column([grid(3, tiles).gap(14.0).fill_width()])
                 .gap(10.0)
                 .pad(SCROLL_TILE_PAD)
                 .fill()
@@ -943,15 +1340,17 @@ fn cloud_tab(app: &App, provider: Provider) -> Element<Msg> {
                         .key(("cloud-row", provider as u8, index))
                         .detail(detail);
                     if item.is_dir || item.is_video {
-                        row_el = row_el.chevron().on_press_hint(
-                            Msg::CloudOpen(provider, index),
-                            if item.is_dir {
-                                tr(english, "打开", "Open")
-                            } else {
-                                tr(english, "播放", "Play")
-                            },
-                        )
-                        .on_secondary(Msg::CloudEditSearch(provider), search_hint);
+                        row_el = row_el
+                            .chevron()
+                            .on_press_hint(
+                                Msg::CloudOpen(provider, index),
+                                if item.is_dir {
+                                    tr(english, "打开", "Open")
+                                } else {
+                                    tr(english, "播放", "Play")
+                                },
+                            )
+                            .on_secondary(Msg::CloudEditSearch(provider), search_hint);
                     } else {
                         row_el = row_el.disabled(true);
                     }
@@ -1047,33 +1446,50 @@ fn cloud_onboarding(provider: Provider, english: bool) -> Element<Msg> {
         .scroll()
 }
 
+fn qr_card(path: Option<&std::path::PathBuf>, empty_label: Element<Msg>) -> Element<Msg> {
+    let inner = if let Some(path) = path {
+        image(ImageSource::File(path.clone()))
+            .aspect(1.0)
+            .fit(Fit::Contain)
+            .radius(0.0)
+            .width(Size::Fixed(220.0))
+    } else {
+        empty_label
+    };
+    custom(move |painter, rect, _| {
+        painter.shadow(rect.x, rect.y, rect.w, rect.h, 16.0, 10.0, 0.5);
+        painter.rect(rect.x, rect.y, rect.w, rect.h, 16.0, rgb(0xFFFFFF));
+    })
+    .width(Size::Fixed(248.0))
+    .height(Size::Fixed(248.0))
+    .pipe(|bg| stack([bg, column([inner]).center().fill()]).width(Size::Fixed(248.0)).height(Size::Fixed(248.0)))
+}
+
+trait PipeExt: Sized {
+    fn pipe<R>(self, f: impl FnOnce(Self) -> R) -> R {
+        f(self)
+    }
+}
+impl<T> PipeExt for T {}
+
 fn qr_login(app: &App) -> Element<Msg> {
     let english = app.english;
     let Some(state) = app.qr_state.as_ref() else {
         return quiet(tr(english, "未启动扫码登录。", "QR sign-in inactive."));
     };
-    let qr_box: Element<Msg> = if let Some(path) = state.png_path.as_ref() {
-        card(
-            image(ImageSource::File(path.clone()))
-                .aspect(1.0)
-                .fit(Fit::Contain)
-                .radius(8.0)
-                .width(Size::Fixed(245.0)),
-        )
-        .pad(12.0)
-    } else {
-        card(
-            column([
-                spinner(),
-                quiet(tr(english, "正在获取二维码…", "Fetching QR code…")),
-            ])
-            .gap(12.0)
-            .center()
-            .width(Size::Fixed(245.0))
-            .height(Size::Fixed(245.0)),
-        )
-        .pad(12.0)
-    };
+    let qr_box = qr_card(
+        state.png_path.as_ref(),
+        column([
+            spinner(),
+            text(tr(english, "正在获取二维码…", "Fetching QR code…"))
+                .style(Type::Caption)
+                .role(Role::OnPrimary),
+        ])
+        .gap(12.0)
+        .center()
+        .width(Size::Fixed(220.0))
+        .height(Size::Fixed(220.0)),
+    );
 
     let status_el = match state.phase {
         QrPhase::Starting => quiet(tr(english, "正在连接登录服务器…", "Contacting login service…")),
@@ -1164,7 +1580,8 @@ fn qr_login(app: &App) -> Element<Msg> {
     .fill();
 
     row([qr_box, info.pad(SCROLL_CONTROL_PAD).scroll()])
-        .gap(8.0)
+        .gap(14.0)
+        .pad(8.0)
         .align(Align::Start)
         .fill()
 }
@@ -1184,24 +1601,13 @@ fn companion(app: &App) -> Element<Msg> {
         ])
         .gap(12.0);
     };
-    let qr_box: Element<Msg> = if let Some(path) = state.png_path.as_ref() {
-        card(
-            image(ImageSource::File(path.clone()))
-                .aspect(1.0)
-                .fit(Fit::Contain)
-                .radius(8.0)
-                .width(Size::Fixed(245.0)),
-        )
-        .pad(12.0)
-    } else {
-        card(
-            column([quiet("QR unavailable")])
-                .center()
-                .width(Size::Fixed(245.0))
-                .height(Size::Fixed(245.0)),
-        )
-        .pad(12.0)
-    };
+    let qr_box = qr_card(
+        state.png_path.as_ref(),
+        column([text("QR unavailable").role(Role::OnPrimary)])
+            .center()
+            .width(Size::Fixed(220.0))
+            .height(Size::Fixed(220.0)),
+    );
 
     let baidu_status = app
         .cloud_accounts
@@ -1260,12 +1666,11 @@ fn companion(app: &App) -> Element<Msg> {
                 app.library.custom_sources.len()
             )
         }))
-        .child(
-            primary(tr(english, "完成并返回", "Done"), Msg::Back).autofocus(),
-        );
+        .child(primary(tr(english, "完成并返回", "Done"), Msg::Back).autofocus());
 
     row([qr_box, info.pad(SCROLL_CONTROL_PAD).scroll()])
-        .gap(8.0)
+        .gap(14.0)
+        .pad(8.0)
         .align(Align::Start)
         .fill()
 }
@@ -1302,14 +1707,21 @@ fn recent_tab(app: &App) -> Element<Msg> {
             } else {
                 format!("{tag} · {}", item.folder_name)
             };
+            let ratio = (item.duration_ms > 0)
+                .then(|| (item.position_ms as f32 / item.duration_ms as f32).clamp(0.03, 1.0));
             let row_el = list_row(short(&item.item.name, 42))
                 .key(("recent-cloud", index))
                 .detail(detail)
                 .chevron()
                 .on_press_hint(Msg::ContinueCloud(index), tr(english, "继续播放", "Resume"));
-            content = content.child(if !focused {
+            let row_el = if !focused {
                 focused = true;
                 row_el.autofocus()
+            } else {
+                row_el
+            };
+            content = content.child(if let Some(ratio) = ratio {
+                column([row_el, progress(ratio).fill_width()]).gap(4.0).fill_width()
             } else {
                 row_el
             });
@@ -1331,17 +1743,50 @@ fn recent_tab(app: &App) -> Element<Msg> {
             } else {
                 ep
             };
+            let ratio = (item.duration_ms > 0)
+                .then(|| (item.position_ms as f32 / item.duration_ms as f32).clamp(0.03, 1.0));
             let row_el = list_row(item.film.name.clone())
                 .key(("recent-film", index))
                 .detail(detail)
                 .chevron()
                 .on_press_hint(Msg::ContinueFilm(index), tr(english, "继续观看", "Continue"));
-            content = content.child(if !focused {
+            let row_el = if !focused {
                 focused = true;
                 row_el.autofocus()
             } else {
                 row_el
-            });
+            };
+            let thumb = item
+                .film
+                .poster
+                .as_deref()
+                .and_then(|url| app.posters.entry(url))
+                .map(|cached| {
+                    smart_poster_box(
+                        Some(cached),
+                        &item.film.name,
+                        accent_color(&item.film.name),
+                        44.0,
+                        62.0,
+                        8.0,
+                    )
+                });
+            let main_col = if let Some(ratio) = ratio {
+                column([row_el, progress(ratio).fill_width()])
+                    .gap(5.0)
+                    .fill_width()
+            } else {
+                row_el
+            };
+            let entry = if let Some(thumb) = thumb {
+                row([thumb, main_col])
+                    .gap(10.0)
+                    .align(Align::Center)
+                    .fill_width()
+            } else {
+                main_col
+            };
+            content = content.child(entry);
         }
     }
 
@@ -1360,7 +1805,7 @@ fn recent_tab(app: &App) -> Element<Msg> {
 fn favorites_tab(app: &App) -> Element<Msg> {
     let english = app.english;
     let mut content = column([])
-        .gap(6.0)
+        .gap(8.0)
         .pad(SCROLL_CONTROL_PAD)
         .fill()
         .scroll()
@@ -1381,12 +1826,16 @@ fn favorites_tab(app: &App) -> Element<Msg> {
             );
     }
     for (index, favorite) in app.favorites.iter().enumerate() {
-        let source = short(&favorite.film.source_name, 21);
+        let source = short(&favorite.film.source_name, 20);
         let name = short(&favorite.film.name, 20);
         let (title, detail, action) = match &favorite.episode {
             Some(episode) => {
                 let label = episode_label(episode.title.as_deref(), episode.key, english);
-                (format!("{name} · {}", short(&label, 11)), source, tr(english, "播放", "Play"))
+                (
+                    format!("{name} · {}", short(&label, 11)),
+                    source,
+                    tr(english, "播放", "Play"),
+                )
             }
             None => (
                 name,
@@ -1407,8 +1856,21 @@ fn favorites_tab(app: &App) -> Element<Msg> {
             .chevron()
             .on_press_hint(Msg::OpenFavorite(index), action)
             .on_secondary(Msg::RemoveFavorite(index), tr(english, "移出收藏", "Remove"));
+        let thumb = smart_poster_box(
+            favorite
+                .film
+                .poster
+                .as_deref()
+                .and_then(|url| app.posters.entry(url)),
+            &favorite.film.name,
+            accent_color(&favorite.film.name),
+            44.0,
+            62.0,
+            8.0,
+        );
         content = content.child(
             row([
+                thumb,
                 if index == 0 { item.autofocus() } else { item },
                 button(tr(english, "移除", "Remove"))
                     .key((
@@ -1419,10 +1881,16 @@ fn favorites_tab(app: &App) -> Element<Msg> {
                         favorite.episode.as_ref(),
                     ))
                     .button_style(ButtonStyle::Outlined)
-                    .on_press_hint(Msg::RemoveFavorite(index), tr(english, "移出收藏", "Remove"))
-                    .on_secondary(Msg::RemoveFavorite(index), tr(english, "移出收藏", "Remove")),
+                    .on_press_hint(
+                        Msg::RemoveFavorite(index),
+                        tr(english, "移出收藏", "Remove"),
+                    )
+                    .on_secondary(
+                        Msg::RemoveFavorite(index),
+                        tr(english, "移出收藏", "Remove"),
+                    ),
             ])
-            .gap(SCROLL_CONTROL_PAD)
+            .gap(10.0)
             .align(Align::Center)
             .fill_width(),
         );
@@ -1620,10 +2088,7 @@ fn settings_tab(app: &App) -> Element<Msg> {
         } else {
             tr(english, "测试在线源连接", "Test Online Sources")
         };
-        content = content.child(primary(
-            test_label,
-            Msg::TestConnection,
-        ));
+        content = content.child(primary(test_label, Msg::TestConnection));
     }
     if let Some(count) = app.connected_sources {
         let feedback = if english {
@@ -1648,15 +2113,16 @@ fn results(app: &App) -> Element<Msg> {
         row([
             text(app.query.clone()).style(Type::Title).fill_width(),
             button(tr(english, "改关键词", "Edit Query"))
+                .height(Size::Fixed(38.0))
                 .button_style(ButtonStyle::Tonal)
                 .on_press(Msg::Edit(Purpose::Search))
                 .disabled(app.media_task_busy),
         ])
         .align(Align::Center)
-        .gap(14.0),
+        .gap(12.0),
         divider(),
     ])
-    .gap(10.0)
+    .gap(8.0)
     .fill();
     if app.media_task_busy {
         return content.child(
@@ -1671,26 +2137,25 @@ fn results(app: &App) -> Element<Msg> {
     if let Some(message) = notice(app) {
         content = content.child(message);
         if matches!(app.notice, Some((Notice::NoMediaSource, _))) {
-            return content
-                .child(
-                    row([
-                        primary(
-                            tr(english, "在百度网盘搜索", "Search Baidu"),
-                            Msg::SearchQueryInCloud(Provider::Baidu),
-                        )
-                        .autofocus(),
-                        button(tr(english, "在夸克网盘搜索", "Search Quark"))
-                            .button_style(ButtonStyle::Tonal)
-                            .fill_width()
-                            .on_press(Msg::SearchQueryInCloud(Provider::Quark)),
-                        button(tr(english, "手机扫码配源", "Phone Setup"))
-                            .button_style(ButtonStyle::Tonal)
-                            .fill_width()
-                            .on_press(Msg::OpenCompanion),
-                    ])
-                    .gap(10.0)
-                    .fill_width(),
-                );
+            return content.child(
+                row([
+                    primary(
+                        tr(english, "在百度网盘搜索", "Search Baidu"),
+                        Msg::SearchQueryInCloud(Provider::Baidu),
+                    )
+                    .autofocus(),
+                    button(tr(english, "在夸克网盘搜索", "Search Quark"))
+                        .button_style(ButtonStyle::Tonal)
+                        .fill_width()
+                        .on_press(Msg::SearchQueryInCloud(Provider::Quark)),
+                    button(tr(english, "手机扫码配源", "Phone Setup"))
+                        .button_style(ButtonStyle::Tonal)
+                        .fill_width()
+                        .on_press(Msg::OpenCompanion),
+                ])
+                .gap(10.0)
+                .fill_width(),
+            );
         }
         if app.retry.is_some() {
             content = content
@@ -1738,17 +2203,22 @@ fn results(app: &App) -> Element<Msg> {
         .skip(start)
         .take(RESULT_ROWS)
         .map(|(index, film)| {
-            let mut card_tile = tile(short(&film.name, 18), accent_color(&film.name))
-                .key(("result", index))
-                .detail(short(&film_subtitle(film), 18))
-                .badge(short(&film.source_name, 8))
-                .height(Size::Fixed(290.0))
-                .on_press_hint(Msg::Film(index), tr(english, "查看剧集", "Episodes"));
-            if let Some(url) = film.poster.as_deref() {
-                if let Some(path) = app.posters.path(url) {
-                    card_tile = card_tile.image(ImageSource::File(path.to_path_buf()));
-                }
-            }
+            let cached = film
+                .poster
+                .as_deref()
+                .and_then(|url| app.posters.entry(url));
+            let mut card_tile = poster_card(
+                short(&film.name, 18),
+                short(&film_subtitle(film), 18),
+                Some(short(&film.source_name, 8)),
+                accent_color(&film.name),
+                cached,
+                POSTER_ART_HEIGHT,
+                POSTER_CARD_HEIGHT,
+                false,
+            )
+            .key(("result", index))
+            .on_press_hint(Msg::Film(index), tr(english, "查看剧集", "Episodes"));
             if index == start {
                 card_tile = card_tile.autofocus();
             }
@@ -1757,7 +2227,7 @@ fn results(app: &App) -> Element<Msg> {
         .collect();
     content
         .child(
-            column([grid(4, tiles).gap(12.0).fill_width()])
+            column([grid(4, tiles).gap(14.0).fill_width()])
                 .pad(SCROLL_TILE_PAD)
                 .fill()
                 .scroll(),
@@ -1773,39 +2243,103 @@ fn results(app: &App) -> Element<Msg> {
 
 fn details(app: &App) -> Element<Msg> {
     let english = app.english;
-    let mut content = column([]).gap(12.0).fill();
+    let mut content = column([]).gap(12.0).pad(SCROLL_CONTROL_PAD).fill().scroll();
+
     if let Some(film) = app.film.as_ref() {
-        let poster = film
+        let cached = film
             .poster
             .as_deref()
-            .and_then(|url| app.posters.path(url))
-            .map(|path| {
-                image(ImageSource::File(path.to_path_buf()))
-                    .aspect(0.71)
-                    .fit(Fit::Cover)
-                    .radius(12.0)
-                    .width(Size::Fixed(110.0))
-            });
-        let mut meta = column([
-            text(film.name.clone()).style(Type::Headline),
-            quiet(film_subtitle(film)),
-        ])
-        .gap(6.0)
-        .fill_width();
-        if let Some(synopsis) = app
+            .and_then(|url| app.posters.entry(url));
+        let poster_el = smart_poster_box(
+            cached,
+            &film.name,
+            accent_color(&film.name),
+            152.0,
+            220.0,
+            12.0,
+        );
+        let subtitle = film_subtitle(film);
+        let synopsis = app
             .detail
             .as_ref()
             .and_then(|detail| detail.synopsis.as_deref())
             .filter(|text| !text.trim().is_empty())
-        {
-            meta = meta.child(wrap_note(short(synopsis, 110)));
+            .map(|text| short(text, 108));
+
+        let mut meta = column([text(short(&film.name, 28)).style(Type::Headline)]).gap(6.0);
+        if !subtitle.is_empty() {
+            meta = meta.child(text(subtitle).style(Type::Caption).role(Role::Primary));
         }
-        if let Some(poster) = poster {
-            content = content.child(row([poster, meta]).gap(16.0).align(Align::Start).fill_width());
-        } else {
-            content = content.child(meta);
+        if let Some(synopsis) = synopsis {
+            meta = meta.child(
+                text(synopsis)
+                    .style(Type::Caption)
+                    .role(Role::OnSurfaceVariant)
+                    .wrap(),
+            );
         }
+
+        if let Some(detail) = app.detail.as_ref() {
+            let saved_title = app.is_favorite(None);
+            let watched = app.last_watched_for_film(film);
+            let cta_episode = watched
+                .and_then(|(ep_idx, pos_ms)| {
+                    detail
+                        .episodes
+                        .iter()
+                        .find(|ep| ep.key == ep_idx)
+                        .map(|ep| (ep, pos_ms))
+                })
+                .or_else(|| detail.episodes.first().map(|ep| (ep, 0)));
+
+            let mut actions = Vec::new();
+            if let Some((ep, pos_ms)) = cta_episode {
+                let ep_name = short(&episode_title(ep, english), 10);
+                let cta_label = if watched.is_some() && pos_ms > 0 {
+                    if english {
+                        format!("Resume {ep_name} · {}", time(pos_ms))
+                    } else {
+                        format!("继续 {ep_name} · {}", time(pos_ms))
+                    }
+                } else if english {
+                    format!("Play {ep_name}")
+                } else {
+                    format!("立即播放 · {ep_name}")
+                };
+                actions.push(
+                    button(cta_label)
+                        .key(("hero-play", ep.key))
+                        .button_style(ButtonStyle::Filled)
+                        .fill_width()
+                        .on_press(Msg::Play(ep.key))
+                        .autofocus(),
+                );
+            }
+            let save_title = if saved_title {
+                tr(english, "已收藏", "Saved")
+            } else {
+                tr(english, "收藏整部", "Save")
+            };
+            actions.push(
+                button(save_title)
+                    .key("favorite-title")
+                    .icon(if saved_title { Icon::Check } else { Icon::Star })
+                    .button_style(ButtonStyle::Tonal)
+                    .on_press(Msg::ToggleFavorite(None)),
+            );
+            meta = meta.child(spacer().height(Size::Fixed(4.0))).child(
+                row(actions).gap(10.0).align(Align::Center).fill_width(),
+            );
+        }
+
+        content = content.child(
+            row([poster_el, meta.fill_width()])
+                .gap(16.0)
+                .align(Align::Start)
+                .fill_width(),
+        );
     }
+
     if app.media_task_busy {
         return content.child(
             row([
@@ -1825,64 +2359,69 @@ fn details(app: &App) -> Element<Msg> {
         }
         return content;
     };
-    let saved = app.is_favorite(None);
-    let save_title = if saved {
-        tr(english, "取消整部收藏", "Remove title")
+
+    let watched_key = app
+        .film
+        .as_ref()
+        .and_then(|film| app.last_watched_for_film(film))
+        .map(|(ep_idx, _)| ep_idx);
+    let ep_total = detail.episodes.len();
+    let header_left = if english {
+        format!("Episodes ({ep_total})")
     } else {
-        tr(english, "收藏整部", "Save title")
+        format!("选集（共 {ep_total} 集）")
     };
     content = content
+        .child(divider())
         .child(
-            button(save_title)
-                .key("favorite-title")
-                .icon(if saved { Icon::Check } else { Icon::Star })
-                .button_style(ButtonStyle::Tonal)
-                .on_press(Msg::ToggleFavorite(None)),
-        )
-        .child(divider());
+            row([
+                text(header_left).style(Type::BodyStrong).fill_width(),
+                text(tr(english, "X 收藏单集 · L/R 翻页", "X Save · L/R Page"))
+                    .style(Type::Caption)
+                    .role(Role::OnSurfaceVariant),
+            ])
+            .align(Align::Center)
+            .fill_width(),
+        );
+
     let start = app.episode_page * EPISODE_ROWS;
     let selected = detail
         .episodes
         .iter()
         .skip(start)
         .take(EPISODE_ROWS)
-        .enumerate()
-        .map(|(offset, episode)| {
+        .map(|episode| {
             let saved = app.is_favorite(Some(episode));
+            let is_watched = watched_key == Some(episode.key);
             let favorite_action = if saved {
                 tr(english, "取消收藏", "Remove saved")
             } else {
                 tr(english, "收藏此集", "Save episode")
             };
-            let item = button(short(&episode_title(episode, english), 14))
+            let mut btn = button(short(&episode_title(episode, english), 10))
                 .key(episode.key)
-                .button_style(ButtonStyle::Tonal)
+                .button_style(if is_watched {
+                    ButtonStyle::Outlined
+                } else {
+                    ButtonStyle::Tonal
+                })
                 .fill_width()
                 .on_press_hint(Msg::Play(episode.key), tr(english, "播放", "Play"))
                 .on_secondary(Msg::ToggleFavorite(Some(episode.key)), favorite_action);
-            row([
-                if offset == 0 { item.autofocus() } else { item },
-                button(if saved { tr(english, "已收藏", "Saved") } else { tr(english, "收藏", "Save") })
-                    .key(("save-episode", episode.key))
-                    .button_style(ButtonStyle::Outlined)
-                    .icon(if saved { Icon::Check } else { Icon::Star })
-                    .on_press_hint(Msg::ToggleFavorite(Some(episode.key)), favorite_action),
-            ])
-            .gap(8.0)
-            .align(Align::Center)
-            .fill_width()
+            if saved {
+                btn = btn.icon(Icon::Star);
+            }
+            btn
         });
     content
-        .child(grid(2, selected.collect()).fill_width().gap(10.0))
+        .child(grid(4, selected.collect()).fill_width().gap(10.0))
         .children(pagination(
             app.episode_page,
             detail.episodes.len().div_ceil(EPISODE_ROWS),
             Msg::EpisodePage,
             english,
         ))
-        .pad(SCROLL_CONTROL_PAD)
         .on_page(Msg::EpisodePage)
-        .scroll()
 }
 
 fn pagination(
@@ -1903,6 +2442,7 @@ fn pagination(
         ])
         .gap(12.0)
         .align(Align::Center)
+        .justify(Justify::Center)
         .fill_width()
     })
 }
@@ -1955,12 +2495,10 @@ fn edit(app: &App, editor: &Editor) -> Element<Msg> {
                 } else {
                     format!("{text}  ·  继续输入以匹配汉字")
                 }
+            } else if english {
+                format!("Pinyin: {text}  ·  Up to pick · L/R pages · B del")
             } else {
-                if english {
-                    format!("Pinyin: {text}  ·  Up to pick · L/R pages · B del")
-                } else {
-                    format!("拼音：{text}  ·  按 ↑ 选字 · L/R 翻页 · B 删拼音")
-                }
+                format!("拼音：{text}  ·  按 ↑ 选字 · L/R 翻页 · B 删拼音")
             }
         };
         content = content.child(quiet(help));
@@ -2060,7 +2598,7 @@ fn edit(app: &App, editor: &Editor) -> Element<Msg> {
             let input = button(label)
                 .button_style(style)
                 .width(Size::Fill(key.width()))
-                .height(Size::Fixed(60.0))
+                .height(Size::Fixed(56.0))
                 .disabled(disabled)
                 .key((index, offset))
                 .on_press(Msg::Type(KeyboardMsg::Key(key)))
@@ -2342,13 +2880,13 @@ fn player(app: &App) -> Element<Msg> {
         hint_parts.push(tr(english, "B 返回", "B Back"));
 
         let top_bg = custom(|painter, rect, _| {
-            painter.rect(
+            painter.gradient_v(
                 rect.x,
                 rect.y,
                 rect.w,
                 rect.h,
-                0.0,
-                alpha(rgb(0x06080c), 0.72),
+                rgba(0x0A090E, 224),
+                rgba(0x0A090E, 0),
             );
         })
         .fill();
@@ -2356,50 +2894,70 @@ fn player(app: &App) -> Element<Msg> {
             top_bg,
             row([
                 text(title).style(Type::Title).fill_width(),
-                quiet(active.label.clone()),
+                text(active.label.clone())
+                    .style(Type::Caption)
+                    .role(Role::Primary),
             ])
             .gap(12.0)
             .align(Align::Center)
-            .padding(Insets::xy(18.0, 12.0))
+            .padding(Insets {
+                top: 14.0,
+                right: 22.0,
+                bottom: 20.0,
+                left: 22.0,
+            })
             .fill_width(),
         ])
         .fill_width();
 
         let bottom_bg = custom(|painter, rect, _| {
-            painter.rect(
+            let split = rect.h * 0.34;
+            painter.gradient_v(
                 rect.x,
                 rect.y,
                 rect.w,
-                rect.h,
-                0.0,
-                alpha(rgb(0x06080c), 0.78),
+                split,
+                rgba(0x0A090E, 0),
+                rgba(0x0A090E, 178),
+            );
+            painter.gradient_v(
+                rect.x,
+                rect.y + split,
+                rect.w,
+                (rect.h - split).max(0.0),
+                rgba(0x0A090E, 178),
+                rgba(0x0A090E, 238),
             );
         })
         .fill();
         let bottom_bar = stack([
             bottom_bg,
             column([
-                row([quiet(state_text).fill_width(), quiet(at)])
-                    .align(Align::Center)
-                    .gap(12.0),
+                row([
+                    text(state_text).style(Type::BodyStrong).fill_width(),
+                    text(at)
+                        .style(Type::Caption)
+                        .role(Role::OnSurfaceVariant),
+                ])
+                .align(Align::Center)
+                .gap(12.0),
                 progress(ratio).fill_width(),
-                quiet(hint_parts.join("  ·  ")),
+                text(hint_parts.join("  ·  "))
+                    .style(Type::Caption)
+                    .role(Role::OnSurfaceVariant),
             ])
-            .gap(6.0)
+            .gap(8.0)
             .padding(Insets {
-                top: 10.0,
-                right: 18.0,
-                bottom: 12.0,
-                left: 18.0,
+                top: 28.0,
+                right: 22.0,
+                bottom: 14.0,
+                left: 22.0,
             })
             .fill_width(),
         ])
         .fill_width();
 
-        layers.push(
-            column([top_bar, spacer().fill(), bottom_bar])
-                .fill(),
-        );
+        layers.push(column([top_bar, spacer().fill(), bottom_bar]).fill());
     }
 
     if let Some(t) = toast_overlay(app) {
@@ -2654,14 +3212,14 @@ fn film_subtitle(film: &Film) -> String {
 
 fn provider_folder_color(provider: Provider) -> Color {
     match provider {
-        Provider::Baidu => rgb(0x1f6fd6),
-        Provider::Quark => rgb(0x5d47b8),
+        Provider::Baidu => rgb(0x2B72CC),
+        Provider::Quark => rgb(0x6D54CC),
     }
 }
 
 fn accent_color(seed: &str) -> Color {
     const PALETTE: [u32; 8] = [
-        0x22577a, 0x3b4d8a, 0x2c6e63, 0x7c4a2d, 0x6a3d6e, 0x385a7c, 0x82444d, 0x3d6647,
+        0x2D5F7E, 0x45568F, 0x2F7468, 0x8F5338, 0x734573, 0x3D6282, 0x8C4752, 0x436E4E,
     ];
     let hash = seed
         .bytes()
@@ -2722,5 +3280,25 @@ fn tr(english: bool, chinese: &'static str, translated: &'static str) -> &'stati
         translated
     } else {
         chinese
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn smart_fit_avoids_cropping_mismatched_aspect_ratios() {
+        // Portrait poster (2:3) inside portrait box fills cleanly with Cover
+        assert_eq!(smart_fit_for(Some((280, 420)), true), Fit::Cover);
+        // Square or landscape preview inside portrait box uses Contain so edges are never cropped
+        assert_eq!(smart_fit_for(Some((300, 300)), true), Fit::Cover);
+        assert_eq!(smart_fit_for(Some((360, 200)), true), Fit::Contain);
+        assert_eq!(smart_fit_for(Some((320, 260)), true), Fit::Contain);
+        // Cloud widescreen card: landscape uses Cover, portrait uses Contain
+        assert_eq!(smart_fit_for(Some((360, 202)), false), Fit::Cover);
+        assert_eq!(smart_fit_for(Some((240, 340)), false), Fit::Contain);
+        // Unknown dimensions stay safe with Contain
+        assert_eq!(smart_fit_for(None, true), Fit::Contain);
     }
 }

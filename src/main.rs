@@ -1403,6 +1403,38 @@ impl App {
         }
     }
 
+    fn enqueue_favorite_and_recent_covers(&mut self) {
+        let mut urls: Vec<String> = self
+            .favorites
+            .iter()
+            .filter_map(|fav| fav.film.poster.clone())
+            .collect();
+        for watch in &self.library.history {
+            if let Some(url) = watch.film.poster.as_ref() {
+                urls.push(url.clone());
+            }
+        }
+        for url in urls {
+            self.posters.request(CoverJob {
+                url,
+                fallback: None,
+                headers: Vec::new(),
+                portrait: true,
+            });
+        }
+    }
+
+    pub(crate) fn last_watched_for_film(&self, film: &Film) -> Option<(usize, u64)> {
+        self.library
+            .history
+            .iter()
+            .find(|watch| {
+                (watch.film.vod_id == film.vod_id && watch.film.source_key == film.source_key)
+                    || (!film.name.is_empty() && watch.film.name == film.name)
+            })
+            .map(|watch| (watch.episode, watch.position_ms))
+    }
+
     pub(crate) fn recent_films(&self) -> Vec<&Watch> {
         let key = self.active_server_key();
         self.library.recent_for(&key)
@@ -3037,6 +3069,10 @@ impl App {
 impl rayui::App for App {
     type Msg = Msg;
 
+    fn theme(&self) -> rayui::prelude::Theme {
+        ui::app_theme()
+    }
+
     fn title(&self) -> String {
         app_name(self.english).into()
     }
@@ -3122,7 +3158,8 @@ impl rayui::App for App {
                     }
                     Tab::Baidu => self.ensure_cloud_loaded(Provider::Baidu),
                     Tab::Quark => self.ensure_cloud_loaded(Provider::Quark),
-                    Tab::Favorites | Tab::Recent | Tab::Settings => {}
+                    Tab::Favorites | Tab::Recent => self.enqueue_favorite_and_recent_covers(),
+                    Tab::Settings => {}
                 }
             }
             Msg::SelectCategory(category) => self.select_hot_category(category),
@@ -4214,6 +4251,248 @@ mod tests {
         assert_eq!(
             app.active_home_source().map(|source| source.key),
             Some("vod_a".to_owned())
+        );
+    }
+
+    #[test]
+    fn vod_discover_focus_moves_to_first_poster_when_catalog_loads() {
+        use super::{ui, Film, Msg, VodCatalogPage, VodCategory};
+        use crate::api::Source;
+        use crate::catalog::VodCard;
+        use rayui::geom::{Dir, Rect};
+        use rayui::layout::{layout, LayoutCx};
+        use rayui::paint::Measure;
+        use rayui::platform::fonts::Weight;
+        use rayui::platform::input::{Action, Input, RawPad};
+        use rayui::runtime::Runtime;
+        use rayui::shell::Strings;
+
+        struct StubMeasure;
+        impl Measure for StubMeasure {
+            fn text_width(&mut self, text: &str, size: f32, _weight: Weight) -> f32 {
+                text.chars().count() as f32 * size * 0.55
+            }
+        }
+
+        let mut app = headless_test_app();
+        app.library.custom_sources = vec![Source {
+            key: "demo".into(),
+            name: "演示片库".into(),
+            url: "http://127.0.0.1:9999/vod".into(),
+            detail: None,
+            is_adult: false,
+        }];
+        app.library.home_source_key = Some("demo".into());
+        app.vod_loading = true;
+
+        let theme = ui::app_theme();
+        let screen = Rect::new(0.0, 0.0, 640.0, 480.0);
+        let mut measure = StubMeasure;
+        let mut rt = Runtime::new();
+        let make_input = |actions: Vec<Action>| Input {
+            actions,
+            pointer: Vec::new(),
+            text: Vec::new(),
+            busy: false,
+            raw: RawPad::default(),
+            hover: None,
+        };
+
+        // Frame 1: loading empty page -> focus falls onto top bar since grid is empty.
+        let tree_loading = <App as RayuiApp>::view(&app);
+        {
+            let mut cx = LayoutCx {
+                theme: &theme,
+                measure: &mut measure,
+                offset: &|_| 0.0,
+            };
+            let lay = layout(&tree_loading, screen, &mut cx);
+            rt.validate_focus(&lay, 0.0);
+        }
+
+        // Frame 2: catalog loads -> focus must jump to Poster #0 ("选集播放"), not OpenHomeSources.
+        app.vod_loading = false;
+        app.vod_categories.insert(
+            "demo".into(),
+            vec![VodCategory {
+                id: "1".into(),
+                name: "电影".into(),
+                parent_id: String::new(),
+            }],
+        );
+        app.vod_pages.insert(
+            ("demo".into(), None, 1),
+            VodCatalogPage {
+                page: 1,
+                page_count: 2,
+                total: 2,
+                categories: Vec::new(),
+                items: vec![
+                    VodCard {
+                        film: Film {
+                            source_key: "demo".into(),
+                            source_name: "演示片库".into(),
+                            vod_id: "101".into(),
+                            name: "群岛之声".into(),
+                            poster: None,
+                            year: Some("2026".into()),
+                            remarks: Some("4K".into()),
+                        },
+                        type_id: Some("1".into()),
+                        type_name: Some("电影".into()),
+                        synopsis: None,
+                        raw_play_url: None,
+                    },
+                    VodCard {
+                        film: Film {
+                            source_key: "demo".into(),
+                            source_name: "演示片库".into(),
+                            vod_id: "102".into(),
+                            name: "山路现场巡演".into(),
+                            poster: None,
+                            year: Some("2026".into()),
+                            remarks: None,
+                        },
+                        type_id: Some("3".into()),
+                        type_name: Some("综艺".into()),
+                        synopsis: None,
+                        raw_play_url: None,
+                    },
+                ],
+            },
+        );
+
+        let tree_loaded = <App as RayuiApp>::view(&app);
+        let mut cx = LayoutCx {
+            theme: &theme,
+            measure: &mut measure,
+            offset: &|_| 0.0,
+        };
+        let lay = layout(&tree_loaded, screen, &mut cx);
+        let focused_idx = rt.validate_focus(&lay, 0.1).expect("a widget should have focus");
+        let focused_rect = lay.nodes[focused_idx].rect;
+        let hints: Vec<String> = rt
+            .hints(&lay, &Strings::EN)
+            .into_iter()
+            .map(|h| h.label)
+            .collect();
+        let msgs = rt.process(&lay, &make_input(vec![Action::Activate]), &theme, 0.1);
+        assert!(
+            matches!(msgs.as_slice(), [Msg::OpenVodCard(0)]),
+            "expected Activate on initial loaded frame to emit Msg::OpenVodCard(0) (focused rect={focused_rect:?}, hints={hints:?})"
+        );
+
+        // Also check Right -> Left stays on Poster #0.
+        rt.process(&lay, &make_input(vec![Action::Move(Dir::Right)]), &theme, 0.2);
+        rt.process(&lay, &make_input(vec![Action::Move(Dir::Left)]), &theme, 0.3);
+        // Pressing Left on Column 0 (Poster #0) must stay on Poster #0 instead of
+        // jumping diagonally up-left onto the source switch button; Up moves up.
+        rt.process(&lay, &make_input(vec![Action::Move(Dir::Left)]), &theme, 0.45);
+        let msgs_after_left = rt.process(&lay, &make_input(vec![Action::Activate]), &theme, 0.5);
+        assert!(
+            matches!(msgs_after_left.as_slice(), [Msg::OpenVodCard(0)]),
+            "expected Left at column 0 to keep focus on Poster #0"
+        );
+        rt.process(&lay, &make_input(vec![Action::Move(Dir::Up)]), &theme, 0.55);
+        let msgs_after_up = rt.process(&lay, &make_input(vec![Action::Activate]), &theme, 0.6);
+        assert!(
+            !matches!(msgs_after_up.as_slice(), [Msg::OpenVodCard(0)]),
+            "expected Up from Poster #0 to move focus into top filter bar"
+        );
+    }
+
+    #[test]
+    fn cloud_tab_grid_focuses_first_item_and_left_stays_on_column_zero() {
+        use super::{ui, Msg};
+        use crate::cloud::{Account, Item, Provider};
+        use rayui::geom::{Dir, Rect};
+        use rayui::layout::{layout, LayoutCx};
+        use rayui::paint::Measure;
+        use rayui::platform::fonts::Weight;
+        use rayui::platform::input::{Action, Input, RawPad};
+        use rayui::runtime::Runtime;
+
+        struct StubMeasure;
+        impl Measure for StubMeasure {
+            fn text_width(&mut self, text: &str, size: f32, _weight: Weight) -> f32 {
+                text.chars().count() as f32 * size * 0.55
+            }
+        }
+
+        let mut app = headless_test_app();
+        app.tab = Tab::Baidu;
+        app.cloud_accounts.baidu = Some(Account {
+            cookie: "BDUSS=demo".into(),
+            username: "演示账号".into(),
+        });
+        app.library.cloud_grid = true;
+        app.cloud_panes[0].items = vec![
+            Item {
+                provider: Provider::Baidu,
+                id: "1".into(),
+                path: "/电影合集".into(),
+                name: "4K 电影合集".into(),
+                is_dir: true,
+                is_video: false,
+                size: 0,
+                duration_sec: None,
+                thumb: None,
+            },
+            Item {
+                provider: Provider::Baidu,
+                id: "2".into(),
+                path: "/纪录片.mp4".into(),
+                name: "山河岁月.mp4".into(),
+                is_dir: false,
+                is_video: true,
+                size: 1_500_000_000,
+                duration_sec: Some(3600),
+                thumb: None,
+            },
+            Item {
+                provider: Provider::Baidu,
+                id: "3".into(),
+                path: "/动画.mp4".into(),
+                name: "星海奇航.mp4".into(),
+                is_dir: false,
+                is_video: true,
+                size: 900_000_000,
+                duration_sec: Some(1800),
+                thumb: None,
+            },
+        ];
+
+        let theme = ui::app_theme();
+        let screen = Rect::new(0.0, 0.0, 640.0, 480.0);
+        let mut measure = StubMeasure;
+        let mut rt = Runtime::new();
+        let make_input = |actions: Vec<Action>| Input {
+            actions,
+            pointer: Vec::new(),
+            text: Vec::new(),
+            busy: false,
+            raw: RawPad::default(),
+            hover: None,
+        };
+
+        let tree = <App as RayuiApp>::view(&app);
+        let mut cx = LayoutCx {
+            theme: &theme,
+            measure: &mut measure,
+            offset: &|_| 0.0,
+        };
+        let lay = layout(&tree, screen, &mut cx);
+        rt.validate_focus(&lay, 0.0);
+        let msgs = rt.process(&lay, &make_input(vec![Action::Activate]), &theme, 0.1);
+        assert!(
+            matches!(msgs.as_slice(), [Msg::CloudOpen(Provider::Baidu, 0)]),
+            "expected Cloud tab grid to autofocus item 0"
+        );
+        rt.process(&lay, &make_input(vec![Action::Move(Dir::Left)]), &theme, 0.2);
+        let msgs_after_left = rt.process(&lay, &make_input(vec![Action::Activate]), &theme, 0.3);
+        assert!(
+            matches!(msgs_after_left.as_slice(), [Msg::CloudOpen(Provider::Baidu, 0)]),
+            "expected Left on column 0 in Cloud grid to remain on item 0"
         );
     }
 }

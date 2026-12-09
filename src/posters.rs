@@ -23,13 +23,20 @@ pub struct CoverJob {
     pub portrait: bool,
 }
 
+#[derive(Clone)]
+struct CachedPoster {
+    path: PathBuf,
+    width: u32,
+    height: u32,
+}
+
 pub struct Posters {
     dir: PathBuf,
-    ready: HashMap<String, PathBuf>,
+    ready: HashMap<String, CachedPoster>,
     pending: HashSet<String>,
     failed: HashSet<String>,
     sender: Option<Sender<CoverJob>>,
-    receiver: Receiver<(String, Option<PathBuf>)>,
+    receiver: Receiver<(String, Option<CachedPoster>)>,
     _workers: Vec<JoinHandle<()>>,
 }
 
@@ -38,7 +45,7 @@ impl Posters {
         let _ = fs::create_dir_all(&dir);
         prune_cache(&dir);
         let (job_tx, job_rx) = mpsc::channel::<CoverJob>();
-        let (done_tx, done_rx) = mpsc::channel::<(String, Option<PathBuf>)>();
+        let (done_tx, done_rx) = mpsc::channel::<(String, Option<CachedPoster>)>();
         let shared_rx = Arc::new(Mutex::new(job_rx));
         let mut workers = Vec::new();
         for index in 0..2 {
@@ -95,8 +102,10 @@ impl Posters {
         }
         let path = self.dir.join(cache_filename(&job.url));
         if path.is_file() {
-            self.ready.insert(job.url, path);
-            return;
+            if let Some((width, height)) = read_png_dimensions(&path) {
+                self.ready.insert(job.url, CachedPoster { path, width, height });
+                return;
+            }
         }
         if let Some(sender) = self.sender.as_ref() {
             self.pending.insert(job.url.clone());
@@ -106,10 +115,10 @@ impl Posters {
 
     pub fn poll(&mut self) -> bool {
         let mut changed = false;
-        while let Ok((url, path)) = self.receiver.try_recv() {
+        while let Ok((url, cached)) = self.receiver.try_recv() {
             self.pending.remove(&url);
-            if let Some(path) = path {
-                self.ready.insert(url, path);
+            if let Some(cached) = cached {
+                self.ready.insert(url, cached);
                 changed = true;
             } else {
                 self.failed.insert(url);
@@ -118,13 +127,37 @@ impl Posters {
         changed
     }
 
+    #[allow(dead_code)]
     pub fn path(&self, url: &str) -> Option<&Path> {
-        self.ready.get(url).map(PathBuf::as_path)
+        self.ready.get(url).map(|cached| cached.path.as_path())
+    }
+
+    pub fn entry(&self, url: &str) -> Option<(&Path, u32, u32)> {
+        self.ready
+            .get(url)
+            .map(|cached| (cached.path.as_path(), cached.width, cached.height))
     }
 
     pub fn clear_failed(&mut self) {
         self.failed.clear();
     }
+}
+
+fn read_png_dimensions(path: &Path) -> Option<(u32, u32)> {
+    let mut file = fs::File::open(path).ok()?;
+    let mut header = [0u8; 24];
+    file.read_exact(&mut header).ok()?;
+    parse_png_dimensions(&header)
+}
+
+fn parse_png_dimensions(header: &[u8]) -> Option<(u32, u32)> {
+    const PNG_SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+    if header.len() < 24 || &header[..8] != PNG_SIG || &header[12..16] != b"IHDR" {
+        return None;
+    }
+    let width = u32::from_be_bytes([header[16], header[17], header[18], header[19]]);
+    let height = u32::from_be_bytes([header[20], header[21], header[22], header[23]]);
+    (width > 0 && height > 0).then_some((width, height))
 }
 
 fn cache_filename(url: &str) -> String {
@@ -141,10 +174,16 @@ fn fetch_and_store(
     dir: &Path,
     job: &CoverJob,
     worker_id: usize,
-) -> Option<PathBuf> {
+) -> Option<CachedPoster> {
     let final_path = dir.join(cache_filename(&job.url));
     if final_path.is_file() {
-        return Some(final_path);
+        if let Some((width, height)) = read_png_dimensions(&final_path) {
+            return Some(CachedPoster {
+                path: final_path,
+                width,
+                height,
+            });
+        }
     }
     let mut candidates = Vec::new();
     push_candidates(&mut candidates, &job.url);
@@ -161,8 +200,10 @@ fn fetch_and_store(
         }
     }
     let image = decoded?;
-    let (max_w, max_h) = if job.portrait { (240, 340) } else { (320, 200) };
+    let (max_w, max_h) = if job.portrait { (280, 420) } else { (360, 225) };
     let resized = image.thumbnail(max_w, max_h);
+    let width = resized.width();
+    let height = resized.height();
     let _ = fs::create_dir_all(dir);
     let temp_path = dir.join(format!(".tmp-{worker_id}-{}", cache_filename(&job.url)));
     if resized
@@ -176,7 +217,11 @@ fn fetch_and_store(
         let _ = fs::remove_file(&temp_path);
         return None;
     }
-    Some(final_path)
+    Some(CachedPoster {
+        path: final_path,
+        width,
+        height,
+    })
 }
 
 fn push_candidates(out: &mut Vec<String>, url: &str) {
@@ -296,5 +341,30 @@ fn prune_cache(dir: &Path) {
     let remove_count = files.len().saturating_sub(KEEP_CACHE_FILES);
     for (_, path) in files.into_iter().take(remove_count) {
         let _ = fs::remove_file(path);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::{ImageBuffer, Rgba};
+
+    #[test]
+    fn reads_png_dimensions_from_ihdr_and_rejects_invalid_headers() {
+        assert_eq!(parse_png_dimensions(b"not a png file at all!!"), None);
+        assert_eq!(parse_png_dimensions(&[0u8; 10]), None);
+
+        let mut random = [0u8; 8];
+        let _ = getrandom::fill(&mut random);
+        let dir = std::env::temp_dir().join(format!(
+            "palmreel-poster-dim-{}",
+            u64::from_ne_bytes(random)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sample.png");
+        let img: ImageBuffer<Rgba<u8>, Vec<u8>> = ImageBuffer::new(280, 420);
+        img.save_with_format(&path, ImageFormat::Png).unwrap();
+        assert_eq!(read_png_dimensions(&path), Some((280, 420)));
+        let _ = fs::remove_dir_all(&dir);
     }
 }
