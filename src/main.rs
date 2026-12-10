@@ -4933,17 +4933,21 @@ mod tests {
             "expected Activate on initial loaded frame to emit Msg::OpenVodCard(0) (focused rect={focused_rect:?}, hints={hints:?})"
         );
 
-        // Also check Right -> Left stays on Poster #0.
+        // Also check Right -> Left returns to Poster #0, then Left enters the left rail.
         rt.process(&lay, &make_input(vec![Action::Move(Dir::Right)]), &theme, 0.2);
         rt.process(&lay, &make_input(vec![Action::Move(Dir::Left)]), &theme, 0.3);
-        // Pressing Left on Column 0 (Poster #0) must stay on Poster #0 instead of
-        // jumping diagonally up-left onto the source switch button; Up moves up.
+        let msgs_back = rt.process(&lay, &make_input(vec![Action::Activate]), &theme, 0.35);
+        assert!(
+            matches!(msgs_back.as_slice(), [Msg::OpenVodCard(0)]),
+            "expected Right -> Left to return to Poster #0"
+        );
         rt.process(&lay, &make_input(vec![Action::Move(Dir::Left)]), &theme, 0.45);
         let msgs_after_left = rt.process(&lay, &make_input(vec![Action::Activate]), &theme, 0.5);
         assert!(
-            matches!(msgs_after_left.as_slice(), [Msg::OpenVodCard(0)]),
-            "expected Left at column 0 to keep focus on Poster #0"
+            matches!(msgs_after_left.as_slice(), [Msg::Tab(_) | Msg::ToggleRail]),
+            "expected Left at column 0 to move focus into the left navigation rail"
         );
+        rt.process(&lay, &make_input(vec![Action::Move(Dir::Right)]), &theme, 0.52);
         rt.process(&lay, &make_input(vec![Action::Move(Dir::Up)]), &theme, 0.55);
         let msgs_after_up = rt.process(&lay, &make_input(vec![Action::Activate]), &theme, 0.6);
         assert!(
@@ -5042,8 +5046,14 @@ mod tests {
         rt.process(&lay, &make_input(vec![Action::Move(Dir::Left)]), &theme, 0.2);
         let msgs_after_left = rt.process(&lay, &make_input(vec![Action::Activate]), &theme, 0.3);
         assert!(
-            matches!(msgs_after_left.as_slice(), [Msg::CloudOpen(Provider::Baidu, 0)]),
-            "expected Left on column 0 in Cloud grid to remain on item 0"
+            matches!(msgs_after_left.as_slice(), [Msg::Tab(_) | Msg::ToggleRail]),
+            "expected Left on column 0 in Cloud grid to enter the left navigation rail"
+        );
+        rt.process(&lay, &make_input(vec![Action::Move(Dir::Right)]), &theme, 0.4);
+        let msgs_after_right = rt.process(&lay, &make_input(vec![Action::Activate]), &theme, 0.5);
+        assert!(
+            matches!(msgs_after_right.as_slice(), [Msg::CloudOpen(Provider::Baidu, 0)]),
+            "expected Right from left rail to return focus to Cloud item 0"
         );
     }
 
