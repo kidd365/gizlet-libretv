@@ -200,7 +200,6 @@ fn handle(
     let test_sources_path = format!("{base_path}/test-sources");
     let save_sources_path = format!("{base_path}/save-sources");
     let slash_path = format!("{base_path}/");
-    let diag_log = crate::store::read_text_limited(log_path, 16 * 1024).unwrap_or_default();
 
     if request.method() == &Method::Post && path == test_sources_path {
         let Some(raw) = read_request_body(&mut request) else {
@@ -295,6 +294,7 @@ fn handle(
         } else {
             "已发送到掌机！请在掌机屏幕查看验证结果。"
         };
+        let diag_log = crate::store::read_text_limited(log_path, 16 * 1024).unwrap_or_default();
         let html = render_page(
             base_path,
             &save_path,
@@ -318,6 +318,7 @@ fn handle(
         return;
     }
 
+    let diag_log = crate::store::read_text_limited(log_path, 16 * 1024).unwrap_or_default();
     let html = render_page(
         base_path,
         &save_path,

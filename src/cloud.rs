@@ -173,13 +173,16 @@ pub fn thumb_headers(provider: Provider, cookie: &str) -> Vec<(String, String)> 
 }
 
 pub fn is_video_name(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    [
+    const EXTS: [&str; 15] = [
         ".mp4", ".mkv", ".mov", ".avi", ".ts", ".m2ts", ".flv", ".webm", ".m3u8", ".rmvb",
         ".wmv", ".mpg", ".mpeg", ".m4v", ".3gp",
-    ]
-    .iter()
-    .any(|ext| lower.ends_with(ext))
+    ];
+    let bytes = name.as_bytes();
+    EXTS.iter().any(|ext| {
+        let ext_bytes = ext.as_bytes();
+        bytes.len() >= ext_bytes.len()
+            && bytes[bytes.len() - ext_bytes.len()..].eq_ignore_ascii_case(ext_bytes)
+    })
 }
 
 pub fn format_size(size: u64) -> String {
@@ -1179,18 +1182,25 @@ fn inspect_hls_manifest(base: &Url, text: &str) -> HlsManifestKind {
         if line.starts_with('#') {
             continue;
         }
-        let Some(resolved) = base
-            .join(line)
-            .ok()
-            .and_then(|u| api::http_url(u.as_str()))
-        else {
-            expect_variant_uri = false;
-            continue;
-        };
         if expect_variant_uri {
-            variants.push(resolved);
+            let resolved = base
+                .join(line)
+                .ok()
+                .and_then(|u| api::http_url(u.as_str()));
             expect_variant_uri = false;
+            if let Some(resolved) = resolved {
+                variants.push(resolved);
+            }
+        } else if !is_master && first_segment.is_some() {
+            segment_count += 1;
         } else {
+            let Some(resolved) = base
+                .join(line)
+                .ok()
+                .and_then(|u| api::http_url(u.as_str()))
+            else {
+                continue;
+            };
             if first_segment.is_none() {
                 first_segment = Some(resolved);
             }
@@ -2054,7 +2064,8 @@ fn strip_bom_and_ws(bytes: &[u8]) -> &[u8] {
 }
 
 fn trace_cloud(message: std::fmt::Arguments<'_>) {
-    if std::env::var_os("LIBRETV_TRACE").is_some() {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ENABLED.get_or_init(|| std::env::var_os("LIBRETV_TRACE").is_some()) {
         eprintln!("libretv {message}");
     }
 }
@@ -2633,11 +2644,46 @@ fn strip_jsonp(text: &str) -> &str {
 }
 
 fn unescape_basic(text: &str) -> String {
-    text.replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
+    if !text.contains('&') {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len());
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'&' {
+            let rest = &text[i..];
+            if rest.starts_with("&amp;") {
+                out.push('&');
+                i += 5;
+                continue;
+            }
+            if rest.starts_with("&lt;") {
+                out.push('<');
+                i += 4;
+                continue;
+            }
+            if rest.starts_with("&gt;") {
+                out.push('>');
+                i += 4;
+                continue;
+            }
+            if rest.starts_with("&quot;") {
+                out.push('"');
+                i += 6;
+                continue;
+            }
+            if rest.starts_with("&#39;") {
+                out.push('\'');
+                i += 5;
+                continue;
+            }
+        }
+        let ch = text[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }
 
 fn read_body(response: ureq::http::Response<ureq::Body>) -> Result<Vec<u8>, Error> {
@@ -2648,23 +2694,13 @@ fn read_body_limit(
     response: ureq::http::Response<ureq::Body>,
     limit: u64,
 ) -> Result<Vec<u8>, Error> {
-    let mut bytes = Vec::new();
-    response
-        .into_body()
-        .into_reader()
-        .take(limit + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|error| {
-            if error.kind() == std::io::ErrorKind::TimedOut {
-                Error::Timeout
-            } else {
-                Error::Network
-            }
-        })?;
-    if bytes.len() as u64 > limit {
-        return Err(Error::InvalidResponse);
-    }
-    Ok(bytes)
+    api::read_body_limited(response, limit).map_err(|error| match error {
+        api::Error::Timeout => Error::Timeout,
+        api::Error::InvalidResponse | api::Error::EmptySources | api::Error::NoEpisodes => {
+            Error::InvalidResponse
+        }
+        _ => Error::Network,
+    })
 }
 
 fn map_ureq(error: ureq::Error) -> Error {

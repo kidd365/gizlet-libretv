@@ -5,7 +5,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
@@ -250,7 +250,11 @@ impl Store {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error),
         };
-        let mut bytes = Vec::new();
+        let cap = file
+            .metadata()
+            .map(|meta| (meta.len() + 1).min(limit + 1) as usize)
+            .unwrap_or(0);
+        let mut bytes = Vec::with_capacity(cap);
         file.take(limit + 1).read_to_end(&mut bytes)?;
         if bytes.len() as u64 > limit {
             return Err(io::Error::new(
@@ -274,10 +278,15 @@ impl Store {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
-        let mut file = options.open(&temporary)?;
+        let file = options.open(&temporary)?;
         let result = (|| {
-            serde_json::to_writer(&mut file, value)?;
-            file.write_all(b"\n")?;
+            let mut writer = BufWriter::with_capacity(16 * 1024, file);
+            serde_json::to_writer(&mut writer, value)?;
+            writer.write_all(b"\n")?;
+            writer.flush()?;
+            let file = writer
+                .into_inner()
+                .map_err(|error| error.into_error())?;
             file.sync_all()?;
             drop(file);
             fs::rename(&temporary, self.directory.join(name))
@@ -349,7 +358,11 @@ fn background_library_saver() -> &'static BackgroundLibrarySaver {
 
 pub fn read_text_limited(path: &Path, limit: u64) -> io::Result<String> {
     let file = File::open(path)?;
-    let mut bytes = Vec::new();
+    let cap = file
+        .metadata()
+        .map(|meta| meta.len().min(limit) as usize)
+        .unwrap_or(0);
+    let mut bytes = Vec::with_capacity(cap);
     file.take(limit).read_to_end(&mut bytes)?;
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }

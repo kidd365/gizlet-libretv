@@ -9,6 +9,16 @@ use rayui::images::{Key as ImageKey, ALL_CORNERS, TOP_CORNERS};
 use rayui::keyboard::Key;
 use rayui::prelude::*;
 use rayui::theme::{mix as blend_color, rgba, Shape, TextStyle, TypeScale};
+use std::sync::Arc;
+
+#[derive(Clone)]
+pub(crate) struct CardUi {
+    pub(crate) title: Arc<str>,
+    pub(crate) subtitle: Arc<str>,
+    pub(crate) badge: Option<Arc<str>>,
+    pub(crate) monogram: Arc<str>,
+    pub(crate) accent: Color,
+}
 
 pub(super) const CANDIDATES: usize = 8;
 pub(super) const RESULT_ROWS: usize = 12;
@@ -97,8 +107,29 @@ pub(super) fn view(app: &App) -> Element<Msg> {
                 "设置".into(),
             ]
         };
+        let (direct_sources, vod_snap) = if app.tab == Tab::Discover {
+            let direct = app.cached_direct_home_sources();
+            let active = App::active_home_source_in(&direct, app.library.home_source_key.as_deref());
+            let snap = active.map(|source| app.vod_ui_snapshot(source));
+            (Some(direct), snap)
+        } else {
+            (None, None)
+        };
+        let home_ready = match app.tab {
+            Tab::Discover => vod_snap
+                .as_ref()
+                .map_or_else(|| !app.current_posters().is_empty(), |snap| snap.home_ready),
+            Tab::Baidu => !app.cloud_pane(Provider::Baidu).items.is_empty(),
+            Tab::Quark => !app.cloud_pane(Provider::Quark).items.is_empty(),
+            Tab::Favorites => !app.favorites.is_empty(),
+            Tab::Recent | Tab::Settings => true,
+        };
         let body = match app.tab {
-            Tab::Discover => discover(app),
+            Tab::Discover => {
+                let sources = direct_sources.as_deref().unwrap_or(&[]);
+                let active = App::active_home_source_in(sources, app.library.home_source_key.as_deref());
+                discover(app, active, vod_snap.as_ref())
+            }
             Tab::Favorites => favorites_tab(app),
             Tab::Baidu => cloud_tab(app, Provider::Baidu),
             Tab::Quark => cloud_tab(app, Provider::Quark),
@@ -114,16 +145,6 @@ pub(super) fn view(app: &App) -> Element<Msg> {
             }
             Tab::Discover => None,
             _ => Some(tr(english, "回发现", "Discover")),
-        };
-        let home_ready = match app.tab {
-            Tab::Discover => app.active_home_source().map_or_else(
-                || !app.current_posters().is_empty(),
-                |source| app.vod_home_ready(source.key),
-            ),
-            Tab::Baidu => !app.cloud_pane(Provider::Baidu).items.is_empty(),
-            Tab::Quark => !app.cloud_pane(Provider::Quark).items.is_empty(),
-            Tab::Favorites => !app.favorites.is_empty(),
-            Tab::Recent | Tab::Settings => true,
         };
         let mut home = page(app_name(english))
             .brand()
@@ -252,19 +273,22 @@ fn smart_poster_box(
 
 #[allow(clippy::too_many_arguments)]
 fn poster_card(
-    title: String,
-    subtitle: String,
-    badge: Option<String>,
-    accent: Color,
+    card: CardUi,
     cached: Option<(&std::path::Path, u32, u32)>,
     art_height: f32,
     total_height: f32,
     is_folder: bool,
 ) -> Element<Msg> {
+    let CardUi {
+        title,
+        subtitle,
+        badge,
+        monogram,
+        accent,
+    } = card;
     let src = cached.map(|(path, _, _)| ImageSource::File(path.to_path_buf()));
     let dims = cached.map(|(_, w, h)| (w, h));
     let fit = smart_fit_for(dims, art_height >= 200.0);
-    let monogram = poster_monogram(&title);
     let card_el = custom(move |painter, rect, states| {
         let c = painter.colors();
         let radius = painter.theme.shape.medium;
@@ -437,7 +461,7 @@ fn poster_card(
         .focusable()
 }
 
-fn poster_monogram(title: &str) -> String {
+pub(crate) fn poster_monogram(title: &str) -> String {
     let ch = title
         .trim()
         .chars()
@@ -447,16 +471,16 @@ fn poster_monogram(title: &str) -> String {
 }
 
 fn home_source_picker(app: &App) -> Option<Element<Msg>> {
-    let sources = app.direct_home_sources();
+    let sources = app.cached_direct_home_sources();
     if sources.is_empty() {
         return None;
     }
-    let selected = app
-        .active_home_source()
+    let active = App::active_home_source_in(&sources, app.library.home_source_key.as_deref());
+    let selected = active
         .and_then(|active| sources.iter().position(|source| source.key == active.key))
         .unwrap_or(0);
     let labels = sources.iter().map(|source| short(&source.name, 26)).collect();
-    let keys: Vec<_> = sources.into_iter().map(|source| source.key).collect();
+    let keys: Vec<_> = sources.iter().map(|source| source.key.clone()).collect();
     Some(
         picker(
             tr(app.english, "选择首页片源", "Choose a home source"),
@@ -487,22 +511,17 @@ fn compact_chip(
     }
 }
 
-fn discover(app: &App) -> Element<Msg> {
+fn discover(
+    app: &App,
+    active_source: Option<&crate::api::Source>,
+    vod_snap: Option<&crate::VodUiSnapshot>,
+) -> Element<Msg> {
     let english = app.english;
     let search_hint = tr(english, "搜片", "Search");
-    let active_source = app.active_home_source();
-    let groups = active_source
-        .as_ref()
-        .map(|source| app.vod_groups(&source.key))
-        .unwrap_or_default();
-    let group_id = active_source
-        .as_ref()
-        .and_then(|source| app.current_vod_group(&source.key));
-    let has_subcategories = active_source.as_ref().is_some_and(|source| {
-        group_id.is_some_and(|gid| !app.vod_children(&source.key, gid).is_empty())
-    });
+    let group_id = vod_snap.and_then(|snap| snap.group_id.as_deref());
+    let has_subcategories = vod_snap.is_some_and(|snap| !snap.children.is_empty());
 
-    let categories: Vec<_> = if let Some(source) = active_source.as_ref() {
+    let categories: Vec<_> = if let (Some(source), Some(snap)) = (active_source, vod_snap) {
         std::iter::once(
             compact_chip(
                 tr(english, "全部", "All").to_owned(),
@@ -515,16 +534,16 @@ fn discover(app: &App) -> Element<Msg> {
             )
             .key(("vod-cat-all", source.key.as_str())),
         )
-        .chain(groups.iter().map(|category| {
-            let selected = group_id == Some(category.id.as_str());
+        .chain(snap.groups.iter().map(|(cat_id, label)| {
+            let selected = group_id == Some(cat_id.as_str());
             compact_chip(
-                short(&category.name, 8),
+                label.clone(),
                 selected,
                 selected && app.category_focus.is_some() && has_subcategories,
                 search_hint,
-                Msg::SelectVodCategory(Some(category.id.clone())),
+                Msg::SelectVodCategory(Some(cat_id.clone())),
             )
-            .key(("vod-cat", source.key.as_str(), category.id.as_str()))
+            .key(("vod-cat", source.key.as_str(), cat_id.as_str()))
         }))
         .collect()
     } else {
@@ -558,14 +577,10 @@ fn discover(app: &App) -> Element<Msg> {
         .on_secondary(Msg::Edit(Purpose::Search), search_hint);
 
     let mut top_controls = Vec::new();
-    if let Some(source) = active_source.as_ref() {
-        let ready = !app
-            .current_vod_page()
-            .map(|page| page.items.as_slice())
-            .unwrap_or(&[])
-            .is_empty();
+    if let Some(snap) = vod_snap {
+        let ready = !snap.cards.is_empty();
         top_controls.push(
-            button(short(&source.name, 10))
+            button(snap.source_label.as_str())
                 .key(("home-source-switch", ready))
                 .height(Size::Fixed(38.0))
                 .icon(Icon::ChevronDown)
@@ -590,11 +605,10 @@ fn discover(app: &App) -> Element<Msg> {
     .gap(4.0)
     .fill();
 
-    if let Some(source) = active_source {
+    if let (Some(source), Some(snap)) = (active_source, vod_snap) {
         if let Some(group_id) = group_id {
-            let children = app.vod_children(&source.key, group_id);
-            if !children.is_empty() {
-                let direct = (!app.is_vod_category_empty(&source.key, group_id)).then(|| {
+            if !snap.children.is_empty() {
+                let direct = snap.direct_nonempty.then(|| {
                     compact_chip(
                         tr(english, "本类", "Main").to_owned(),
                         app.vod_selected_category.as_deref() == Some(group_id),
@@ -604,16 +618,19 @@ fn discover(app: &App) -> Element<Msg> {
                     )
                     .key(("vod-direct", source.key.as_str(), group_id))
                 });
-                let subdivisions = direct.into_iter().chain(children.into_iter().map(|child| {
-                    compact_chip(
-                        short(&child.name, 10),
-                        app.vod_selected_category.as_deref() == Some(child.id.as_str()),
-                        false,
-                        search_hint,
-                        Msg::SelectVodCategory(Some(child.id.clone())),
-                    )
-                    .key(("vod-child", source.key.as_str(), child.id.as_str()))
-                }));
+                let subdivisions =
+                    direct
+                        .into_iter()
+                        .chain(snap.children.iter().map(|(child_id, label)| {
+                            compact_chip(
+                                label.clone(),
+                                app.vod_selected_category.as_deref() == Some(child_id.as_str()),
+                                false,
+                                search_hint,
+                                Msg::SelectVodCategory(Some(child_id.clone())),
+                            )
+                            .key(("vod-child", source.key.as_str(), child_id.as_str()))
+                        }));
                 body = body.child(
                     row([
                         text(tr(english, "细分", "Sub"))
@@ -634,8 +651,8 @@ fn discover(app: &App) -> Element<Msg> {
                 );
             }
         }
-        let current_page = app.current_vod_page();
-        let items = current_page
+        let items = app
+            .current_vod_page_for(&source.key)
             .map(|page| page.items.as_slice())
             .unwrap_or(&[]);
         if items.is_empty() {
@@ -752,45 +769,21 @@ fn discover(app: &App) -> Element<Msg> {
                     .align(Align::Center),
                 );
             }
-            let page_num = current_page
-                .map(|page| page.page.max(1))
-                .unwrap_or(app.vod_page.max(1));
-            let page_count = current_page
-                .map(|page| page.page_count.max(page_num))
-                .unwrap_or(page_num);
+            let page_num = snap.page_num;
+            let page_count = snap.page_count;
             let cat_key = app.vod_selected_category.as_deref().unwrap_or("");
             let tiles: Vec<Element<Msg>> = items
                 .iter()
+                .zip(snap.cards.iter())
                 .enumerate()
-                .map(|(index, card)| {
-                    let mut detail_parts = Vec::new();
-                    if let Some(kind) = card.type_name.as_deref().filter(|text| !text.is_empty()) {
-                        detail_parts.push(kind);
-                    }
-                    if let Some(year) = card.film.year.as_deref().filter(|text| !text.is_empty()) {
-                        detail_parts.push(year);
-                    }
-                    let subtitle = if detail_parts.is_empty() {
-                        String::new()
-                    } else {
-                        short(&detail_parts.join(" · "), 16)
-                    };
-                    let badge = card
-                        .film
-                        .remarks
-                        .as_deref()
-                        .filter(|text| !text.is_empty())
-                        .map(|text| short(text, 10));
+                .map(|(index, (card, ui_card))| {
                     let cached = card
                         .film
                         .poster
                         .as_deref()
                         .and_then(|url| app.posters.entry(url));
                     let mut card_el = poster_card(
-                        short(&card.film.name, 18),
-                        subtitle,
-                        badge,
-                        accent_color(&card.film.name),
+                        ui_card.clone(),
                         cached,
                         POSTER_ART_HEIGHT,
                         POSTER_CARD_HEIGHT,
@@ -907,22 +900,15 @@ fn discover(app: &App) -> Element<Msg> {
                     .align(Align::Center),
                 );
             }
+            let hot_cards = app.hot_ui_cards();
             let tiles: Vec<Element<Msg>> = posters
                 .iter()
+                .zip(hot_cards.iter())
                 .enumerate()
-                .map(|(index, item)| {
-                    let subtitle = if item.subtitle.is_empty() {
-                        String::new()
-                    } else {
-                        short(&item.subtitle, 16)
-                    };
-                    let badge = item.rating.as_deref().map(|rating| format!("★ {rating}"));
+                .map(|(index, (item, ui_card))| {
                     let cached = app.posters.entry(&item.cover);
                     let mut card_el = poster_card(
-                        short(&item.title, 18),
-                        subtitle,
-                        badge,
-                        accent_color(&item.title),
+                        ui_card.clone(),
                         cached,
                         POSTER_ART_HEIGHT,
                         POSTER_CARD_HEIGHT,
@@ -1276,11 +1262,16 @@ fn cloud_tab(app: &App, provider: Provider) -> Element<Msg> {
                         )
                     };
 
+                    let card_title = short(&item.name, 22);
+                    let monogram = Arc::from(poster_monogram(&card_title));
                     let mut item_tile = poster_card(
-                        short(&item.name, 22),
-                        detail,
-                        badge,
-                        fallback_color,
+                        CardUi {
+                            title: Arc::from(card_title),
+                            subtitle: Arc::from(detail),
+                            badge: badge.map(Arc::from),
+                            monogram,
+                            accent: fallback_color,
+                        },
                         cached,
                         CLOUD_ART_HEIGHT,
                         CLOUD_CARD_HEIGHT,
@@ -2207,11 +2198,16 @@ fn results(app: &App) -> Element<Msg> {
                 .poster
                 .as_deref()
                 .and_then(|url| app.posters.entry(url));
+            let card_title = short(&film.name, 18);
+            let monogram = Arc::from(poster_monogram(&card_title));
             let mut card_tile = poster_card(
-                short(&film.name, 18),
-                short(&film_subtitle(film), 18),
-                Some(short(&film.source_name, 8)),
-                accent_color(&film.name),
+                CardUi {
+                    title: Arc::from(card_title),
+                    subtitle: Arc::from(short(&film_subtitle(film), 18)),
+                    badge: Some(Arc::from(short(&film.source_name, 8))),
+                    monogram,
+                    accent: accent_color(&film.name),
+                },
                 cached,
                 POSTER_ART_HEIGHT,
                 POSTER_CARD_HEIGHT,
@@ -2245,7 +2241,9 @@ fn details(app: &App) -> Element<Msg> {
     let english = app.english;
     let mut content = column([]).gap(12.0).pad(SCROLL_CONTROL_PAD).fill().scroll();
 
+    let mut details_snap = None;
     if let Some(film) = app.film.as_ref() {
+        let snap = app.details_ui_snapshot(film, app.detail.as_ref());
         let cached = film
             .poster
             .as_deref()
@@ -2280,8 +2278,8 @@ fn details(app: &App) -> Element<Msg> {
         }
 
         if let Some(detail) = app.detail.as_ref() {
-            let saved_title = app.is_favorite(None);
-            let watched = app.last_watched_for_film(film);
+            let saved_title = snap.saved_title;
+            let watched = snap.last_watched;
             let cta_episode = watched
                 .and_then(|(ep_idx, pos_ms)| {
                     detail
@@ -2332,6 +2330,7 @@ fn details(app: &App) -> Element<Msg> {
             );
         }
 
+        details_snap = Some(snap);
         content = content.child(
             row([poster_el, meta.fill_width()])
                 .gap(16.0)
@@ -2360,10 +2359,9 @@ fn details(app: &App) -> Element<Msg> {
         return content;
     };
 
-    let watched_key = app
-        .film
+    let watched_key = details_snap
         .as_ref()
-        .and_then(|film| app.last_watched_for_film(film))
+        .and_then(|snap| snap.last_watched)
         .map(|(ep_idx, _)| ep_idx);
     let ep_total = detail.episodes.len();
     let header_left = if english {
@@ -2391,7 +2389,9 @@ fn details(app: &App) -> Element<Msg> {
         .skip(start)
         .take(EPISODE_ROWS)
         .map(|episode| {
-            let saved = app.is_favorite(Some(episode));
+            let saved = details_snap
+                .as_ref()
+                .is_some_and(|snap| snap.saved_episodes.contains(&episode.key));
             let is_watched = watched_key == Some(episode.key);
             let favorite_action = if saved {
                 tr(english, "取消收藏", "Remove saved")
@@ -3217,7 +3217,7 @@ fn provider_folder_color(provider: Provider) -> Color {
     }
 }
 
-fn accent_color(seed: &str) -> Color {
+pub(crate) fn accent_color(seed: &str) -> Color {
     const PALETTE: [u32; 8] = [
         0x2D5F7E, 0x45568F, 0x2F7468, 0x8F5338, 0x734573, 0x3D6282, 0x8C4752, 0x436E4E,
     ];
@@ -3242,7 +3242,7 @@ fn wrap_note(value: impl Into<String>) -> Element<Msg> {
     quiet(value).wrap()
 }
 
-fn short(value: &str, limit: usize) -> String {
+pub(crate) fn short(value: &str, limit: usize) -> String {
     let mut chars = value.chars();
     let mut result: String = chars.by_ref().take(limit).collect();
     if chars.next().is_some() {

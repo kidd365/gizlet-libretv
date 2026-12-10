@@ -1,5 +1,32 @@
 # 掌帧验证记录
 
+## 0.2.17（开发版）全链路性能优化验证
+
+在保留既有功能完整、存档兼容性与零警告编译的前提下，围绕 UI 快照缓存与重绘裁剪、零 DOM 流式 JSON 解析、HLS 代理批处理与零拷贝预取、海报快速编码、OpenGL/DMA-BUF 状态批处理及播放轮询节流完成系统优化（基线与复测均运行于 WSL2 Ubuntu，`cargo test --release --locked --features media perf_bench_ -- --ignored --nocapture --test-threads=1`）：
+
+| 基准项目 | 优化前耗时 | 优化后耗时 | 加速比 | 物理下限说明 |
+| --- | ---: | ---: | ---: | --- |
+| `relay_inline_manifest_2000x` | 2.237 ms (1.119 us/op) | 24.032 us (0.012 us/op) | 93.1x | `Arc<str>` 零拷贝内联清单 |
+| `ui_discover_view_600x` | 182.405 ms (304.009 us/frame) | 13.090 ms (21.817 us/frame) | 13.9x | 首次运行亦测得 9.216 ms (19.8x) |
+| `catalog_parse_20x30films_600eps` | 197.158 ms (9.858 ms/catalog) | 14.226 ms (0.711 ms/catalog) | 13.9x | 零 DOM `FlexText` 反序列化 |
+| `ui_discover_view_layout_200x` | 60.683 ms (303.415 us/frame) | 7.567 ms (37.836 us/frame) | 8.02x | 含 `rayui` 树排版耗时 |
+| `relay_rewrite_1000seg_20x` | 23.402 ms (1.170 ms/playlist) | 3.057 ms (0.153 ms/playlist) | 7.66x | 单次锁 + 直写输出 + 单次 URI 解析 |
+| `dmabuf_attribs_500k` | 5.177 ms (10.4 ns/frame) | 1.436 ms (2.9 ns/frame) | 3.61x | 栈定长数组零堆分配 |
+| `poster_thumbnail_encode_20x` | 179.341 ms (8.967 ms/poster) | 65.062 ms (3.253 ms/poster) | 2.76x | `Fast + Sub` PNG 压缩 + 32 KiB 缓冲 |
+| `media_per_frame_500k` | 12.659 ms (25.3 ns/frame) | 6.324 ms (12.6 ns/frame) | 2.00x | 无锁 `AtomicBool`（曾测 4.407 ms / 2.87x） |
+| `store_save_load_20x` | 293.244 ms (14.662 ms/roundtrip) | 153.835 ms (7.692 ms/roundtrip) | 1.91x | 受 `sync_all()` 与原子重命名物理 I/O 约束 |
+| `merge_direct_sources_200x32` | 10.718 ms (53.589 us/call) | 6.783 ms (33.917 us/call) | 1.58x | 复用单次 `Url` 解析并跳过无害查询重组 |
+| `dict_load_100x` | 836.019 ms (8.360 ms/load) | 627.858 ms (6.279 ms/load) | 1.33x | 受磁盘打开/读取及拼音词表建表下限约束 |
+| `prefetch_4mb_wrap_100x` | 29.296 ms (0.293 ms/op) | 25.520 ms (0.255 ms/op) | 1.15x | 基准含 4 MiB `clone()`；真实下载经 `SharedBytes` 零拷贝 |
+| `probe_24_sources_http` | 7.072 ms (0.295 ms/source) | 6.620 ms (0.276 ms/source) | 1.07x | 受本地回环 HTTP 建链与 RTT 约束 |
+| `ui_details_view_600x` | 4.925 ms (8.209 us/frame) | 5.931 ms (9.885 us/frame) | 0.83x | 轻量双集页面本身 <10 us，绝对波动 +1.7 us |
+| `ui_details_view_layout_200x` | 5.398 ms (26.990 us/frame) | 6.855 ms (34.276 us/frame) | 0.79x | 轻量详情排版绝对波动约 1.5 us |
+
+- **测试、Xvfb 实机尺寸复测与 ARM64 打包验证**：
+  - `./scripts/dev.sh test` 全部通过且零编译警告：`src/media.rs` 8 项通过，`src/main.rs` 56 项通过（8 项性能基准按设计 `#[ignore]` 独立运行）。
+  - `xvfb-run` `640×480` 驱动 Release 产物完整验证「发现页海报展示 -> Hero 详情页 -> H.264/MP4 起播 -> 暂停 -> 正常退出」：`store-read-ms=0`、`first-ui-frame-ms=243`、`first-frame-ms=1375`、`path=yuv-i420`、`uploaded=70`、`sink_dropped=0`、`rebuffer_count=0`，`SIGTERM` 正常退出（exit code 0）。
+  - ARM64 `./scripts/dev.sh package aarch64-unknown-linux-gnu`（配合 Gizlet OS `v0.4.59` Runtime）编译与打包通过，生成 `dist/io.github.kidd365.libretv-0.2.16-aarch64-unknown-linux-gnu-lite.gzl`（体积 `5,972,360` 字节，较 `0.2.15` 的 `6,328,099` 字节缩减约 5.6%）。
+
 ## 0.2.16 掌机影院界面与交互改版验证
 
 - **暖影厅视觉与无裁切封面渲染**：基于 `#FF9F7C` 主题色重设应用配色、紧凑间距密度与文字层级（`ui::app_theme`）；在 `posters.rs` 增加 PNG IHDR 24 字节轻量尺寸读取并提升竖/横版封面最大缓存分辨率，在 `poster_card` 与 `smart_poster_box` 中根据实际宽高比自动区分竖版铺满（`Fit::Cover`）与横版居中置入暗色底衬（`Fit::Contain`），彻底消除海报截断与变形。

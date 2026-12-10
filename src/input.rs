@@ -2,7 +2,7 @@ use rayui::keyboard::Key;
 use rayui::platform::input::{Button, Controls};
 use rayui::prelude::{Keyboard, KeyboardEvent, KeyboardMsg, TextInput};
 use std::collections::HashMap;
-use std::io::{self, BufRead, BufReader, Read};
+use std::io::{self, Read};
 use std::path::PathBuf;
 
 #[derive(Default)]
@@ -46,30 +46,31 @@ pub struct Dictionary(HashMap<String, Vec<char>>);
 
 impl Dictionary {
     pub fn load() -> io::Result<Self> {
-        let mut candidates = Vec::new();
-        if let Some(app_dir) = std::env::var_os("GIZLET_APP_DIR") {
-            candidates.push(PathBuf::from(app_dir).join("pinyin.tsv"));
-        }
-        if let Some(exe_dir) = std::env::current_exe()
-            .ok()
-            .and_then(|path| path.parent().map(ToOwned::to_owned))
-        {
-            candidates.push(exe_dir.join("pinyin.tsv"));
-            if let Some(parent) = exe_dir.parent() {
-                candidates.push(parent.join("pinyin.tsv"));
+        let mut file = std::env::var_os("GIZLET_APP_DIR")
+            .and_then(|dir| std::fs::File::open(PathBuf::from(dir).join("pinyin.tsv")).ok());
+        if file.is_none() {
+            if let Ok(exe) = std::env::current_exe() {
+                if let Some(exe_dir) = exe.parent() {
+                    file = std::fs::File::open(exe_dir.join("pinyin.tsv")).ok().or_else(|| {
+                        exe_dir
+                            .parent()
+                            .and_then(|parent| std::fs::File::open(parent.join("pinyin.tsv")).ok())
+                    });
+                }
             }
         }
-        candidates.push(PathBuf::from("assets/pinyin.tsv"));
-        candidates.push(PathBuf::from("pinyin.tsv"));
-        let path = candidates
-            .into_iter()
-            .find(|candidate| candidate.is_file())
+        let file = file
+            .or_else(|| std::fs::File::open("assets/pinyin.tsv").ok())
+            .or_else(|| std::fs::File::open("pinyin.tsv").ok())
             .ok_or(io::ErrorKind::NotFound)?;
-        let file = std::fs::File::open(path)?;
-        let mut syllables = HashMap::new();
-        let reader = BufReader::new(file.take(320 * 1024));
-        for line in reader.lines().take(600) {
-            let line = line?;
+        let mut bytes = Vec::with_capacity(64 * 1024);
+        file.take(320 * 1024).read_to_end(&mut bytes)?;
+        let text = match std::str::from_utf8(&bytes) {
+            Ok(valid) => std::borrow::Cow::Borrowed(valid),
+            Err(_) => String::from_utf8_lossy(&bytes),
+        };
+        let mut syllables = HashMap::with_capacity(512);
+        for line in text.lines().take(600) {
             if let Some((key, characters)) = line.split_once('\t') {
                 syllables.insert(key.to_owned(), characters.chars().take(150).collect());
             }

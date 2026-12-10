@@ -5,7 +5,7 @@ use gst_video::VideoFrameExt;
 use media_abi::*;
 use std::ffi::{c_char, c_int, c_void, CStr};
 use std::ptr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -104,18 +104,30 @@ fn color_flags_from_string(colorimetry: Option<&str>, height: u32) -> u32 {
     let Some(raw) = colorimetry else {
         return if height >= 720 { COLOR_BT709 } else { 0 };
     };
-    let lower = raw.trim().to_ascii_lowercase();
-    match lower.as_str() {
-        "bt709" | "smpte240m" | "bt2020" | "bt2020-10" => return COLOR_BT709,
-        "bt601" | "bt601-5" | "bt601-6" => return 0,
-        "bt709-full" => return COLOR_BT709 | COLOR_FULL_RANGE,
-        "bt601-full" | "2:4:5:4" => return COLOR_FULL_RANGE,
-        _ => {}
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("bt709")
+        || trimmed.eq_ignore_ascii_case("smpte240m")
+        || trimmed.eq_ignore_ascii_case("bt2020")
+        || trimmed.eq_ignore_ascii_case("bt2020-10")
+    {
+        return COLOR_BT709;
+    }
+    if trimmed.eq_ignore_ascii_case("bt601")
+        || trimmed.eq_ignore_ascii_case("bt601-5")
+        || trimmed.eq_ignore_ascii_case("bt601-6")
+    {
+        return 0;
+    }
+    if trimmed.eq_ignore_ascii_case("bt709-full") {
+        return COLOR_BT709 | COLOR_FULL_RANGE;
+    }
+    if trimmed.eq_ignore_ascii_case("bt601-full") || trimmed == "2:4:5:4" {
+        return COLOR_FULL_RANGE;
     }
     // GStreamer numeric colorimetry format: range:matrix:transfer:primaries
     // range: 1=full (0-255), 2=limited (16-235)
     // matrix: 3=BT709, 4=FCC, 5=BT601, 6=BT2020
-    let mut parts = lower.split(':');
+    let mut parts = trimmed.split(':');
     if let (Some(range), Some(matrix)) = (parts.next(), parts.next()) {
         let mut flags = 0u32;
         if range == "1" {
@@ -212,6 +224,11 @@ fn env_flag_enabled(name: &str) -> bool {
         let trimmed = text.trim();
         !trimmed.is_empty() && trimmed != "0"
     })
+}
+
+fn trace_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| env_flag_enabled("LIBRETV_TRACE"))
 }
 
 fn target_hw_decoder_rank(mode: DecodeMode, name: &str, original: gst::Rank) -> gst::Rank {
@@ -563,6 +580,7 @@ struct Player {
     bus: gst::Bus,
     sink: gst_app::AppSink,
     video_frames_in: Arc<AtomicU64>,
+    used_hw_video: Arc<AtomicBool>,
     decoders: Arc<Mutex<DecoderTracker>>,
     info: Info,
     failure: Option<String>,
@@ -571,6 +589,7 @@ struct Player {
     wants_playback: bool,
     requested_state: gst::State,
     last_query: Option<Instant>,
+    last_delivered_pts: Option<u64>,
     allow_dmabuf: bool,
     dmabuf_rejected: bool,
 }
@@ -647,6 +666,8 @@ impl Player {
         }
         let decoders = Arc::new(Mutex::new(DecoderTracker::default()));
         let decoders_cb = decoders.clone();
+        let used_hw_video = Arc::new(AtomicBool::new(false));
+        let used_hw_cb = used_hw_video.clone();
         pipeline.connect("element-setup", false, move |parameters| {
             if let Ok(element) = parameters[1].get::<gst::Element>() {
                 if let Some(factory) = element.factory() {
@@ -672,12 +693,15 @@ impl Player {
                         if klass.contains("Decoder") {
                             if let Ok(mut tracker) = decoders_cb.lock() {
                                 tracker.record(factory_name.as_str(), klass);
+                                if tracker.used_hw_video {
+                                    used_hw_cb.store(true, Ordering::Release);
+                                }
                                 if klass.contains("Video") {
                                     tracker.video_output =
                                         element.static_pad("src").map(|pad| pad.downgrade());
                                 }
                             }
-                            if std::env::var_os("LIBRETV_TRACE").is_some() {
+                            if trace_enabled() {
                                 eprintln!("libretv decoder={factory_name}");
                             }
                         }
@@ -694,6 +718,7 @@ impl Player {
             bus,
             sink,
             video_frames_in,
+            used_hw_video,
             decoders,
             info: Info {
                 buffering: 100,
@@ -705,6 +730,7 @@ impl Player {
             wants_playback: true,
             requested_state: gst::State::Paused,
             last_query: None,
+            last_delivered_pts: None,
             allow_dmabuf,
             dmabuf_rejected: false,
         };
@@ -725,10 +751,8 @@ impl Player {
     fn poll(&mut self) {
         let was_buffering = self.info.buffering < 100;
         let mut clock_lost = false;
-        if let Ok(tracker) = self.decoders.lock() {
-            if tracker.used_hw_video {
-                self.info.flags |= HW_DECODER;
-            }
+        if self.used_hw_video.load(Ordering::Acquire) {
+            self.info.flags |= HW_DECODER;
         }
         for _ in 0..256 {
             let Some(message) = self.bus.pop() else { break };
@@ -815,7 +839,7 @@ impl Player {
                 _ => {}
             }
         }
-        if was_buffering != (self.info.buffering < 100) && env_flag_enabled("LIBRETV_TRACE") {
+        if was_buffering != (self.info.buffering < 100) && trace_enabled() {
             eprintln!(
                 "libretv buffering={} position_ms={}",
                 self.info.buffering, self.info.position_ms,
@@ -869,7 +893,7 @@ impl Player {
         if (width, height) != (self.info.input_width, self.info.input_height) {
             self.info.input_width = width;
             self.info.input_height = height;
-            if width != 0 && env_flag_enabled("LIBRETV_TRACE") {
+            if width != 0 && trace_enabled() {
                 eprintln!("libretv decoded-input={width}x{height}");
             }
         }
@@ -1003,19 +1027,30 @@ impl Player {
             };
             sample = newer;
         }
+        let was_pending_preroll = self.pending_preroll;
         self.pending_preroll = false;
         let caps = sample.caps()?;
         let buffer = sample.buffer()?;
+        let buffer_pts_ns = buffer.pts().map(gst::ClockTime::nseconds);
+        if !was_pending_preroll
+            && !buffer.flags().contains(gst::BufferFlags::DISCONT)
+            && buffer_pts_ns.is_some()
+            && self.last_delivered_pts == buffer_pts_ns
+        {
+            return None;
+        }
 
         if self.allow_dmabuf && !self.dmabuf_rejected && caps_has_dmabuf(caps) {
             if let Some(accepted) =
                 self.try_deliver_dmabuf(&sample, caps, buffer, deliver, context)
             {
                 if accepted {
+                    self.last_delivered_pts = buffer_pts_ns;
                     return Some(());
                 }
                 self.dmabuf_rejected = true;
-                if env_flag_enabled("LIBRETV_TRACE") {
+                self.last_delivered_pts = None;
+                if trace_enabled() {
                     eprintln!("libretv dmabuf-import-rejected -> fallback cpu-map");
                 }
             }
@@ -1113,6 +1148,7 @@ impl Player {
             sample_ref: ptr::null_mut(),
         };
         let _ = unsafe { deliver(context, &frame) };
+        self.last_delivered_pts = buffer_pts_ns;
         Some(())
     }
 
@@ -1140,6 +1176,7 @@ impl Player {
         match command {
             PAUSE | PLAY => {
                 self.wants_playback = command == PLAY;
+                self.last_delivered_pts = None;
                 self.apply_playback()
             }
             SEEK | SEEK_EXACT if self.info.flags & SEEKABLE != 0 => {
@@ -1157,6 +1194,7 @@ impl Player {
                     self.info.buffering = 100;
                     self.pending_preroll = false;
                     self.last_query = None;
+                    self.last_delivered_pts = None;
                 }
                 result.is_ok()
             }
@@ -1331,7 +1369,7 @@ mod tests {
         OPEN_SOFTWARE_DECODE, PAUSE, PLAY, VIDEO_MAX_LATENESS_NS,
     };
     use gst::prelude::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
@@ -1521,6 +1559,7 @@ mod tests {
             pipeline,
             sink: gst_app::AppSink::builder().build(),
             video_frames_in: Arc::new(AtomicU64::new(0)),
+            used_hw_video: Arc::new(AtomicBool::new(false)),
             decoders: Arc::new(Mutex::new(DecoderTracker::default())),
             info: Info {
                 buffering: 100,
@@ -1532,6 +1571,7 @@ mod tests {
             wants_playback: true,
             requested_state: gst::State::Paused,
             last_query: None,
+            last_delivered_pts: None,
             allow_dmabuf: false,
             dmabuf_rejected: false,
         };
@@ -1802,5 +1842,26 @@ mod tests {
         let video_at = video_at.lock().unwrap().expect("expected video sample");
         let skew = audio_at.max(video_at).duration_since(audio_at.min(video_at));
         assert!(skew < Duration::from_millis(40), "audio/video skew: {skew:?}");
+    }
+
+    #[test]
+    #[ignore]
+    fn perf_bench_media_per_frame() {
+        let hw_flag = AtomicBool::new(false);
+        let inputs = [Some("bt709"), Some("bt601-full"), Some("1:3:1:1"), Some("BT709"), None];
+        let t0 = Instant::now();
+        let mut acc = 0u64;
+        for i in 0..500_000usize {
+            let flags = color_flags_from_string(inputs[i % inputs.len()], 1080);
+            let hw = hw_flag.load(Ordering::Acquire) as u32;
+            acc = acc.wrapping_add(u64::from(flags | hw));
+        }
+        let elapsed = t0.elapsed();
+        std::hint::black_box(acc);
+        eprintln!(
+            "BENCH media_per_frame_500k: {:?} ({:.1} ns/frame)",
+            elapsed,
+            elapsed.as_nanos() as f64 / 500_000.0
+        );
     }
 }

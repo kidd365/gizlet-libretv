@@ -1,8 +1,11 @@
 use crate::api;
-use image::{ImageFormat, ImageReader, Limits};
+use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+use image::{ExtendedColorType, ImageEncoder, ImageReader, Limits};
+#[cfg(test)]
+use image::ImageFormat;
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::{Cursor, Read};
+use std::io::{BufWriter, Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -43,18 +46,20 @@ pub struct Posters {
 impl Posters {
     pub fn new(dir: PathBuf) -> Self {
         let _ = fs::create_dir_all(&dir);
-        prune_cache(&dir);
         let (job_tx, job_rx) = mpsc::channel::<CoverJob>();
         let (done_tx, done_rx) = mpsc::channel::<(String, Option<CachedPoster>)>();
         let shared_rx = Arc::new(Mutex::new(job_rx));
         let mut workers = Vec::new();
-        for index in 0..2 {
+        for index in 0..3 {
             let rx = shared_rx.clone();
             let tx = done_tx.clone();
             let out_dir = dir.clone();
             if let Ok(handle) = std::thread::Builder::new()
                 .name(format!("libretv-cover-{index}"))
                 .spawn(move || {
+                    if index == 0 {
+                        prune_cache(&out_dir);
+                    }
                     let http = api::agent(Duration::from_secs(7));
                     let mut saved_count = 0usize;
                     loop {
@@ -101,11 +106,9 @@ impl Posters {
             return;
         }
         let path = self.dir.join(cache_filename(&job.url));
-        if path.is_file() {
-            if let Some((width, height)) = read_png_dimensions(&path) {
-                self.ready.insert(job.url, CachedPoster { path, width, height });
-                return;
-            }
+        if let Some((width, height)) = read_png_dimensions(&path) {
+            self.ready.insert(job.url, CachedPoster { path, width, height });
+            return;
         }
         if let Some(sender) = self.sender.as_ref() {
             self.pending.insert(job.url.clone());
@@ -176,14 +179,12 @@ fn fetch_and_store(
     worker_id: usize,
 ) -> Option<CachedPoster> {
     let final_path = dir.join(cache_filename(&job.url));
-    if final_path.is_file() {
-        if let Some((width, height)) = read_png_dimensions(&final_path) {
-            return Some(CachedPoster {
-                path: final_path,
-                width,
-                height,
-            });
-        }
+    if let Some((width, height)) = read_png_dimensions(&final_path) {
+        return Some(CachedPoster {
+            path: final_path,
+            width,
+            height,
+        });
     }
     let mut candidates = Vec::new();
     push_candidates(&mut candidates, &job.url);
@@ -206,10 +207,7 @@ fn fetch_and_store(
     let height = resized.height();
     let _ = fs::create_dir_all(dir);
     let temp_path = dir.join(format!(".tmp-{worker_id}-{}", cache_filename(&job.url)));
-    if resized
-        .save_with_format(&temp_path, ImageFormat::Png)
-        .is_err()
-    {
+    if save_thumbnail_png(&temp_path, &resized).is_err() {
         let _ = fs::remove_file(&temp_path);
         return None;
     }
@@ -298,7 +296,14 @@ fn download(
     if !response.status().is_success() {
         return None;
     }
-    let mut bytes = Vec::new();
+    let content_len = response
+        .headers()
+        .get("content-length")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|text| text.trim().parse::<usize>().ok())
+        .unwrap_or(0)
+        .min(MAX_BODY as usize);
+    let mut bytes = Vec::with_capacity(content_len);
     response
         .into_body()
         .into_reader()
@@ -317,6 +322,41 @@ fn download(
     limits.max_alloc = Some(32 * 1024 * 1024);
     reader.limits(limits);
     reader.decode().ok()
+}
+
+fn save_thumbnail_png(path: &Path, image: &image::DynamicImage) -> std::io::Result<()> {
+    let file = fs::File::create(path)?;
+    let writer = BufWriter::with_capacity(32 * 1024, file);
+    let encoder = PngEncoder::new_with_quality(writer, CompressionType::Fast, FilterType::Sub);
+    match image {
+        image::DynamicImage::ImageRgb8(rgb) => encoder
+            .write_image(
+                rgb.as_raw(),
+                rgb.width(),
+                rgb.height(),
+                ExtendedColorType::Rgb8,
+            )
+            .map_err(std::io::Error::other),
+        image::DynamicImage::ImageRgba8(rgba) => encoder
+            .write_image(
+                rgba.as_raw(),
+                rgba.width(),
+                rgba.height(),
+                ExtendedColorType::Rgba8,
+            )
+            .map_err(std::io::Error::other),
+        other => {
+            let rgba = other.to_rgba8();
+            encoder
+                .write_image(
+                    rgba.as_raw(),
+                    rgba.width(),
+                    rgba.height(),
+                    ExtendedColorType::Rgba8,
+                )
+                .map_err(std::io::Error::other)
+        }
+    }
 }
 
 fn prune_cache(dir: &Path) {
@@ -366,5 +406,39 @@ mod tests {
         img.save_with_format(&path, ImageFormat::Png).unwrap();
         assert_eq!(read_png_dimensions(&path), Some((280, 420)));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore]
+    fn perf_bench_poster_thumbnail_encode() {
+        use std::time::Instant;
+        let mut img: ImageBuffer<Rgba<u8>, Vec<u8>> = ImageBuffer::new(400, 600);
+        for (x, y, px) in img.enumerate_pixels_mut() {
+            *px = Rgba([
+                ((x * 7 + y * 3) & 0xff) as u8,
+                ((x * 13 ^ y * 5) & 0xff) as u8,
+                ((x + y * 11) & 0xff) as u8,
+                255,
+            ]);
+        }
+        let dyn_img = image::DynamicImage::ImageRgba8(img);
+        let dir = std::env::temp_dir().join("palmreel-perf-posters");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("bench.png");
+        let t0 = Instant::now();
+        for _ in 0..20 {
+            let resized = dyn_img.thumbnail(280, 420);
+            save_thumbnail_png(&path, &resized).unwrap();
+            let dims = std::hint::black_box(read_png_dimensions(&path));
+            assert_eq!(dims, Some((280, 420)));
+        }
+        let elapsed = t0.elapsed();
+        let _ = fs::remove_dir_all(&dir);
+        eprintln!(
+            "BENCH poster_thumbnail_encode_20x: {:?} ({:.3} ms/poster)",
+            elapsed,
+            elapsed.as_secs_f64() * 1000.0 / 20.0
+        );
     }
 }

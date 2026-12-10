@@ -1,6 +1,6 @@
 [package]
 name = "gizlet-libretv"
-version = "0.2.16"
+version = "0.2.17"
 edition = "2021"
 rust-version = "1.88"
 publish = false
@@ -39,5 +39,8 @@ gst-app = { package = "gstreamer-app", version = "0.23", features = ["v1_22"], o
 gst-video = { package = "gstreamer-video", version = "0.23", features = ["v1_22"], optional = true }
 
 [profile.release]
+opt-level = 3
 lto = "thin"
+codegen-units = 1
+panic = "abort"
 strip = "symbols"

@@ -3,7 +3,6 @@ use crate::store::CUSTOM_SOURCE_LIMIT;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::io::Read;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -789,7 +788,7 @@ fn classify_stream_kind(episodes: &[Episode]) -> String {
     }
     if episodes
         .iter()
-        .any(|episode| episode.url.as_str().to_ascii_lowercase().contains(".m3u8"))
+        .any(|episode| contains_ascii_icase(episode.url.as_str(), b".m3u8"))
     {
         return "HLS".to_owned();
     }
@@ -800,20 +799,32 @@ fn classify_stream_kind(episodes: &[Episode]) -> String {
 }
 
 fn is_direct_video_url(url: &Url) -> bool {
-    let lower = url.as_str().to_ascii_lowercase();
-    lower.contains(".mp4")
-        || lower.contains(".mkv")
-        || lower.contains(".webm")
-        || lower.contains(".flv")
-        || lower.contains(".ts")
+    is_direct_video_str(url.as_str())
+}
+
+fn contains_ascii_icase(haystack: &str, needle_lower: &[u8]) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle_lower.len();
+    if n == 0 {
+        return true;
+    }
+    if h.len() < n {
+        return false;
+    }
+    h.windows(n)
+        .any(|win| win.eq_ignore_ascii_case(needle_lower))
+}
+
+fn is_direct_video_str(s: &str) -> bool {
+    contains_ascii_icase(s, b".mp4")
+        || contains_ascii_icase(s, b".mkv")
+        || contains_ascii_icase(s, b".webm")
+        || contains_ascii_icase(s, b".flv")
+        || contains_ascii_icase(s, b".ts")
 }
 
 fn extract_vod_id(item: &MacCmsItem) -> Option<String> {
-    match &item.vod_id {
-        serde_json::Value::Number(number) => Some(number.to_string()),
-        serde_json::Value::String(text) if !text.trim().is_empty() => Some(text.trim().to_owned()),
-        _ => None,
-    }
+    item.vod_id.as_non_empty_owned()
 }
 
 fn collect_sources_from_json(root: &serde_json::Value) -> Vec<Source> {
@@ -999,6 +1010,10 @@ fn strip_list_number_prefix(text: &str) -> Option<&str> {
 }
 
 fn normalize_source_url(candidate: &str) -> Option<String> {
+    normalize_source_url_parts(candidate).map(|(normalized, _, _)| normalized)
+}
+
+fn normalize_source_url_parts(candidate: &str) -> Option<(String, String, String)> {
     let cleaned = candidate.trim().trim_matches(|ch: char| {
         matches!(
             ch,
@@ -1008,13 +1023,21 @@ fn normalize_source_url(candidate: &str) -> Option<String> {
     if cleaned.is_empty() || cleaned.chars().any(char::is_whitespace) {
         return None;
     }
-    let lower = cleaned.to_ascii_lowercase();
-    if lower.starts_with("http://") || lower.starts_with("https://") {
-        let mut parsed = api::http_url(cleaned)?;
-        normalize_maccms_path(&mut parsed);
-        return Some(parsed.to_string());
-    }
-    normalize_bare_domain_url(cleaned)
+    let has_http = cleaned.len() >= 7
+        && (cleaned[..7].eq_ignore_ascii_case("http://")
+            || (cleaned.len() >= 8 && cleaned[..8].eq_ignore_ascii_case("https://")));
+    let mut parsed = if has_http {
+        api::http_url(cleaned)?
+    } else {
+        let bare = normalize_bare_domain_candidate(cleaned)?;
+        let with_scheme = format!("https://{bare}");
+        api::http_url(&with_scheme)?
+    };
+    normalize_maccms_path(&mut parsed);
+    let normalized = parsed.to_string();
+    let canonical = canonical_from_parsed(&parsed);
+    let host = parsed.host_str().unwrap_or("Custom Source").to_owned();
+    Some((normalized, canonical, host))
 }
 
 fn normalize_bare_domain_url(candidate: &str) -> Option<String> {
@@ -1024,6 +1047,14 @@ fn normalize_bare_domain_url(candidate: &str) -> Option<String> {
             '"' | '\'' | '`' | '(' | ')' | '[' | ']' | '<' | '>' | ',' | ';' | '，' | '；' | '。'
         )
     });
+    let bare = normalize_bare_domain_candidate(cleaned)?;
+    let with_scheme = format!("https://{bare}");
+    let mut parsed = api::http_url(&with_scheme)?;
+    normalize_maccms_path(&mut parsed);
+    Some(parsed.to_string())
+}
+
+fn normalize_bare_domain_candidate(cleaned: &str) -> Option<&str> {
     if cleaned.is_empty()
         || cleaned.contains("://")
         || cleaned.starts_with("csp_")
@@ -1053,33 +1084,70 @@ fn normalize_bare_domain_url(candidate: &str) -> Option<String> {
     if !valid_tld && !has_path_or_port {
         return None;
     }
-    let with_scheme = format!("https://{cleaned}");
-    let mut parsed = api::http_url(&with_scheme)?;
-    normalize_maccms_path(&mut parsed);
-    Some(parsed.to_string())
+    Some(cleaned)
+}
+
+fn canonical_from_parsed(parsed: &Url) -> String {
+    let scheme = parsed.scheme();
+    let host = parsed.host_str().unwrap_or_default();
+    let path = parsed.path().trim_end_matches('/');
+    let mut out = String::with_capacity(parsed.as_str().len());
+    out.push_str(scheme);
+    out.push_str("://");
+    out.push_str(host);
+    if let Some(port) = parsed.port() {
+        use std::fmt::Write;
+        let _ = write!(&mut out, ":{port}");
+    }
+    out.push_str(path);
+    if let Some(query) = parsed.query() {
+        out.push('?');
+        out.push_str(query);
+    }
+    out
+}
+
+#[inline]
+fn is_maccms_query_param(key: &str) -> bool {
+    key.eq_ignore_ascii_case("ac")
+        || key.eq_ignore_ascii_case("wd")
+        || key.eq_ignore_ascii_case("pg")
+        || key.eq_ignore_ascii_case("ids")
+        || key.eq_ignore_ascii_case("t")
 }
 
 fn normalize_maccms_path(parsed: &mut Url) {
     if (parsed.path().is_empty() || parsed.path() == "/") && parsed.query().is_none() {
         parsed.set_path("/api.php/provide/vod");
     }
-    let kept_pairs: Vec<(String, String)> = parsed
-        .query_pairs()
-        .filter(|(key, _)| {
-            !matches!(
-                key.to_ascii_lowercase().as_str(),
-                "ac" | "wd" | "pg" | "ids" | "t"
-            )
-        })
-        .map(|(key, value)| (key.into_owned(), value.into_owned()))
-        .collect();
-    if kept_pairs.is_empty() {
-        parsed.set_query(None);
-    } else {
-        let mut serializer = parsed.query_pairs_mut();
-        serializer.clear();
-        for (key, value) in kept_pairs {
-            serializer.append_pair(&key, &value);
+    if parsed.query().is_some() {
+        let mut drop_any = false;
+        let mut keep_any = false;
+        for (key, _) in parsed.query_pairs() {
+            if is_maccms_query_param(&key) {
+                drop_any = true;
+            } else {
+                keep_any = true;
+            }
+            if drop_any && keep_any {
+                break;
+            }
+        }
+        if drop_any {
+            if !keep_any {
+                parsed.set_query(None);
+            } else {
+                let kept_pairs: Vec<(String, String)> = parsed
+                    .query_pairs()
+                    .filter(|(key, _)| !is_maccms_query_param(key))
+                    .map(|(key, value)| (key.into_owned(), value.into_owned()))
+                    .collect();
+                let mut serializer = parsed.query_pairs_mut();
+                serializer.clear();
+                for (key, value) in kept_pairs {
+                    serializer.append_pair(&key, &value);
+                }
+            }
         }
     }
     parsed.set_fragment(None);
@@ -1092,29 +1160,11 @@ fn host_label(url_text: &str) -> String {
         .unwrap_or_else(|| "Custom Source".to_owned())
 }
 
-fn canonical_source_url_key(url_text: &str) -> String {
-    let Ok(parsed) = Url::parse(url_text) else {
-        return url_text.trim().to_ascii_lowercase();
-    };
-    let scheme = parsed.scheme().to_ascii_lowercase();
-    let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
-    let port = parsed
-        .port()
-        .map(|number| format!(":{number}"))
-        .unwrap_or_default();
-    let path = parsed.path().trim_end_matches('/');
-    let query = parsed
-        .query()
-        .map(|text| format!("?{text}"))
-        .unwrap_or_default();
-    format!("{scheme}://{host}{port}{path}{query}")
-}
-
-fn unique_source_key(used_keys: &mut HashSet<String>, preferred: &str, url_text: &str) -> String {
+fn unique_source_key(used_keys: &mut HashSet<String>, preferred: &str, host: &str) -> String {
     let base_raw = if preferred.trim().is_empty() {
-        host_label(url_text)
+        host
     } else {
-        preferred.trim().to_owned()
+        preferred.trim()
     };
     let mut slug = String::with_capacity(base_raw.len());
     let mut last_sep = false;
@@ -1149,24 +1199,24 @@ fn unique_source_key(used_keys: &mut HashSet<String>, preferred: &str, url_text:
 }
 
 fn finalize_sources(raw_sources: Vec<Source>) -> Vec<Source> {
-    let mut seen_urls = HashSet::new();
-    let mut used_keys = HashSet::new();
-    let mut finalized = Vec::new();
+    let mut seen_urls = HashSet::with_capacity(raw_sources.len().min(CUSTOM_SOURCE_LIMIT));
+    let mut used_keys = HashSet::with_capacity(raw_sources.len().min(CUSTOM_SOURCE_LIMIT));
+    let mut finalized = Vec::with_capacity(raw_sources.len().min(CUSTOM_SOURCE_LIMIT));
     for mut source in raw_sources {
         if source.is_adult {
             continue;
         }
-        let Some(normalized_url) = normalize_source_url(&source.url) else {
+        let Some((normalized_url, canonical, host)) = normalize_source_url_parts(&source.url)
+        else {
             continue;
         };
-        let canonical = canonical_source_url_key(&normalized_url);
         if !seen_urls.insert(canonical) {
             continue;
         }
         source.url = normalized_url;
-        source.key = unique_source_key(&mut used_keys, &source.key, &source.url);
+        source.key = unique_source_key(&mut used_keys, &source.key, &host);
         if source.name.trim().is_empty() {
-            source.name = api::display_text(&host_label(&source.url), 40);
+            source.name = api::display_text(&host, 40);
         } else {
             source.name = api::display_text(source.name.trim(), 40);
         }
@@ -1451,13 +1501,9 @@ fn fetch_source_catalog_with_timeout(
             .map(|text| strip_html(&text))
             .map(|text| api::display_text(&text, 300))
             .filter(|text| !text.trim().is_empty());
-        let raw_play_url = item.vod_play_url.and_then(|raw| {
-            if parse_vod_play_url(&raw).is_empty() {
-                None
-            } else {
-                Some(raw)
-            }
-        });
+        let raw_play_url = item
+            .vod_play_url
+            .and_then(|raw| has_playable_vod_episode(&raw).then_some(raw));
         items.push(VodCard {
             film: Film {
                 source_key: source.key.clone(),
@@ -1527,45 +1573,106 @@ fn resolve_poster_url(source_url: &str, raw: &str) -> Option<String> {
     None
 }
 
-fn json_id(value: &serde_json::Value) -> Option<String> {
-    match value {
-        serde_json::Value::Number(number) => Some(number.to_string()),
-        serde_json::Value::String(text) => {
-            let trimmed = text.trim();
-            (!trimmed.is_empty()).then(|| trimmed.to_owned())
-        }
-        _ => None,
+#[derive(Default)]
+struct FlexText(Option<String>);
+
+impl FlexText {
+    fn as_non_empty_owned(&self) -> Option<String> {
+        let text = self.0.as_deref()?.trim();
+        (!text.is_empty()).then(|| text.to_owned())
+    }
+
+    fn as_usize(&self) -> Option<usize> {
+        self.0.as_deref()?.trim().parse::<usize>().ok()
     }
 }
 
-fn json_string(value: Option<&serde_json::Value>) -> Option<String> {
-    match value? {
-        serde_json::Value::String(text) => {
-            let trimmed = text.trim();
-            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+impl<'de> serde::Deserialize<'de> for FlexText {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct FlexVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for FlexVisitor {
+            type Value = FlexText;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a string, integer, or null")
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
+                let trimmed = value.trim();
+                Ok(FlexText((!trimmed.is_empty()).then(|| trimmed.to_owned())))
+            }
+
+            fn visit_string<E>(self, value: String) -> Result<Self::Value, E> {
+                let trimmed = value.trim();
+                if trimmed.is_empty() {
+                    Ok(FlexText(None))
+                } else if trimmed.len() == value.len() {
+                    Ok(FlexText(Some(value)))
+                } else {
+                    Ok(FlexText(Some(trimmed.to_owned())))
+                }
+            }
+
+            fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E> {
+                Ok(FlexText(Some(value.to_string())))
+            }
+
+            fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E> {
+                Ok(FlexText(Some(value.to_string())))
+            }
+
+            fn visit_f64<E>(self, value: f64) -> Result<Self::Value, E> {
+                if value.is_finite() {
+                    Ok(FlexText(Some(value.to_string())))
+                } else {
+                    Ok(FlexText(None))
+                }
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(FlexText(None))
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(FlexText(None))
+            }
+
+            fn visit_some<D2>(self, deserializer: D2) -> Result<Self::Value, D2::Error>
+            where
+                D2: serde::Deserializer<'de>,
+            {
+                deserializer.deserialize_any(self)
+            }
         }
-        serde_json::Value::Number(number) => Some(number.to_string()),
-        _ => None,
+
+        deserializer.deserialize_any(FlexVisitor)
     }
 }
 
-fn json_usize(value: Option<&serde_json::Value>) -> Option<usize> {
-    match value? {
-        serde_json::Value::Number(number) => number.as_u64().and_then(|val| usize::try_from(val).ok()),
-        serde_json::Value::String(text) => text.trim().parse::<usize>().ok(),
-        _ => None,
-    }
+fn json_id(value: &FlexText) -> Option<String> {
+    value.as_non_empty_owned()
+}
+
+fn json_string(value: Option<&FlexText>) -> Option<String> {
+    value.and_then(FlexText::as_non_empty_owned)
+}
+
+fn json_usize(value: Option<&FlexText>) -> Option<usize> {
+    value.and_then(FlexText::as_usize)
 }
 
 fn is_adult_category_name(name: &str) -> bool {
     let trimmed = name.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    if lower == "av"
-        || lower.contains("av女")
-        || lower.contains("国产av")
-        || lower.contains("日本av")
-        || lower.contains("欧美av")
-        || lower.contains("中文字幕av")
+    if trimmed.eq_ignore_ascii_case("av")
+        || contains_ascii_icase(trimmed, "av女".as_bytes())
+        || contains_ascii_icase(trimmed, "国产av".as_bytes())
+        || contains_ascii_icase(trimmed, "日本av".as_bytes())
+        || contains_ascii_icase(trimmed, "欧美av".as_bytes())
+        || contains_ascii_icase(trimmed, "中文字幕av".as_bytes())
     {
         return true;
     }
@@ -1584,7 +1691,7 @@ fn is_adult_category_name(name: &str) -> bool {
         "有码",
         "主播秀",
     ];
-    BLOCKED.iter().any(|keyword| lower.contains(keyword))
+    BLOCKED.iter().any(|keyword| trimmed.contains(keyword))
 }
 
 fn parse_maccms_categories(entries: &[MacCmsClass]) -> Vec<VodCategory> {
@@ -1738,11 +1845,11 @@ pub fn detail_direct_source(film: &Film, source: &Source) -> Result<Detail, api:
 #[derive(Deserialize)]
 struct MacCmsList {
     #[serde(default)]
-    page: Option<serde_json::Value>,
+    page: Option<FlexText>,
     #[serde(default)]
-    pagecount: Option<serde_json::Value>,
+    pagecount: Option<FlexText>,
     #[serde(default)]
-    total: Option<serde_json::Value>,
+    total: Option<FlexText>,
     #[serde(default)]
     class: Vec<MacCmsClass>,
     #[serde(default)]
@@ -1751,26 +1858,28 @@ struct MacCmsList {
 
 #[derive(Deserialize)]
 struct MacCmsClass {
-    type_id: serde_json::Value,
     #[serde(default)]
-    type_pid: Option<serde_json::Value>,
+    type_id: FlexText,
+    #[serde(default)]
+    type_pid: Option<FlexText>,
     #[serde(default)]
     type_name: String,
 }
 
 #[derive(Deserialize)]
 struct MacCmsItem {
-    vod_id: serde_json::Value,
+    #[serde(default)]
+    vod_id: FlexText,
     #[serde(default)]
     vod_name: String,
     #[serde(default)]
-    type_id: Option<serde_json::Value>,
+    type_id: Option<FlexText>,
     #[serde(default)]
-    type_name: Option<serde_json::Value>,
+    type_name: Option<FlexText>,
     #[serde(default)]
     vod_pic: Option<String>,
     #[serde(default)]
-    vod_year: Option<serde_json::Value>,
+    vod_year: Option<FlexText>,
     #[serde(default)]
     vod_remarks: Option<String>,
     #[serde(default)]
@@ -1781,84 +1890,164 @@ struct MacCmsItem {
     vod_blurb: Option<String>,
 }
 
-fn parse_vod_play_url(raw: &str) -> Vec<Episode> {
-    let groups: Vec<Vec<Episode>> = raw
-        .split("$$$")
-        .map(|group| {
-            group
-                .split('#')
-                .enumerate()
-                .take(500)
-                .filter_map(|(key, entry)| {
-                    let trimmed = entry.trim();
-                    if trimmed.is_empty() {
-                        return None;
-                    }
-                    let (title, address) = match trimmed.split_once('$') {
-                        Some((title, address)) => {
-                            (Some(api::display_text(title.trim(), 55)), address.trim())
-                        }
-                        None => (None, trimmed),
-                    };
-                    let url = api::http_url(address)?;
-                    Some(Episode { key, title, url })
-                })
-                .collect()
-        })
-        .filter(|episodes: &Vec<Episode>| !episodes.is_empty())
-        .collect();
+fn looks_http_scheme(s: &str) -> bool {
+    let b = s.as_bytes();
+    (b.len() > 7 && b[..7].eq_ignore_ascii_case(b"http://"))
+        || (b.len() > 8 && b[..8].eq_ignore_ascii_case(b"https://"))
+}
 
-    groups
-        .iter()
-        .find(|group| {
-            group
-                .iter()
-                .any(|episode| episode.url.as_str().to_ascii_lowercase().contains(".m3u8"))
+fn has_playable_vod_episode(raw: &str) -> bool {
+    for group in raw.split("$$$") {
+        for entry in group.split('#').take(500) {
+            let trimmed = entry.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let address = match trimmed.split_once('$') {
+                Some((_, address)) => address.trim(),
+                None => trimmed,
+            };
+            if looks_http_scheme(address) && api::http_url(address).is_some() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn parse_group_episodes(group: &str) -> Vec<Episode> {
+    group
+        .split('#')
+        .enumerate()
+        .take(500)
+        .filter_map(|(key, entry)| {
+            let trimmed = entry.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let (title, address) = match trimmed.split_once('$') {
+                Some((title, address)) => {
+                    (Some(api::display_text(title.trim(), 55)), address.trim())
+                }
+                None => (None, trimmed),
+            };
+            let url = api::http_url(address)?;
+            Some(Episode { key, title, url })
         })
-        .or_else(|| {
-            groups
-                .iter()
-                .find(|group| group.iter().any(|episode| is_direct_video_url(&episode.url)))
+        .collect()
+}
+
+fn score_play_group(group: &str) -> u8 {
+    let mut rank = 0u8;
+    for entry in group.split('#').take(500) {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let address = match trimmed.split_once('$') {
+            Some((_, address)) => address.trim(),
+            None => trimmed,
+        };
+        if !looks_http_scheme(address) {
+            continue;
+        }
+        if contains_ascii_icase(address, b".m3u8") {
+            return 3;
+        }
+        if is_direct_video_str(address) {
+            rank = rank.max(2);
+        } else {
+            rank = rank.max(1);
+        }
+    }
+    rank
+}
+
+fn parse_vod_play_url(raw: &str) -> Vec<Episode> {
+    let mut ranked: Vec<(&str, u8, usize)> = raw
+        .split("$$$")
+        .enumerate()
+        .filter_map(|(idx, group)| {
+            let score = score_play_group(group);
+            (score > 0).then_some((group, score, idx))
         })
-        .or_else(|| groups.first())
-        .cloned()
-        .unwrap_or_default()
+        .collect();
+    if ranked.is_empty() {
+        return raw
+            .split("$$$")
+            .map(parse_group_episodes)
+            .find(|episodes| !episodes.is_empty())
+            .unwrap_or_default();
+    }
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.2.cmp(&b.2)));
+    for (group, _, _) in ranked {
+        let episodes = parse_group_episodes(group);
+        if !episodes.is_empty() {
+            return episodes;
+        }
+    }
+    Vec::new()
 }
 
 fn strip_html(text: &str) -> String {
-    let mut output = String::with_capacity(text.len());
-    let mut inside = false;
-    for ch in text.chars() {
-        match ch {
-            '<' => inside = true,
-            '>' => inside = false,
-            _ if !inside => output.push(ch),
-            _ => {}
-        }
+    if !text.contains('<') && !text.contains('&') {
+        return text.trim().to_owned();
     }
-    output
-        .replace("&nbsp;", " ")
-        .replace("&amp;", "&")
-        .replace("&quot;", "\"")
-        .trim()
-        .to_owned()
+    let mut output = String::with_capacity(text.len());
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    let mut inside = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'<' {
+            inside = true;
+            i += 1;
+            continue;
+        }
+        if b == b'>' {
+            inside = false;
+            i += 1;
+            continue;
+        }
+        if inside {
+            i += 1;
+            continue;
+        }
+        if b == b'&' {
+            let rest = &text[i..];
+            if rest.starts_with("&nbsp;") {
+                output.push(' ');
+                i += 6;
+                continue;
+            }
+            if rest.starts_with("&amp;") {
+                output.push('&');
+                i += 5;
+                continue;
+            }
+            if rest.starts_with("&quot;") {
+                output.push('"');
+                i += 6;
+                continue;
+            }
+        }
+        let ch = text[i..].chars().next().unwrap();
+        output.push(ch);
+        i += ch.len_utf8();
+    }
+    let trimmed = output.trim();
+    if trimmed.len() == output.len() {
+        output
+    } else {
+        trimmed.to_owned()
+    }
 }
 
 fn read_limited(
     response: ureq::http::Response<ureq::Body>,
     limit: u64,
 ) -> Result<Vec<u8>, api::Error> {
-    let mut bytes = Vec::new();
-    response
-        .into_body()
-        .into_reader()
-        .take(limit + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| api::Error::Network)?;
-    if bytes.len() as u64 > limit {
-        return Err(api::Error::InvalidResponse);
-    }
-    Ok(bytes)
+    api::read_body_limited(response, limit)
 }
 
 #[cfg(test)]
@@ -2300,5 +2489,170 @@ mod tests {
 
         stop.store(true, AtomicOrdering::Relaxed);
         let _ = handle.join();
+    }
+
+    #[test]
+    #[ignore]
+    fn perf_bench_catalog_parse_and_merge() {
+        use std::time::Instant;
+        let group_a: String = (1..=200)
+            .map(|i| format!("第{i:03}集$https://cdn.example.test/v/{i}.mp4"))
+            .collect::<Vec<_>>()
+            .join("#");
+        let group_b: String = (1..=200)
+            .map(|i| format!("第{i:03}集$https://hls.example.test/v/{i}/index.m3u8"))
+            .collect::<Vec<_>>()
+            .join("#");
+        let play = format!("{group_a}$$${group_b}$$${group_a}");
+        let list: Vec<_> = (1..=30)
+            .map(|i| {
+                serde_json::json!({
+                    "vod_id": i,
+                    "vod_name": format!("测试剧集名称_{i}"),
+                    "type_id": (i % 6) + 1,
+                    "type_name": "连续剧",
+                    "vod_pic": format!("https://img.example.test/{i}.jpg"),
+                    "vod_year": 2026,
+                    "vod_remarks": "更新至200集",
+                    "vod_content": "<p>在<b>海岛</b>与群山之间&nbsp;&amp;&quot;远方来信&quot;。</p>",
+                    "vod_play_url": play,
+                })
+            })
+            .collect();
+        let classes: Vec<_> = (1..=48)
+            .map(|i| {
+                serde_json::json!({
+                    "type_id": i,
+                    "type_pid": if i <= 8 { 0 } else { ((i - 1) % 8) + 1 },
+                    "type_name": format!("分类_{i}"),
+                })
+            })
+            .collect();
+        let json_bytes = serde_json::to_vec(&serde_json::json!({
+            "page": 1,
+            "pagecount": 10,
+            "total": 300,
+            "class": classes,
+            "list": list,
+        }))
+        .unwrap();
+
+        let source = Source {
+            key: "demo".into(),
+            name: "演示源".into(),
+            url: "https://vod.example.test/api.php/provide/vod".into(),
+            detail: None,
+            is_adult: false,
+        };
+        let t0 = Instant::now();
+        let mut total_items = 0usize;
+        for _ in 0..20 {
+            let parsed: MacCmsList = parse_json_slice(&json_bytes).unwrap();
+            let cats = group_vod_categories(parse_maccms_categories(&parsed.class));
+            let mut items = Vec::with_capacity(parsed.list.len());
+            for item in parsed.list.into_iter().take(VOD_PAGE_ITEM_LIMIT) {
+                let vod_id = extract_vod_id(&item).unwrap();
+                let synopsis = item
+                    .vod_content
+                    .map(|text| strip_html(&text))
+                    .map(|text| api::display_text(&text, 300));
+                let raw_play_url = item
+                    .vod_play_url
+                    .and_then(|raw| has_playable_vod_episode(&raw).then_some(raw));
+                items.push(VodCard {
+                    film: Film {
+                        source_key: source.key.clone(),
+                        source_name: source.name.clone(),
+                        vod_id,
+                        name: api::display_text(&item.vod_name, 120),
+                        poster: item.vod_pic,
+                        year: json_string(item.vod_year.as_ref()),
+                        remarks: item.vod_remarks,
+                    },
+                    type_id: item.type_id.as_ref().and_then(json_id),
+                    type_name: json_string(item.type_name.as_ref()),
+                    synopsis,
+                    raw_play_url,
+                });
+            }
+            total_items += cats.len() + items.len();
+        }
+        let parse_elapsed = t0.elapsed();
+
+        let custom: Vec<Source> = (0..32)
+            .map(|i| Source {
+                key: format!("src_{i}"),
+                name: format!("片源{i}"),
+                url: format!("https://vod{i}.example.test/api.php/provide/vod?ac=list"),
+                detail: None,
+                is_adult: false,
+            })
+            .collect();
+        let t1 = Instant::now();
+        for _ in 0..200 {
+            let merged = merge_direct_sources(&custom, &[]);
+            std::hint::black_box(merged.len());
+        }
+        let merge_elapsed = t1.elapsed();
+        std::hint::black_box(total_items);
+        eprintln!(
+            "BENCH catalog_parse_20x30films_600eps: {:?} ({:.3} ms/catalog)",
+            parse_elapsed,
+            parse_elapsed.as_secs_f64() * 1000.0 / 20.0
+        );
+        eprintln!(
+            "BENCH merge_direct_sources_200x32: {:?} ({:.3} us/call)",
+            merge_elapsed,
+            merge_elapsed.as_secs_f64() * 1_000_000.0 / 200.0
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn perf_bench_http_probe_reuse() {
+        use std::time::Instant;
+        let payload = br#"{"page":1,"pagecount":1,"total":1,"list":[{"vod_id":1,"vod_name":"Sample","vod_play_url":"ep1$http://127.0.0.1/a.m3u8"}]}"#;
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let port = server.server_addr().to_ip().unwrap().port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            while !stop_srv.load(AtomicOrdering::Relaxed) {
+                match server.recv_timeout(Duration::from_millis(20)) {
+                    Ok(Some(req)) => {
+                        let _ = req.respond(
+                            Response::from_data(payload.to_vec()).with_header(
+                                Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..])
+                                    .unwrap(),
+                            ),
+                        );
+                    }
+                    Ok(None) => continue,
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let sources: Vec<Source> = (0..24)
+            .map(|i| Source {
+                key: format!("s{i}"),
+                name: format!("源{i}"),
+                url: format!("http://127.0.0.1:{port}/api{i}.php/provide/vod"),
+                detail: None,
+                is_adult: false,
+            })
+            .collect();
+        let t0 = Instant::now();
+        let reports = probe_direct_sources(&sources, false);
+        let elapsed = t0.elapsed();
+        assert_eq!(reports.len(), 24);
+        assert!(reports.iter().all(|r| r.ok));
+        stop.store(true, AtomicOrdering::Relaxed);
+        let _ = handle.join();
+        eprintln!(
+            "BENCH probe_24_sources_http: {:?} ({:.3} ms/source)",
+            elapsed,
+            elapsed.as_secs_f64() * 1000.0 / 24.0
+        );
     }
 }

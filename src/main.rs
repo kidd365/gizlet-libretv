@@ -26,12 +26,15 @@ use crate::store::{
     CloudWatch, Favorite, FavoriteSource, Library, SavedEpisode, Store, Watch, FAVORITES_LIMIT,
 };
 use rayui::prelude::{Cx, KeyboardEvent, KeyboardMsg};
+use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::mpsc::{self, Receiver};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const SAVE_EVERY: Duration = Duration::from_secs(15);
@@ -79,6 +82,7 @@ struct FnExitWatcher {
     devices: std::collections::HashMap<PathBuf, fs::File>,
     ignored: std::collections::HashSet<PathBuf>,
     scanned: Option<Instant>,
+    last_sample: Option<Instant>,
     edge: FnEdgeDetector,
 }
 
@@ -96,10 +100,12 @@ impl FnExitWatcher {
             devices: std::collections::HashMap::new(),
             ignored: std::collections::HashSet::new(),
             scanned: None,
+            last_sample: None,
             edge: FnEdgeDetector::new(false),
         };
         watcher.scan();
         let (initial, _) = watcher.sample_state();
+        watcher.last_sample = Some(Instant::now());
         watcher.edge = FnEdgeDetector::new(initial);
         watcher
     }
@@ -186,12 +192,21 @@ impl FnExitWatcher {
     }
 
     fn poll_pressed(&mut self) -> bool {
-        if self
-            .scanned
-            .is_none_or(|at| at.elapsed() >= Duration::from_secs(2))
-        {
+        let scan_every = if self.devices.is_empty() {
+            Duration::from_secs(2)
+        } else {
+            Duration::from_secs(5)
+        };
+        if self.scanned.is_none_or(|at| at.elapsed() >= scan_every) {
             self.scan();
         }
+        if self
+            .last_sample
+            .is_some_and(|at| at.elapsed() < Duration::from_millis(50))
+        {
+            return false;
+        }
+        self.last_sample = Some(Instant::now());
         let (down, event_pressed) = self.sample_state();
         self.edge.update(down) || event_pressed
     }
@@ -681,6 +696,82 @@ struct Startup {
     drew: bool,
 }
 
+#[derive(Default)]
+struct DirectSourcesCache {
+    stamp: u64,
+    sources: Rc<[Source]>,
+}
+
+#[derive(Clone)]
+pub(crate) struct VodUiSnapshot {
+    pub(crate) groups: Rc<[(String, String)]>,
+    pub(crate) group_id: Option<String>,
+    pub(crate) direct_nonempty: bool,
+    pub(crate) children: Rc<[(String, String)]>,
+    pub(crate) cards: Rc<[ui::CardUi]>,
+    pub(crate) home_ready: bool,
+    pub(crate) source_label: String,
+    pub(crate) page_num: usize,
+    pub(crate) page_count: usize,
+}
+
+#[derive(Default)]
+struct VodUiCache {
+    stamp: u64,
+    snapshot: Option<VodUiSnapshot>,
+}
+
+#[derive(Default)]
+struct HotUiCache {
+    stamp: u64,
+    cards: Rc<[ui::CardUi]>,
+}
+
+#[derive(Clone)]
+pub(crate) struct DetailsUiSnapshot {
+    pub(crate) last_watched: Option<(usize, u64)>,
+    pub(crate) saved_title: bool,
+    pub(crate) saved_episodes: Rc<HashSet<usize>>,
+}
+
+#[derive(Default)]
+struct DetailsUiCache {
+    stamp: u64,
+    snapshot: Option<DetailsUiSnapshot>,
+}
+
+#[inline]
+fn fnv_mix(mut hash: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+#[inline]
+fn fnv_u64(hash: u64, value: u64) -> u64 {
+    fnv_mix(hash, &value.to_le_bytes())
+}
+
+fn sources_stamp(custom: &[Source], direct: &[Source]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    h = fnv_u64(h, custom.len() as u64);
+    h = fnv_u64(h, direct.len() as u64);
+    for src in custom.iter().chain(direct.iter()) {
+        h = fnv_mix(h, src.key.as_bytes());
+        h = fnv_u64(h, 0xff);
+        h = fnv_mix(h, src.name.as_bytes());
+        h = fnv_u64(h, 0xfe);
+        h = fnv_mix(h, src.url.as_bytes());
+        h = fnv_u64(h, u64::from(src.is_adult));
+        if let Some(detail) = src.detail.as_deref() {
+            h = fnv_mix(h, detail.as_bytes());
+        }
+    }
+    h
+}
+
 pub(crate) struct App {
     store: Store,
     pub(crate) library: Library,
@@ -758,6 +849,10 @@ pub(crate) struct App {
     toast_seq: u64,
     fn_exit: FnExitWatcher,
     startup: Option<Startup>,
+    direct_sources_cache: RefCell<DirectSourcesCache>,
+    vod_ui_cache: RefCell<VodUiCache>,
+    hot_ui_cache: RefCell<HotUiCache>,
+    details_ui_cache: RefCell<DetailsUiCache>,
 }
 
 #[derive(Clone)]
@@ -916,6 +1011,10 @@ impl App {
             toast_seq: 0,
             fn_exit: FnExitWatcher::open(),
             startup: start.map(|start| Startup { start, drew: false }),
+            direct_sources_cache: RefCell::new(DirectSourcesCache::default()),
+            vod_ui_cache: RefCell::new(VodUiCache::default()),
+            hot_ui_cache: RefCell::new(HotUiCache::default()),
+            details_ui_cache: RefCell::new(DetailsUiCache::default()),
         };
         let loading_manifest = !app.library.source_manifest.is_empty();
         if let Some(active_source) = app.active_home_source() {
@@ -942,22 +1041,48 @@ impl App {
         self.catalog_cache.get(self.category)
     }
 
-    pub(crate) fn direct_home_sources(&self) -> Vec<Source> {
-        catalog::merge_direct_sources(&self.library.custom_sources, &self.direct_sources)
+    pub(crate) fn cached_direct_home_sources(&self) -> Rc<[Source]> {
+        let stamp = sources_stamp(&self.library.custom_sources, &self.direct_sources);
+        {
+            let cache = self.direct_sources_cache.borrow();
+            if cache.stamp == stamp
+                && (!cache.sources.is_empty()
+                    || (self.library.custom_sources.is_empty() && self.direct_sources.is_empty()))
+            {
+                return Rc::clone(&cache.sources);
+            }
+        }
+        let merged: Rc<[Source]> =
+            catalog::merge_direct_sources(&self.library.custom_sources, &self.direct_sources)
+                .into();
+        let mut cache = self.direct_sources_cache.borrow_mut();
+        cache.stamp = stamp;
+        cache.sources = Rc::clone(&merged);
+        merged
     }
 
-    pub(crate) fn active_home_source(&self) -> Option<Source> {
-        let sources = self.direct_home_sources();
-        let selected = self.library.home_source_key.as_deref();
+    pub(crate) fn active_home_source_in<'a>(
+        sources: &'a [Source],
+        selected: Option<&str>,
+    ) -> Option<&'a Source> {
         let index = sources
             .iter()
             .position(|source| Some(source.key.as_str()) == selected)
             .unwrap_or(0);
-        sources.into_iter().nth(index)
+        sources.get(index)
+    }
+
+    pub(crate) fn direct_home_sources(&self) -> Vec<Source> {
+        self.cached_direct_home_sources().to_vec()
+    }
+
+    pub(crate) fn active_home_source(&self) -> Option<Source> {
+        let sources = self.cached_direct_home_sources();
+        Self::active_home_source_in(&sources, self.library.home_source_key.as_deref()).cloned()
     }
 
     pub(crate) fn is_vod_home_active(&self) -> bool {
-        self.active_home_source().is_some()
+        !self.cached_direct_home_sources().is_empty()
     }
 
     fn source_vod_categories(&self, source_key: &str) -> &[VodCategory] {
@@ -1029,10 +1154,274 @@ impl App {
             .get(&(source.key, self.vod_selected_category.clone(), self.vod_page))
     }
 
-    pub(crate) fn vod_home_ready(&self, source_key: String) -> bool {
+    pub(crate) fn vod_home_ready(&self, source_key: &str) -> bool {
         self.vod_pages
-            .get(&(source_key, None, 1))
-            .is_some_and(|page| !page.items.is_empty())
+            .iter()
+            .any(|((key, cat, page), val)| {
+                key == source_key && cat.is_none() && *page == 1 && !val.items.is_empty()
+            })
+    }
+
+    pub(crate) fn vod_ui_snapshot(&self, source: &Source) -> VodUiSnapshot {
+        let categories = self.source_vod_categories(&source.key);
+        let empty = self.vod_empty_categories.get(&source.key);
+        let current_page = self.current_vod_page_for(&source.key);
+        let first_page_len = self
+            .vod_pages
+            .iter()
+            .find(|((k, c, p), _)| k == &source.key && c.is_none() && *p == 1)
+            .map(|(_, v)| v.items.len())
+            .unwrap_or(0);
+        let mut h: u64 = 0xcbf29ce484222325;
+        h = fnv_mix(h, source.key.as_bytes());
+        h = fnv_u64(h, 0xff);
+        h = fnv_mix(h, source.name.as_bytes());
+        h = fnv_u64(h, self.vod_page as u64);
+        h = fnv_u64(h, u64::from(self.english));
+        if let Some(sel) = self.vod_selected_category.as_deref() {
+            h = fnv_u64(h, 1);
+            h = fnv_mix(h, sel.as_bytes());
+        } else {
+            h = fnv_u64(h, 0);
+        }
+        h = fnv_u64(h, categories.as_ptr() as usize as u64);
+        h = fnv_u64(h, categories.len() as u64);
+        h = fnv_u64(h, empty.map_or(0, HashSet::len) as u64);
+        h = fnv_u64(h, self.vod_pages.len() as u64);
+        h = fnv_u64(h, first_page_len as u64);
+        if let Some(page) = current_page {
+            h = fnv_u64(h, page.page as u64);
+            h = fnv_u64(h, page.page_count as u64);
+            h = fnv_u64(h, page.items.as_ptr() as usize as u64);
+            h = fnv_u64(h, page.items.len() as u64);
+            if let Some(first) = page.items.first() {
+                h = fnv_mix(h, first.film.vod_id.as_bytes());
+            }
+            if let Some(last) = page.items.last() {
+                h = fnv_mix(h, last.film.vod_id.as_bytes());
+            }
+        }
+        {
+            let cache = self.vod_ui_cache.borrow();
+            if cache.stamp == h {
+                if let Some(snap) = cache.snapshot.as_ref() {
+                    return snap.clone();
+                }
+            }
+        }
+
+        let group_id = self
+            .current_vod_group(&source.key)
+            .map(ToOwned::to_owned);
+        let groups: Rc<[(String, String)]> = self
+            .vod_groups(&source.key)
+            .into_iter()
+            .map(|cat| (cat.id.clone(), ui::short(&cat.name, 8)))
+            .collect();
+        let mut child_cats: Vec<&VodCategory> = match group_id.as_deref() {
+            Some(gid) => categories
+                .iter()
+                .filter(|category| {
+                    category.id != gid
+                        && category.group_id() == gid
+                        && (Some(category.id.as_str()) == self.vod_selected_category.as_deref()
+                            || !empty.is_some_and(|set| set.contains(&category.id)))
+                })
+                .collect(),
+            None => Vec::new(),
+        };
+        if !child_cats.is_empty() {
+            if let Some(first_page) = self
+                .vod_pages
+                .iter()
+                .find(|((k, c, p), _)| k == &source.key && c.is_none() && *p == 1)
+                .map(|(_, v)| v)
+            {
+                let mut seen_ids = HashSet::with_capacity(first_page.items.len());
+                let mut seen_names = HashSet::with_capacity(first_page.items.len());
+                for item in &first_page.items {
+                    if let Some(id) = item.type_id.as_deref() {
+                        seen_ids.insert(id);
+                    } else if let Some(name) = item.type_name.as_deref() {
+                        seen_names.insert(name);
+                    }
+                }
+                child_cats.sort_by_key(|cat| {
+                    !(seen_ids.contains(cat.id.as_str()) || seen_names.contains(cat.name.as_str()))
+                });
+            }
+        }
+        let children: Rc<[(String, String)]> = child_cats
+            .into_iter()
+            .map(|cat| (cat.id.clone(), ui::short(&cat.name, 10)))
+            .collect();
+        let direct_nonempty = group_id
+            .as_deref()
+            .is_some_and(|gid| !empty.is_some_and(|set| set.contains(gid)));
+
+        let cards: Rc<[ui::CardUi]> = current_page
+            .map(|page| {
+                page.items
+                    .iter()
+                    .map(|card| {
+                        let subtitle: Arc<str> = match (
+                            card.type_name.as_deref().filter(|t| !t.is_empty()),
+                            card.film.year.as_deref().filter(|t| !t.is_empty()),
+                        ) {
+                            (Some(k), Some(y)) => {
+                                let joined = format!("{k} · {y}");
+                                Arc::from(ui::short(&joined, 16))
+                            }
+                            (Some(k), None) => Arc::from(ui::short(k, 16)),
+                            (None, Some(y)) => Arc::from(ui::short(y, 16)),
+                            (None, None) => Arc::from(""),
+                        };
+                        let badge: Option<Arc<str>> = card
+                            .film
+                            .remarks
+                            .as_deref()
+                            .filter(|text| !text.is_empty())
+                            .map(|text| Arc::from(ui::short(text, 10)));
+                        ui::CardUi {
+                            title: Arc::from(ui::short(&card.film.name, 18)),
+                            subtitle,
+                            badge,
+                            monogram: Arc::from(ui::poster_monogram(&card.film.name)),
+                            accent: ui::accent_color(&card.film.name),
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let home_ready = self.vod_home_ready(&source.key);
+        let page_num = current_page
+            .map(|page| page.page.max(1))
+            .unwrap_or(self.vod_page.max(1));
+        let page_count = current_page
+            .map(|page| page.page_count.max(page_num))
+            .unwrap_or(page_num);
+        let snapshot = VodUiSnapshot {
+            groups,
+            group_id,
+            direct_nonempty,
+            children,
+            cards,
+            home_ready,
+            source_label: ui::short(&source.name, 10),
+            page_num,
+            page_count,
+        };
+        let mut cache = self.vod_ui_cache.borrow_mut();
+        cache.stamp = h;
+        cache.snapshot = Some(snapshot.clone());
+        snapshot
+    }
+
+    pub(crate) fn current_vod_page_for(&self, source_key: &str) -> Option<&VodCatalogPage> {
+        let sel = self.vod_selected_category.as_deref();
+        let page = self.vod_page;
+        self.vod_pages
+            .iter()
+            .find(|((k, c, p), _)| k == source_key && c.as_deref() == sel && *p == page)
+            .map(|(_, v)| v)
+    }
+
+    pub(crate) fn hot_ui_cards(&self) -> Rc<[ui::CardUi]> {
+        let posters = self.current_posters();
+        let mut h: u64 = 0xcbf29ce484222325;
+        h = fnv_u64(h, self.category as u64);
+        h = fnv_u64(h, posters.as_ptr() as usize as u64);
+        h = fnv_u64(h, posters.len() as u64);
+        if let Some(first) = posters.first() {
+            h = fnv_mix(h, first.title.as_bytes());
+        }
+        {
+            let cache = self.hot_ui_cache.borrow();
+            if cache.stamp == h {
+                return Rc::clone(&cache.cards);
+            }
+        }
+        let cards: Rc<[ui::CardUi]> = posters
+            .iter()
+            .map(|item| ui::CardUi {
+                title: Arc::from(ui::short(&item.title, 18)),
+                subtitle: if item.subtitle.is_empty() {
+                    Arc::from("")
+                } else {
+                    Arc::from(ui::short(&item.subtitle, 16))
+                },
+                badge: item
+                    .rating
+                    .as_deref()
+                    .map(|rating| Arc::from(format!("★ {rating}"))),
+                monogram: Arc::from(ui::poster_monogram(&item.title)),
+                accent: ui::accent_color(&item.title),
+            })
+            .collect();
+        let mut cache = self.hot_ui_cache.borrow_mut();
+        cache.stamp = h;
+        cache.cards = Rc::clone(&cards);
+        cards
+    }
+
+    pub(crate) fn details_ui_snapshot(&self, film: &Film, detail: Option<&Detail>) -> DetailsUiSnapshot {
+        let ep_len = detail.map_or(0, |d| d.episodes.len());
+        let mut h: u64 = 0xcbf29ce484222325;
+        h = fnv_mix(h, film.source_key.as_bytes());
+        h = fnv_u64(h, 0xff);
+        h = fnv_mix(h, film.vod_id.as_bytes());
+        h = fnv_u64(h, ep_len as u64);
+        h = fnv_u64(h, self.favorites.as_ptr() as usize as u64);
+        h = fnv_u64(h, self.favorites.len() as u64);
+        if let Some(first) = self.favorites.first() {
+            h = fnv_mix(h, first.film.vod_id.as_bytes());
+            if let Some(ep) = &first.episode {
+                h = fnv_u64(h, ep.key as u64);
+            }
+        }
+        h = fnv_u64(h, self.library.history.as_ptr() as usize as u64);
+        h = fnv_u64(h, self.library.history.len() as u64);
+        if let Some(first) = self.library.history.first() {
+            h = fnv_mix(h, first.film.vod_id.as_bytes());
+            h = fnv_u64(h, first.position_ms);
+            h = fnv_u64(h, first.episode as u64);
+        }
+        {
+            let cache = self.details_ui_cache.borrow();
+            if cache.stamp == h {
+                if let Some(snap) = cache.snapshot.as_ref() {
+                    return snap.clone();
+                }
+            }
+        }
+        let last_watched = self.last_watched_for_film(film);
+        let mut saved_title = false;
+        let mut saved_episodes = HashSet::new();
+        if let Some(source) = self.detail_source.as_ref() {
+            for fav in &self.favorites {
+                if !fav.matches_title(source, film) {
+                    continue;
+                }
+                match (&fav.episode, detail) {
+                    (None, _) => saved_title = true,
+                    (Some(saved), Some(d)) => {
+                        if let Some(matched) = saved.resolve(&d.episodes) {
+                            saved_episodes.insert(matched.key);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let snapshot = DetailsUiSnapshot {
+            last_watched,
+            saved_title,
+            saved_episodes: Rc::new(saved_episodes),
+        };
+        let mut cache = self.details_ui_cache.borrow_mut();
+        cache.stamp = h;
+        cache.snapshot = Some(snapshot.clone());
+        snapshot
     }
 
     fn restore_cached_vod_home(&mut self, source_key: &str) {
@@ -1453,10 +1842,6 @@ impl App {
                     _ => false,
                 }
         })
-    }
-
-    pub(crate) fn is_favorite(&self, episode: Option<&Episode>) -> bool {
-        self.favorite_index(episode).is_some()
     }
 
     fn toggle_favorite(&mut self, key: Option<usize>) {
@@ -2931,7 +3316,7 @@ impl App {
         else {
             return;
         };
-        self.record();
+        self.record_in_memory();
         self.library.quality = self.library.quality.next();
         self.save();
         self.active = None;
@@ -3001,14 +3386,18 @@ impl App {
     }
 
     fn record(&mut self) {
-        self.record_inner(false);
+        self.record_inner(false, true);
     }
 
     fn record_async(&mut self) {
-        self.record_inner(true);
+        self.record_inner(true, true);
     }
 
-    fn record_inner(&mut self, async_save: bool) {
+    fn record_in_memory(&mut self) {
+        self.record_inner(false, false);
+    }
+
+    fn record_inner(&mut self, async_save: bool, persist: bool) {
         let Some(active) = self.active.as_mut() else {
             return;
         };
@@ -3056,7 +3445,7 @@ impl App {
             }
             PlaybackSource::Direct => false,
         };
-        if updated {
+        if updated && persist {
             if async_save {
                 self.store.save_async(self.library.clone());
             } else {
@@ -4167,6 +4556,10 @@ mod tests {
             toast_seq: 0,
             fn_exit: FnExitWatcher::open(),
             startup: None,
+            direct_sources_cache: std::cell::RefCell::new(super::DirectSourcesCache::default()),
+            vod_ui_cache: std::cell::RefCell::new(super::VodUiCache::default()),
+            hot_ui_cache: std::cell::RefCell::new(super::HotUiCache::default()),
+            details_ui_cache: std::cell::RefCell::new(super::DetailsUiCache::default()),
         }
     }
 
@@ -4493,6 +4886,299 @@ mod tests {
         assert!(
             matches!(msgs_after_left.as_slice(), [Msg::CloudOpen(Provider::Baidu, 0)]),
             "expected Left on column 0 in Cloud grid to remain on item 0"
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn perf_bench_ui_discover_and_details() {
+        use super::{ui, Detail, Episode, FavoriteSource, Film, VodCatalogPage, VodCategory};
+        use crate::api::Source;
+        use crate::catalog::VodCard;
+        use crate::store::{Favorite, SavedEpisode, Watch};
+        use rayui::geom::Rect;
+        use rayui::layout::{layout, LayoutCx};
+        use rayui::paint::Measure;
+        use rayui::platform::fonts::Weight;
+        use std::time::Instant;
+        use url::Url;
+
+        struct StubMeasure;
+        impl Measure for StubMeasure {
+            fn text_width(&mut self, text: &str, size: f32, _weight: Weight) -> f32 {
+                text.chars().count() as f32 * size * 0.55
+            }
+        }
+
+        let mut app = headless_test_app();
+        app.library.custom_sources = (0..32)
+            .map(|i| Source {
+                key: format!("src_{i}"),
+                name: format!("演示片库_{i}"),
+                url: format!("https://vod{i}.example.test/api.php/provide/vod?ac=list"),
+                detail: None,
+                is_adult: false,
+            })
+            .collect();
+        app.library.home_source_key = Some("src_5".into());
+        let mut cats = Vec::new();
+        for g in 1..=4 {
+            cats.push(VodCategory {
+                id: format!("{g}"),
+                name: format!("主类{g}"),
+                parent_id: String::new(),
+            });
+            for c in 1..=5 {
+                cats.push(VodCategory {
+                    id: format!("{g}_{c}"),
+                    name: format!("子类{g}-{c}"),
+                    parent_id: format!("{g}"),
+                });
+            }
+        }
+        app.vod_categories.insert("src_5".into(), cats);
+        app.vod_selected_category = Some("1_2".into());
+        let items: Vec<VodCard> = (0..24)
+            .map(|i| VodCard {
+                film: Film {
+                    source_key: "src_5".into(),
+                    source_name: "演示片库_5".into(),
+                    vod_id: format!("vid_{i}"),
+                    name: format!("电影标题长名字测试样本_{i}"),
+                    poster: Some(format!("https://img.example.test/{i}.jpg")),
+                    year: Some("2026".into()),
+                    remarks: Some("更新至24集".into()),
+                },
+                type_id: Some(format!("1_{}", (i % 5) + 1)),
+                type_name: Some("科幻片".into()),
+                synopsis: Some("一段用来模拟详情与卡片性能测试的简介文案。".into()),
+                raw_play_url: None,
+            })
+            .collect();
+        app.vod_pages.insert(
+            ("src_5".into(), Some("1_2".into()), 1),
+            VodCatalogPage {
+                page: 1,
+                page_count: 5,
+                total: 120,
+                categories: Vec::new(),
+                items: items.clone(),
+            },
+        );
+        app.vod_pages.insert(
+            ("src_5".into(), None, 1),
+            VodCatalogPage {
+                page: 1,
+                page_count: 5,
+                total: 120,
+                categories: Vec::new(),
+                items,
+            },
+        );
+
+        let theme = ui::app_theme();
+        let screen = Rect::new(0.0, 0.0, 640.0, 480.0);
+        let mut measure = StubMeasure;
+
+        let t0 = Instant::now();
+        for _ in 0..600 {
+            let tree = <App as RayuiApp>::view(&app);
+            std::hint::black_box(&tree);
+        }
+        let discover_view = t0.elapsed();
+
+        let t1 = Instant::now();
+        for _ in 0..200 {
+            let tree = <App as RayuiApp>::view(&app);
+            let mut cx = LayoutCx {
+                theme: &theme,
+                measure: &mut measure,
+                offset: &|_| 0.0,
+            };
+            let lay = layout(&tree, screen, &mut cx);
+            std::hint::black_box(lay.nodes.len());
+        }
+        let discover_full = t1.elapsed();
+
+        // Populate Details scenario: 128 favorites, 64 history, 200 episodes
+        let target_film = Film {
+            source_key: "src_5".into(),
+            source_name: "演示片库_5".into(),
+            vod_id: "target".into(),
+            name: "目标高清大片".into(),
+            poster: None,
+            year: Some("2026".into()),
+            remarks: Some("200集全".into()),
+        };
+        app.favorites = (0..128)
+            .map(|i| Favorite {
+                source: FavoriteSource::Direct(
+                    "https://vod5.example.test/api.php/provide/vod".into(),
+                ),
+                film: if i % 8 == 0 {
+                    target_film.clone()
+                } else {
+                    Film {
+                        source_key: "src_5".into(),
+                        source_name: "演示片库_5".into(),
+                        vod_id: format!("other_{i}"),
+                        name: format!("收藏影片_{i}"),
+                        poster: None,
+                        year: None,
+                        remarks: None,
+                    }
+                },
+                episode: (i > 0).then(|| SavedEpisode {
+                    key: i % 16,
+                    title: Some(format!("第{:02}集", (i % 16) + 1)),
+                }),
+            })
+            .collect();
+        app.library.history = (0..64)
+            .map(|i| Watch {
+                server: String::new(),
+                film: if i == 63 {
+                    target_film.clone()
+                } else {
+                    Film {
+                        source_key: "src_5".into(),
+                        source_name: "演示片库_5".into(),
+                        vod_id: format!("hist_{i}"),
+                        name: format!("历史影片_{i}"),
+                        poster: None,
+                        year: None,
+                        remarks: None,
+                    }
+                },
+                episode: 2,
+                position_ms: 185_000,
+                duration_ms: 1_400_000,
+            })
+            .collect();
+        app.route = Route::Details;
+        app.film = Some(target_film);
+        app.detail = Some(Detail {
+            episodes: (0..200)
+                .map(|i| Episode {
+                    key: i,
+                    title: Some(format!("第{:02}集", i + 1)),
+                    url: Url::parse(&format!("https://cdn.example.test/ep_{i}.mp4")).unwrap(),
+                })
+                .collect(),
+            synopsis: Some("一段用于详情页基准测试的影片剧情简介内容。".into()),
+        });
+
+        let t2 = Instant::now();
+        for _ in 0..600 {
+            let tree = <App as RayuiApp>::view(&app);
+            std::hint::black_box(&tree);
+        }
+        let details_view = t2.elapsed();
+
+        let t3 = Instant::now();
+        for _ in 0..200 {
+            let tree = <App as RayuiApp>::view(&app);
+            let mut cx = LayoutCx {
+                theme: &theme,
+                measure: &mut measure,
+                offset: &|_| 0.0,
+            };
+            let lay = layout(&tree, screen, &mut cx);
+            std::hint::black_box(lay.nodes.len());
+        }
+        let details_full = t3.elapsed();
+
+        eprintln!(
+            "BENCH ui_discover_view_600x: {:?} ({:.3} us/frame)",
+            discover_view,
+            discover_view.as_secs_f64() * 1_000_000.0 / 600.0
+        );
+        eprintln!(
+            "BENCH ui_discover_view_layout_200x: {:?} ({:.3} us/frame)",
+            discover_full,
+            discover_full.as_secs_f64() * 1_000_000.0 / 200.0
+        );
+        eprintln!(
+            "BENCH ui_details_view_600x: {:?} ({:.3} us/frame)",
+            details_view,
+            details_view.as_secs_f64() * 1_000_000.0 / 600.0
+        );
+        eprintln!(
+            "BENCH ui_details_view_layout_200x: {:?} ({:.3} us/frame)",
+            details_full,
+            details_full.as_secs_f64() * 1_000_000.0 / 200.0
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn perf_bench_store_and_dict() {
+        use super::Film;
+        use crate::api::Source;
+        use crate::input::Dictionary;
+        use crate::store::Watch;
+        use std::time::Instant;
+
+        let t0 = Instant::now();
+        for _ in 0..100 {
+            let dict = Dictionary::load().expect("pinyin.tsv present under build/ or GIZLET_APP_DIR");
+            std::hint::black_box(&dict);
+        }
+        let dict_elapsed = t0.elapsed();
+
+        let dir = std::env::temp_dir().join("palmreel-perf-store");
+        let _ = std::fs::remove_dir_all(&dir);
+        let prev_save = std::env::var_os("GIZLET_SAVE_DIR");
+        std::env::set_var("GIZLET_SAVE_DIR", &dir);
+        let store = Store::discover();
+        let mut lib = Library::default();
+        lib.custom_sources = (0..32)
+            .map(|i| Source {
+                key: format!("s{i}"),
+                name: format!("片源{i}"),
+                url: format!("https://vod{i}.example.test/vod"),
+                detail: None,
+                is_adult: false,
+            })
+            .collect();
+        lib.history = (0..64)
+            .map(|i| Watch {
+                server: String::new(),
+                film: Film {
+                    source_key: "s0".into(),
+                    source_name: "片源0".into(),
+                    vod_id: format!("{i}"),
+                    name: format!("影片{i}"),
+                    poster: Some(format!("https://img.example.test/{i}.jpg")),
+                    year: Some("2026".into()),
+                    remarks: Some("HD".into()),
+                },
+                episode: i % 10,
+                position_ms: 120_000,
+                duration_ms: 1_500_000,
+            })
+            .collect();
+        let t1 = Instant::now();
+        for _ in 0..20 {
+            store.save(&lib).unwrap();
+            let loaded = store.load().unwrap();
+            std::hint::black_box(loaded.history.len());
+        }
+        let store_elapsed = t1.elapsed();
+        match prev_save {
+            Some(prev) => std::env::set_var("GIZLET_SAVE_DIR", prev),
+            None => std::env::remove_var("GIZLET_SAVE_DIR"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        eprintln!(
+            "BENCH dict_load_100x: {:?} ({:.3} ms/load)",
+            dict_elapsed,
+            dict_elapsed.as_secs_f64() * 1000.0 / 100.0
+        );
+        eprintln!(
+            "BENCH store_save_load_20x: {:?} ({:.3} ms/roundtrip)",
+            store_elapsed,
+            store_elapsed.as_secs_f64() * 1000.0 / 20.0
         );
     }
 }

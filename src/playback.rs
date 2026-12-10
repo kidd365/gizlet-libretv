@@ -677,6 +677,7 @@ pub struct Playback {
     sw_fallback_used: bool,
     audio_retries: u8,
     retry_at: Option<(Instant, bool)>,
+    last_idle_poll: Option<Instant>,
 }
 
 impl Playback {
@@ -721,6 +722,7 @@ impl Playback {
             sw_fallback_used: force_sw,
             audio_retries: 0,
             retry_at: None,
+            last_idle_poll: None,
         }
         .finalize_initial_open()
     }
@@ -735,6 +737,7 @@ impl Playback {
     pub fn stop(&mut self) {
         self.opening = None;
         self.retry_at = None;
+        self.last_idle_poll = None;
         self.hold.update(false);
         self.close_async();
     }
@@ -788,6 +791,7 @@ impl Playback {
                 self.surface.frames.last_pts = None;
             }
             self.close_async();
+            self.last_idle_poll = None;
             self.retry_at = Some((Instant::now(), true));
             return true;
         }
@@ -839,15 +843,39 @@ impl Playback {
             }
         }
         let mut drew_frame = false;
-        if let Some(native) = self.native.as_mut().filter(|_| self.error.is_none()) {
-            if let Some((error, detail)) = native.poll(&mut self.info) {
-                if !self.try_recover(error, detail.as_deref()) {
-                    self.error = Some(error);
-                    self.error_detail = detail;
+        let idle = (self.paused || self.ended())
+            && self.seeking.is_none()
+            && self.pending_resume.is_none()
+            && self.decoder_ready
+            && self.info.buffering >= 100
+            && self.error.is_none();
+        let should_poll = if idle {
+            if self
+                .last_idle_poll
+                .is_none_or(|last| last.elapsed() >= Duration::from_millis(500))
+            {
+                self.last_idle_poll = Some(Instant::now());
+                true
+            } else {
+                false
+            }
+        } else {
+            self.last_idle_poll = None;
+            true
+        };
+        if should_poll {
+            if let Some(native) = self.native.as_mut().filter(|_| self.error.is_none()) {
+                if let Some((error, detail)) = native.poll(&mut self.info) {
+                    self.last_idle_poll = None;
+                    if !self.try_recover(error, detail.as_deref()) {
+                        self.error = Some(error);
+                        self.error_detail = detail;
+                    }
                 }
             }
         }
-        if self.decoder_ready
+        if !idle
+            && self.decoder_ready
             && !self.paused
             && self.seeking.is_none()
             && previous.0.buffering == 100
@@ -855,52 +883,54 @@ impl Playback {
         {
             self.rebuffer_count = self.rebuffer_count.saturating_add(1);
         }
-        if let Some(native) = self.native.as_mut().filter(|_| self.error.is_none()) {
-            {
-                let was_uploaded = self.surface.frames.uploaded;
-                let mut ctx = UploadCtx {
-                    surface: &mut self.surface,
-                    release_sample: native.media.release_sample,
-                };
-                native.next(upload, (&mut ctx as *mut UploadCtx<'_>).cast());
-                drew_frame = self.surface.frames.uploaded != was_uploaded;
-                if drew_frame && !self.decoder_ready {
-                    self.decoder_ready = true;
-                    self.ready_at = Some(Instant::now());
-                    let decoder = native.decoder_name();
-                    let first_ms = self.elapsed.elapsed().as_millis();
-                    let path = if self.surface.video.render_path.is_empty() {
-                        "unknown"
-                    } else {
-                        self.surface.video.render_path
+        if !idle {
+            if let Some(native) = self.native.as_mut().filter(|_| self.error.is_none()) {
+                {
+                    let was_uploaded = self.surface.frames.uploaded;
+                    let mut ctx = UploadCtx {
+                        surface: &mut self.surface,
+                        release_sample: native.media.release_sample,
                     };
-                    trace(format_args!(
-                        "first-frame-ms={first_ms} decoder={} sw={} path={path}",
-                        if decoder.is_empty() { "-" } else { &decoder },
-                        self.software_decode
-                    ));
-                    diag_log(&format!(
-                        "ready decoder={} hw={} sw_mode={} path={path} input={}x{} size={}x{} first_frame_ms={}",
-                        if decoder.is_empty() { "-" } else { &decoder },
-                        self.info.flags & abi::HW_DECODER != 0,
-                        self.software_decode,
-                        self.info.input_width,
-                        self.info.input_height,
-                        self.surface.video.width,
-                        self.surface.video.height,
-                        first_ms
-                    ));
-                }
-                if let Some(resume) = self.pending_resume {
-                    if self.seekable() && self.decoder_ready {
-                        self.pending_resume = None;
-                        self.seek(resume, abi::SEEK_EXACT);
-                    } else if self
-                        .ready_at
-                        .is_some_and(|start| start.elapsed() > Duration::from_secs(4))
-                    {
-                        self.pending_resume = None;
-                        self.seek_failed = true;
+                    native.next(upload, (&mut ctx as *mut UploadCtx<'_>).cast());
+                    drew_frame = self.surface.frames.uploaded != was_uploaded;
+                    if drew_frame && !self.decoder_ready {
+                        self.decoder_ready = true;
+                        self.ready_at = Some(Instant::now());
+                        let decoder = native.decoder_name();
+                        let first_ms = self.elapsed.elapsed().as_millis();
+                        let path = if self.surface.video.render_path.is_empty() {
+                            "unknown"
+                        } else {
+                            self.surface.video.render_path
+                        };
+                        trace(format_args!(
+                            "first-frame-ms={first_ms} decoder={} sw={} path={path}",
+                            if decoder.is_empty() { "-" } else { &decoder },
+                            self.software_decode
+                        ));
+                        diag_log(&format!(
+                            "ready decoder={} hw={} sw_mode={} path={path} input={}x{} size={}x{} first_frame_ms={}",
+                            if decoder.is_empty() { "-" } else { &decoder },
+                            self.info.flags & abi::HW_DECODER != 0,
+                            self.software_decode,
+                            self.info.input_width,
+                            self.info.input_height,
+                            self.surface.video.width,
+                            self.surface.video.height,
+                            first_ms
+                        ));
+                    }
+                    if let Some(resume) = self.pending_resume {
+                        if self.seekable() && self.decoder_ready {
+                            self.pending_resume = None;
+                            self.seek(resume, abi::SEEK_EXACT);
+                        } else if self
+                            .ready_at
+                            .is_some_and(|start| start.elapsed() > Duration::from_secs(4))
+                        {
+                            self.pending_resume = None;
+                            self.seek_failed = true;
+                        }
                     }
                 }
             }
@@ -1028,6 +1058,7 @@ impl Playback {
             .is_none_or(|native| native.control(command, 0))
         {
             self.paused = !self.paused;
+            self.last_idle_poll = None;
             self.decode_rate.sample = None;
             self.hold.update(!self.paused);
             self.last_motion = Instant::now();
@@ -1053,6 +1084,7 @@ impl Playback {
             .is_some_and(|native| native.control(command, target));
         if !self.seek_failed {
             self.seeking = Some((target, Instant::now()));
+            self.last_idle_poll = None;
             self.surface.frames.last_pts = None;
             self.decode_rate.sample = None;
         }
@@ -1190,7 +1222,8 @@ impl PowerHold {
 }
 
 pub fn trace(message: std::fmt::Arguments<'_>) {
-    if std::env::var_os("LIBRETV_TRACE").is_some() {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    if *ENABLED.get_or_init(|| std::env::var_os("LIBRETV_TRACE").is_some()) {
         eprintln!("libretv {message}");
     }
 }

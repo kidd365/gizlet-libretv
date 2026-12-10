@@ -26,16 +26,22 @@ pub struct Relay {
 
 struct TargetStore {
     max_targets: usize,
-    by_key: HashMap<String, Url>,
-    by_url: HashMap<String, String>,
-    order: VecDeque<String>,
-    pinned: Option<String>,
+    secret: u64,
+    seq: u64,
+    by_key: HashMap<Arc<str>, Url>,
+    by_url: HashMap<String, Arc<str>>,
+    order: VecDeque<Arc<str>>,
+    pinned: Option<Arc<str>>,
 }
 
 impl TargetStore {
     fn new(max_targets: usize) -> Self {
+        let mut seed_bytes = [0u8; 8];
+        let _ = getrandom::fill(&mut seed_bytes);
         Self {
             max_targets: max_targets.max(2),
+            secret: u64::from_le_bytes(seed_bytes),
+            seq: 0,
             by_key: HashMap::new(),
             by_url: HashMap::new(),
             order: VecDeque::new(),
@@ -43,7 +49,34 @@ impl TargetStore {
         }
     }
 
-    fn register(&mut self, target: &Url, pin: bool) -> Option<String> {
+    #[inline]
+    fn next_key(&mut self) -> Arc<str> {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        self.seq = self.seq.wrapping_add(1);
+        let mut x = self.secret ^ self.seq.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        x ^= x >> 31;
+        let bytes = x.to_le_bytes();
+        let mut buf = [0u8; 16];
+        for (i, &b) in bytes.iter().enumerate() {
+            buf[i * 2] = HEX[(b >> 4) as usize];
+            buf[i * 2 + 1] = HEX[(b & 0x0f) as usize];
+        }
+        Arc::<str>::from(std::str::from_utf8(&buf).unwrap())
+    }
+
+    fn register(&mut self, target: &Url, pin: bool) -> Option<Arc<str>> {
+        if let Some(existing) = self.by_url.get(target.as_str()).cloned() {
+            if pin {
+                self.pinned = Some(existing.clone());
+            }
+            return Some(existing);
+        }
+        self.register_owned(target.clone(), pin)
+    }
+
+    fn register_owned(&mut self, target: Url, pin: bool) -> Option<Arc<str>> {
         if let Some(existing) = self.by_url.get(target.as_str()).cloned() {
             if pin {
                 self.pinned = Some(existing.clone());
@@ -51,11 +84,9 @@ impl TargetStore {
             return Some(existing);
         }
         self.evict_if_full();
-        let mut raw = [0u8; 8];
-        getrandom::fill(&mut raw).ok()?;
-        let key: String = raw.iter().map(|byte| format!("{byte:02x}")).collect();
-        self.by_key.insert(key.clone(), target.clone());
+        let key = self.next_key();
         self.by_url.insert(target.as_str().to_owned(), key.clone());
+        self.by_key.insert(key.clone(), target);
         self.order.push_back(key.clone());
         if pin {
             self.pinned = Some(key.clone());
@@ -69,7 +100,7 @@ impl TargetStore {
             let Some(oldest) = self.order.pop_front() else {
                 break;
             };
-            if self.pinned.as_deref() == Some(oldest.as_str()) {
+            if self.pinned.as_deref() == Some(oldest.as_ref()) {
                 self.order.push_back(oldest);
                 guard_steps += 1;
                 if guard_steps >= self.order.len() {
@@ -77,7 +108,7 @@ impl TargetStore {
                 }
                 continue;
             }
-            if let Some(url) = self.by_key.remove(&oldest) {
+            if let Some(url) = self.by_key.remove(oldest.as_ref()) {
                 self.by_url.remove(url.as_str());
             }
         }
@@ -89,8 +120,8 @@ impl TargetStore {
 }
 
 struct InlineManifest {
-    key: String,
-    body: String,
+    key: Arc<str>,
+    body: Arc<str>,
     is_vod: bool,
 }
 
@@ -199,10 +230,7 @@ impl Relay {
                 .trim_start_matches('\u{feff}')
                 .lines()
                 .any(|line| line.trim() == "#EXT-X-ENDLIST");
-            if let Some(rewritten) = route.rewrite_for_playback(&manifest_text, |value| {
-                let resolved = resolve_hls_uri(target, value)?;
-                route.register_url(&resolved).map(|url| url.to_string())
-            }) {
+            if let Some(rewritten) = route.rewrite_custom_manifest(target, &manifest_text) {
                 if let Mode::Custom {
                     inline_manifest, ..
                 } = &route.mode
@@ -210,7 +238,7 @@ impl Relay {
                     if let Ok(mut guard) = inline_manifest.lock() {
                         *guard = Some(InlineManifest {
                             key,
-                            body: rewritten,
+                            body: Arc::from(rewritten),
                             is_vod,
                         });
                     }
@@ -250,7 +278,7 @@ impl Route {
     fn rewrite_for_playback(
         &self,
         text: &str,
-        forward: impl Fn(&str) -> Option<String>,
+        forward: impl FnMut(&str, &mut String) -> Option<()>,
     ) -> Option<String> {
         if self.handheld_quality {
             if let Some(filtered) = handheld_hls_variants(text) {
@@ -260,12 +288,36 @@ impl Route {
         rewrite_manifest(text, forward)
     }
 
+    fn rewrite_custom_manifest(&self, base: &Url, text: &str) -> Option<String> {
+        let Mode::Custom { targets, .. } = &self.mode else {
+            return None;
+        };
+        let mut custom_base = self.local.origin().ascii_serialization();
+        custom_base.push_str(&self.prefix);
+        custom_base.push_str(CUSTOM_PATH);
+        let mut guard = targets.lock().ok()?;
+        self.rewrite_for_playback(text, |value, dst| {
+            let trimmed = value.trim();
+            if let Some(existing) = guard.by_url.get(trimmed) {
+                dst.push_str(&custom_base);
+                dst.push_str(existing);
+                return Some(());
+            }
+            let resolved = resolve_hls_uri(base, trimmed)?;
+            let key = guard.register_owned(resolved, false)?;
+            dst.push_str(&custom_base);
+            dst.push_str(&key);
+            Some(())
+        })
+    }
+
     fn record_error(&self, message: impl Into<String>) {
+        static TRACE_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let clean = api::display_text(&message.into(), 140);
         if clean.is_empty() {
             return;
         }
-        if std::env::var_os("LIBRETV_TRACE").is_some() {
+        if *TRACE_ON.get_or_init(|| std::env::var_os("LIBRETV_TRACE").is_some()) {
             eprintln!("libretv relay-error={clean}");
         }
         if let Ok(mut guard) = self.last_error.lock() {
@@ -273,23 +325,13 @@ impl Route {
         }
     }
 
-    fn register_entry(&self, target: &Url) -> Option<(Option<String>, Url)> {
+    fn register_entry(&self, target: &Url) -> Option<(Option<Arc<str>>, Url)> {
         match &self.mode {
             Mode::LibreTv { .. } => Some((None, self.local_url(target))),
             Mode::Custom { targets, .. } => {
                 let key = targets.lock().ok()?.register(target, true)?;
                 let url = self.custom_url(&key)?;
                 Some((Some(key), url))
-            }
-        }
-    }
-
-    fn register_url(&self, target: &Url) -> Option<Url> {
-        match &self.mode {
-            Mode::LibreTv { .. } => Some(self.local_url(target)),
-            Mode::Custom { targets, .. } => {
-                let key = targets.lock().ok()?.register(target, false)?;
-                self.custom_url(&key)
             }
         }
     }
@@ -402,9 +444,10 @@ impl Route {
                 .ok()
                 .filter(|size| *size as u64 <= MANIFEST_LIMIT)
                 .and_then(|_| {
-                    self.rewrite_for_playback(&text, |value| {
-                        proxy_target(server, value)
-                            .map(|target| self.local_url(&target).to_string())
+                    self.rewrite_for_playback(&text, |value, dst| {
+                        let target = proxy_target(server, value)?;
+                        dst.push_str(self.local_url(&target).as_str());
+                        Some(())
                     })
                 });
             if let Some(output) = output {
@@ -487,7 +530,7 @@ impl Route {
             return;
         };
         let cached_manifest = inline_manifest.lock().ok().and_then(|mut guard| {
-            let matches = guard.as_ref().is_some_and(|entry| entry.key == key);
+            let matches = guard.as_ref().is_some_and(|entry| entry.key.as_ref() == key);
             if !matches {
                 return None;
             }
@@ -510,12 +553,12 @@ impl Route {
                 )
                 .with_chunked_threshold(usize::MAX));
             } else {
-                let bytes = body.into_bytes();
-                let len = bytes.len();
+                let len = body.len();
+                let owned: Vec<u8> = body.as_bytes().to_vec();
                 let _ = request.respond(Response::new(
                     StatusCode(200),
                     vec![header],
-                    Cursor::new(bytes),
+                    Cursor::new(owned),
                     Some(len),
                     None,
                 )
@@ -632,10 +675,7 @@ impl Route {
                 let read_ok = reader.take(remaining).read_to_end(&mut raw).is_ok();
                 let output = if read_ok && raw.len() as u64 <= MANIFEST_LIMIT {
                     String::from_utf8(raw).ok().and_then(|text| {
-                        let rewritten = self.rewrite_for_playback(&text, |value| {
-                            let resolved = resolve_hls_uri(&current, value)?;
-                            self.register_url(&resolved).map(|url| url.to_string())
-                        })?;
+                        let rewritten = self.rewrite_custom_manifest(&current, &text)?;
                         if let Some(prefetch) = &self.prefetch {
                             prefetch.install(&text, |value| resolve_hls_uri(&current, value));
                         }
@@ -810,7 +850,7 @@ fn copy_media_headers(
 
 fn read_prefix(reader: &mut impl Read, limit: usize) -> Vec<u8> {
     let mut buf = Vec::with_capacity(limit);
-    let mut chunk = [0u8; 256];
+    let mut chunk = [0u8; PEEK_BYTES];
     while buf.len() < limit {
         let want = (limit - buf.len()).min(chunk.len());
         match reader.read(&mut chunk[..want]) {
@@ -927,8 +967,15 @@ fn resolve_hls_uri(base: &Url, value: &str) -> Option<Url> {
     if value.len() > 12_288 {
         return None;
     }
-    let joined = base.join(value.trim()).ok()?;
-    api::http_url(joined.as_str())
+    let trimmed = value.trim();
+    let parsed = if trimmed.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+        || trimmed.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+    {
+        Url::parse(trimmed).ok()?
+    } else {
+        base.join(trimmed).ok()?
+    };
+    api::is_valid_http_url(&parsed).then_some(parsed)
 }
 
 pub(crate) fn cookie_allowed_for(initial: &Url, current: &Url) -> bool {
@@ -950,10 +997,28 @@ pub(crate) fn cookie_allowed_for(initial: &Url, current: &Url) -> bool {
 }
 
 pub(crate) fn can_rewrite_manifest(base: &Url, text: &str) -> bool {
-    rewrite_manifest(text, |value| {
-        resolve_hls_uri(base, value).map(|url| url.to_string())
-    })
-    .is_some()
+    let trimmed = text.trim_start_matches('\u{feff}').trim_start();
+    if !trimmed.starts_with("#EXTM3U") {
+        return false;
+    }
+    for line in trimmed.lines().map(str::trim) {
+        if line.starts_with("#EXT") {
+            let mut rest = line;
+            while let Some((_, after)) = rest.split_once("URI=\"") {
+                let Some((value, suffix)) = after.split_once('"') else {
+                    return false;
+                };
+                if resolve_hls_uri(base, value).is_none() {
+                    return false;
+                }
+                rest = suffix;
+            }
+        } else if !line.is_empty() && !line.starts_with('#') && resolve_hls_uri(base, line).is_none()
+        {
+            return false;
+        }
+    }
+    true
 }
 
 fn proxy_target(server: &Url, address: &str) -> Option<Url> {
@@ -1003,10 +1068,16 @@ fn handheld_hls_resolution(attributes: &str) -> bool {
 }
 
 fn handheld_hls_variants(text: &str) -> Option<String> {
-    let variants = text.lines().filter_map(hls_variant_attributes);
-    if !variants.clone().any(handheld_hls_resolution)
-        || variants.clone().all(handheld_hls_resolution)
-    {
+    let mut any_fit = false;
+    let mut all_fit = true;
+    for attributes in text.lines().filter_map(hls_variant_attributes) {
+        if handheld_hls_resolution(attributes) {
+            any_fit = true;
+        } else {
+            all_fit = false;
+        }
+    }
+    if !any_fit || all_fit {
         return None;
     }
     let mut output = String::with_capacity(text.len());
@@ -1028,7 +1099,10 @@ fn handheld_hls_variants(text: &str) -> Option<String> {
     Some(output)
 }
 
-fn rewrite_manifest(text: &str, route: impl Fn(&str) -> Option<String>) -> Option<String> {
+fn rewrite_manifest(
+    text: &str,
+    mut route: impl FnMut(&str, &mut String) -> Option<()>,
+) -> Option<String> {
     let trimmed = text.trim_start_matches('\u{feff}').trim_start();
     if !trimmed.starts_with("#EXTM3U") {
         return None;
@@ -1041,13 +1115,13 @@ fn rewrite_manifest(text: &str, route: impl Fn(&str) -> Option<String>) -> Optio
                 let (value, suffix) = after.split_once('"')?;
                 result.push_str(before);
                 result.push_str("URI=\"");
-                result.push_str(&route(value)?);
+                route(value, &mut result)?;
                 result.push('"');
                 rest = suffix;
             }
             result.push_str(rest);
         } else if !line.is_empty() && !line.starts_with('#') {
-            result.push_str(&route(line)?);
+            route(line, &mut result)?;
         } else {
             result.push_str(line);
         }
@@ -1120,18 +1194,25 @@ mod tests {
         assert!(proxy_target(&server, "/api/detail?url=https://media.test/").is_none());
         let text =
             format!("#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"{path}\"\n#EXTINF:2,\n{path}\n");
-        let output = rewrite_manifest(&text, |value| {
-            proxy_target(&server, value).map(|_| "http://127.0.0.1/local/segment".into())
+        let output = rewrite_manifest(&text, |value, dst| {
+            proxy_target(&server, value)?;
+            dst.push_str("http://127.0.0.1/local/segment");
+            Some(())
         })
         .unwrap();
         assert_eq!(output.matches("127.0.0.1").count(), 2);
-        assert!(rewrite_manifest(&text, |_| None).is_none());
+        assert!(rewrite_manifest(&text, |_, _| None).is_none());
     }
 
     #[test]
     fn rewrites_bom_and_leading_blank_manifest() {
         let raw = "\u{feff}\r\n\n#EXTM3U\r\n#EXT-X-VERSION:3\r\n#EXTINF:4.0,\r\nseg0.ts\r\n";
-        let out = rewrite_manifest(raw, |value| Some(format!("http://127.0.0.1/{value}"))).unwrap();
+        let out = rewrite_manifest(raw, |value, dst| {
+            dst.push_str("http://127.0.0.1/");
+            dst.push_str(value);
+            Some(())
+        })
+        .unwrap();
         assert!(out.starts_with("#EXTM3U\n"));
         assert!(out.contains("http://127.0.0.1/seg0.ts\n"));
     }
@@ -1367,5 +1448,62 @@ mod tests {
 
         stop.store(true, Ordering::Relaxed);
         let _ = handle.join();
+    }
+
+    #[test]
+    #[ignore]
+    fn perf_bench_relay_rewrite_1000_segments() {
+        use std::time::Instant;
+        let mut manifest = String::from("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-MEDIA-SEQUENCE:1\n");
+        for i in 0..1000 {
+            manifest.push_str(&format!("#EXTINF:6.0,\nhttps://cdn.example.test/seg_{i}.ts\n"));
+        }
+        manifest.push_str("#EXT-X-ENDLIST\n");
+        let base = Url::parse("https://cdn.example.test/live/index.m3u8").unwrap();
+        let route = Route {
+            local: Url::parse("http://127.0.0.1:18080/r/").unwrap(),
+            prefix: "/r".to_owned(),
+            mode: Mode::Custom {
+                headers: Vec::new(),
+                targets: Mutex::new(TargetStore::new(MAX_TARGETS)),
+                inline_manifest: Mutex::new(None),
+            },
+            http: api::stream_agent(),
+            handheld_quality: true,
+            prefetch: None,
+            stop: AtomicBool::new(false),
+            last_error: Mutex::new(None),
+        };
+        let t0 = Instant::now();
+        let mut total_bytes = 0usize;
+        for _ in 0..20 {
+            let rewritten = route.rewrite_custom_manifest(&base, &manifest).unwrap();
+            total_bytes += rewritten.len();
+        }
+        let rewrite_elapsed = t0.elapsed();
+
+        let inline = InlineManifest {
+            key: Arc::<str>::from("k0"),
+            body: Arc::from(manifest),
+            is_vod: true,
+        };
+        let t1 = Instant::now();
+        for _ in 0..2000 {
+            let cloned = inline.body.clone();
+            total_bytes = total_bytes.wrapping_add(cloned.len());
+            std::hint::black_box(&cloned);
+        }
+        let inline_elapsed = t1.elapsed();
+        std::hint::black_box(total_bytes);
+        eprintln!(
+            "BENCH relay_rewrite_1000seg_20x: {:?} ({:.3} ms/playlist)",
+            rewrite_elapsed,
+            rewrite_elapsed.as_secs_f64() * 1000.0 / 20.0
+        );
+        eprintln!(
+            "BENCH relay_inline_manifest_2000x: {:?} ({:.3} us/op)",
+            inline_elapsed,
+            inline_elapsed.as_secs_f64() * 1_000_000.0 / 2000.0
+        );
     }
 }

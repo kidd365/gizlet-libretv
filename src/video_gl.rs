@@ -154,6 +154,7 @@ struct EglDmaBufApi {
 struct CompiledShader {
     shader: ffi::Shader,
     loc_color_mode: c_int,
+    last_color_mode: Option<c_int>,
 }
 
 struct GlRuntime {
@@ -464,6 +465,7 @@ impl GlRuntime {
                     CompiledShader {
                         shader,
                         loc_color_mode: loc_color,
+                        last_color_mode: None,
                     }
                 },
             );
@@ -494,6 +496,7 @@ impl GlRuntime {
                     Some(CompiledShader {
                         shader,
                         loc_color_mode: loc_color,
+                        last_color_mode: None,
                     })
                 },
             );
@@ -561,6 +564,14 @@ fn with_gl_runtime<R>(f: impl FnOnce(&GlRuntime) -> R) -> Option<R> {
         let mut borrow = cell.borrow_mut();
         let rt = borrow.get_or_insert_with(GlRuntime::init);
         rt.as_ref().map(f)
+    })
+}
+
+fn with_gl_runtime_mut<R>(f: impl FnOnce(&mut GlRuntime) -> R) -> Option<R> {
+    GL_RUNTIME.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let rt = borrow.get_or_insert_with(GlRuntime::init);
+        rt.as_mut().map(f)
     })
 }
 
@@ -673,9 +684,10 @@ impl VideoDraw {
             } => {
                 let dst = painter_rect(painter, x, y, width, height);
                 let alpha = (255.0 * painter.opacity.clamp(0.0, 1.0)).round() as u8;
-                with_gl_runtime(|rt| {
-                    let Some(sh) = rt.nv12 else { return };
-                    draw_yuv_shader(rt, sh, y_tex, uv_tex, 0, tex_w, tex_h, color_mode, dst, alpha);
+                with_gl_runtime_mut(|rt| {
+                    let gl = &rt.gl;
+                    let Some(sh) = rt.nv12.as_mut() else { return };
+                    draw_yuv_shader(gl, sh, y_tex, uv_tex, 0, tex_w, tex_h, color_mode, dst, alpha);
                 });
             }
             VideoDrawKind::I420 {
@@ -688,9 +700,10 @@ impl VideoDraw {
             } => {
                 let dst = painter_rect(painter, x, y, width, height);
                 let alpha = (255.0 * painter.opacity.clamp(0.0, 1.0)).round() as u8;
-                with_gl_runtime(|rt| {
-                    let Some(sh) = rt.i420 else { return };
-                    draw_yuv_shader(rt, sh, y_tex, u_tex, v_tex, tex_w, tex_h, color_mode, dst, alpha);
+                with_gl_runtime_mut(|rt| {
+                    let gl = &rt.gl;
+                    let Some(sh) = rt.i420.as_mut() else { return };
+                    draw_yuv_shader(gl, sh, y_tex, u_tex, v_tex, tex_w, tex_h, color_mode, dst, alpha);
                 });
             }
             VideoDrawKind::DmaBuf { ext_tex } => {
@@ -751,8 +764,8 @@ fn painter_rect(painter: &Painter, x: f32, y: f32, w: f32, h: f32) -> ffi::Recta
 
 #[allow(clippy::too_many_arguments)]
 fn draw_yuv_shader(
-    rt: &GlRuntime,
-    sh: CompiledShader,
+    gl: &GlApi,
+    sh: &mut CompiledShader,
     tex0: c_uint,
     tex1: c_uint,
     tex2: c_uint,
@@ -781,21 +794,22 @@ fn draw_yuv_shader(
     unsafe {
         ffi::rlDrawRenderBatchActive();
         ffi::BeginShaderMode(sh.shader);
-        if sh.loc_color_mode >= 0 {
+        if sh.loc_color_mode >= 0 && sh.last_color_mode != Some(color_mode) {
             ffi::SetShaderValue(
                 sh.shader,
                 sh.loc_color_mode,
                 (&color_mode as *const c_int).cast(),
                 ffi::ShaderUniformDataType::SHADER_UNIFORM_INT as c_int,
             );
+            sh.last_color_mode = Some(color_mode);
         }
-        (rt.gl.active_texture)(GL_TEXTURE1);
-        (rt.gl.bind_texture)(GL_TEXTURE_2D, tex1);
+        (gl.active_texture)(GL_TEXTURE1);
+        (gl.bind_texture)(GL_TEXTURE_2D, tex1);
         if tex2 != 0 {
-            (rt.gl.active_texture)(GL_TEXTURE2);
-            (rt.gl.bind_texture)(GL_TEXTURE_2D, tex2);
+            (gl.active_texture)(GL_TEXTURE2);
+            (gl.bind_texture)(GL_TEXTURE_2D, tex2);
         }
-        (rt.gl.active_texture)(GL_TEXTURE0);
+        (gl.active_texture)(GL_TEXTURE0);
         ffi::DrawTexturePro(
             carrier,
             src,
@@ -812,12 +826,12 @@ fn draw_yuv_shader(
         ffi::rlDrawRenderBatchActive();
         ffi::EndShaderMode();
         if tex2 != 0 {
-            (rt.gl.active_texture)(GL_TEXTURE2);
-            (rt.gl.bind_texture)(GL_TEXTURE_2D, 0);
+            (gl.active_texture)(GL_TEXTURE2);
+            (gl.bind_texture)(GL_TEXTURE_2D, 0);
         }
-        (rt.gl.active_texture)(GL_TEXTURE1);
-        (rt.gl.bind_texture)(GL_TEXTURE_2D, 0);
-        (rt.gl.active_texture)(GL_TEXTURE0);
+        (gl.active_texture)(GL_TEXTURE1);
+        (gl.bind_texture)(GL_TEXTURE_2D, 0);
+        (gl.active_texture)(GL_TEXTURE0);
     }
 }
 
@@ -908,83 +922,9 @@ impl VideoSurface {
         let result = with_gl_runtime(|rt| {
             let egl = rt.egl.as_ref()?;
             let _ = rt.external?;
-            let plane_tags = [
-                (
-                    EGL_DMA_BUF_PLANE0_FD_EXT,
-                    EGL_DMA_BUF_PLANE0_OFFSET_EXT,
-                    EGL_DMA_BUF_PLANE0_PITCH_EXT,
-                    EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT,
-                    EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT,
-                ),
-                (
-                    EGL_DMA_BUF_PLANE1_FD_EXT,
-                    EGL_DMA_BUF_PLANE1_OFFSET_EXT,
-                    EGL_DMA_BUF_PLANE1_PITCH_EXT,
-                    EGL_DMA_BUF_PLANE1_MODIFIER_LO_EXT,
-                    EGL_DMA_BUF_PLANE1_MODIFIER_HI_EXT,
-                ),
-                (
-                    EGL_DMA_BUF_PLANE2_FD_EXT,
-                    EGL_DMA_BUF_PLANE2_OFFSET_EXT,
-                    EGL_DMA_BUF_PLANE2_PITCH_EXT,
-                    EGL_DMA_BUF_PLANE2_MODIFIER_LO_EXT,
-                    EGL_DMA_BUF_PLANE2_MODIFIER_HI_EXT,
-                ),
-            ];
             let has_mod = egl.supports_modifiers
                 && frame.dmabuf_modifier != abi::DRM_FORMAT_MOD_INVALID;
-            let build_attribs = |include_mod: bool| -> Option<Vec<c_int>> {
-                let mut attribs = Vec::with_capacity(32);
-                attribs.extend_from_slice(&[
-                    EGL_WIDTH,
-                    width,
-                    EGL_HEIGHT,
-                    height,
-                    EGL_LINUX_DRM_FOURCC_EXT,
-                    frame.dmabuf_fourcc as c_int,
-                ]);
-                for p in 0..frame.dmabuf_num_planes as usize {
-                    let fd = frame.dmabuf_fds[p];
-                    if fd < 0 {
-                        return None;
-                    }
-                    let (t_fd, t_off, t_pitch, t_mod_lo, t_mod_hi) = plane_tags[p];
-                    attribs.extend_from_slice(&[
-                        t_fd,
-                        fd,
-                        t_off,
-                        frame.dmabuf_offsets[p] as c_int,
-                        t_pitch,
-                        frame.dmabuf_strides[p] as c_int,
-                    ]);
-                    if include_mod {
-                        attribs.extend_from_slice(&[
-                            t_mod_lo,
-                            (frame.dmabuf_modifier & 0xffff_ffff) as u32 as c_int,
-                            t_mod_hi,
-                            (frame.dmabuf_modifier >> 32) as u32 as c_int,
-                        ]);
-                    }
-                }
-                attribs.extend_from_slice(&[
-                    EGL_YUV_COLOR_SPACE_HINT_EXT,
-                    if frame.color_flags & abi::COLOR_BT709 != 0 {
-                        EGL_ITU_REC709_EXT
-                    } else {
-                        EGL_ITU_REC601_EXT
-                    },
-                    EGL_SAMPLE_RANGE_HINT_EXT,
-                    if frame.color_flags & abi::COLOR_FULL_RANGE != 0 {
-                        EGL_YUV_FULL_RANGE_EXT
-                    } else {
-                        EGL_YUV_NARROW_RANGE_EXT
-                    },
-                    EGL_NONE,
-                ]);
-                Some(attribs)
-            };
-
-            let attribs = build_attribs(has_mod)?;
+            let (attribs, _) = build_dmabuf_attribs(frame, width, height, has_mod)?;
             let mut image = unsafe {
                 (egl.create_image)(
                     egl.display,
@@ -995,7 +935,7 @@ impl VideoSurface {
                 )
             };
             if image.is_null() && has_mod && frame.dmabuf_modifier == 0 {
-                if let Some(linear_attribs) = build_attribs(false) {
+                if let Some((linear_attribs, _)) = build_dmabuf_attribs(frame, width, height, false) {
                     image = unsafe {
                         (egl.create_image)(
                             egl.display,
@@ -1011,7 +951,8 @@ impl VideoSurface {
                 return None;
             }
             let slot = &mut self.dmabuf[next_idx];
-            if slot.tex == 0 {
+            let newly_created = slot.tex == 0;
+            if newly_created {
                 unsafe { (rt.gl.gen_textures)(1, &mut slot.tex) };
             }
             if slot.tex == 0 {
@@ -1020,18 +961,20 @@ impl VideoSurface {
             }
             unsafe {
                 (rt.gl.bind_texture)(GL_TEXTURE_EXTERNAL_OES, slot.tex);
-                (rt.gl.tex_parameteri)(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-                (rt.gl.tex_parameteri)(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-                (rt.gl.tex_parameteri)(
-                    GL_TEXTURE_EXTERNAL_OES,
-                    GL_TEXTURE_WRAP_S,
-                    GL_CLAMP_TO_EDGE,
-                );
-                (rt.gl.tex_parameteri)(
-                    GL_TEXTURE_EXTERNAL_OES,
-                    GL_TEXTURE_WRAP_T,
-                    GL_CLAMP_TO_EDGE,
-                );
+                if newly_created {
+                    (rt.gl.tex_parameteri)(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+                    (rt.gl.tex_parameteri)(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+                    (rt.gl.tex_parameteri)(
+                        GL_TEXTURE_EXTERNAL_OES,
+                        GL_TEXTURE_WRAP_S,
+                        GL_CLAMP_TO_EDGE,
+                    );
+                    (rt.gl.tex_parameteri)(
+                        GL_TEXTURE_EXTERNAL_OES,
+                        GL_TEXTURE_WRAP_T,
+                        GL_CLAMP_TO_EDGE,
+                    );
+                }
                 (egl.target_texture_2d)(GL_TEXTURE_EXTERNAL_OES, image);
                 (rt.gl.bind_texture)(GL_TEXTURE_EXTERNAL_OES, 0);
             }
@@ -1095,6 +1038,7 @@ impl VideoSurface {
             if realloc {
                 allocate_planar_slot(&rt.gl, slot, width, height, abi::PIXEL_NV12);
             }
+            unsafe { (rt.gl.pixel_storei)(GL_UNPACK_ALIGNMENT, 1) };
             upload_plane_2d(
                 &rt.gl,
                 rt.supports_unpack_row_length,
@@ -1125,6 +1069,10 @@ impl VideoSurface {
                 frame.strides[1],
                 realloc,
             );
+            unsafe {
+                (rt.gl.pixel_storei)(GL_UNPACK_ALIGNMENT, 4);
+                (rt.gl.bind_texture)(GL_TEXTURE_2D, 0);
+            }
             Some((slot.tex[0], slot.tex[1]))
         });
         let Some(Some((y_tex, uv_tex))) = uploaded else {
@@ -1178,6 +1126,7 @@ impl VideoSurface {
             if realloc {
                 allocate_planar_slot(&rt.gl, slot, width, height, abi::PIXEL_I420);
             }
+            unsafe { (rt.gl.pixel_storei)(GL_UNPACK_ALIGNMENT, 1) };
             upload_plane_2d(
                 &rt.gl,
                 rt.supports_unpack_row_length,
@@ -1223,6 +1172,10 @@ impl VideoSurface {
                 frame.strides[2],
                 realloc,
             );
+            unsafe {
+                (rt.gl.pixel_storei)(GL_UNPACK_ALIGNMENT, 4);
+                (rt.gl.bind_texture)(GL_TEXTURE_2D, 0);
+            }
             Some((slot.tex[0], slot.tex[1], slot.tex[2]))
         });
         let Some(Some((y_tex, u_tex, v_tex))) = uploaded else {
@@ -1382,6 +1335,103 @@ fn allocate_planar_slot(gl: &GlApi, slot: &mut PlanarSlot, width: i32, height: i
     slot.format = format;
 }
 
+fn build_dmabuf_attribs(
+    frame: &Frame,
+    width: c_int,
+    height: c_int,
+    include_mod: bool,
+) -> Option<([c_int; 44], usize)> {
+    const PLANE_TAGS: [(c_int, c_int, c_int, c_int, c_int); 3] = [
+        (
+            EGL_DMA_BUF_PLANE0_FD_EXT,
+            EGL_DMA_BUF_PLANE0_OFFSET_EXT,
+            EGL_DMA_BUF_PLANE0_PITCH_EXT,
+            EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT,
+            EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT,
+        ),
+        (
+            EGL_DMA_BUF_PLANE1_FD_EXT,
+            EGL_DMA_BUF_PLANE1_OFFSET_EXT,
+            EGL_DMA_BUF_PLANE1_PITCH_EXT,
+            EGL_DMA_BUF_PLANE1_MODIFIER_LO_EXT,
+            EGL_DMA_BUF_PLANE1_MODIFIER_HI_EXT,
+        ),
+        (
+            EGL_DMA_BUF_PLANE2_FD_EXT,
+            EGL_DMA_BUF_PLANE2_OFFSET_EXT,
+            EGL_DMA_BUF_PLANE2_PITCH_EXT,
+            EGL_DMA_BUF_PLANE2_MODIFIER_LO_EXT,
+            EGL_DMA_BUF_PLANE2_MODIFIER_HI_EXT,
+        ),
+    ];
+    let n_planes = frame.dmabuf_num_planes as usize;
+    if n_planes == 0 || n_planes > 3 {
+        return None;
+    }
+    let mut attribs = [EGL_NONE; 44];
+    let mut len = 0usize;
+    let push_pair = |buf: &mut [c_int; 44], len: &mut usize, k: c_int, v: c_int| {
+        buf[*len] = k;
+        buf[*len + 1] = v;
+        *len += 2;
+    };
+    push_pair(&mut attribs, &mut len, EGL_WIDTH, width);
+    push_pair(&mut attribs, &mut len, EGL_HEIGHT, height);
+    push_pair(
+        &mut attribs,
+        &mut len,
+        EGL_LINUX_DRM_FOURCC_EXT,
+        frame.dmabuf_fourcc as c_int,
+    );
+    for p in 0..n_planes {
+        let fd = frame.dmabuf_fds[p];
+        if fd < 0 {
+            return None;
+        }
+        let (t_fd, t_off, t_pitch, t_mod_lo, t_mod_hi) = PLANE_TAGS[p];
+        push_pair(&mut attribs, &mut len, t_fd, fd);
+        push_pair(&mut attribs, &mut len, t_off, frame.dmabuf_offsets[p] as c_int);
+        push_pair(&mut attribs, &mut len, t_pitch, frame.dmabuf_strides[p] as c_int);
+        if include_mod {
+            push_pair(
+                &mut attribs,
+                &mut len,
+                t_mod_lo,
+                (frame.dmabuf_modifier & 0xffff_ffff) as u32 as c_int,
+            );
+            push_pair(
+                &mut attribs,
+                &mut len,
+                t_mod_hi,
+                (frame.dmabuf_modifier >> 32) as u32 as c_int,
+            );
+        }
+    }
+    push_pair(
+        &mut attribs,
+        &mut len,
+        EGL_YUV_COLOR_SPACE_HINT_EXT,
+        if frame.color_flags & abi::COLOR_BT709 != 0 {
+            EGL_ITU_REC709_EXT
+        } else {
+            EGL_ITU_REC601_EXT
+        },
+    );
+    push_pair(
+        &mut attribs,
+        &mut len,
+        EGL_SAMPLE_RANGE_HINT_EXT,
+        if frame.color_flags & abi::COLOR_FULL_RANGE != 0 {
+            EGL_YUV_FULL_RANGE_EXT
+        } else {
+            EGL_YUV_NARROW_RANGE_EXT
+        },
+    );
+    attribs[len] = EGL_NONE;
+    len += 1;
+    Some((attribs, len))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn upload_plane_2d(
     gl: &GlApi,
@@ -1414,7 +1464,6 @@ fn upload_plane_2d(
     };
     unsafe {
         (gl.bind_texture)(GL_TEXTURE_2D, tex);
-        (gl.pixel_storei)(GL_UNPACK_ALIGNMENT, 1);
         if supports_row_length {
             (gl.pixel_storei)(GL_UNPACK_ROW_LENGTH, unpack_row_pixels);
         }
@@ -1446,8 +1495,6 @@ fn upload_plane_2d(
         if supports_row_length && unpack_row_pixels != 0 {
             (gl.pixel_storei)(GL_UNPACK_ROW_LENGTH, 0);
         }
-        (gl.pixel_storei)(GL_UNPACK_ALIGNMENT, 4);
-        (gl.bind_texture)(GL_TEXTURE_2D, 0);
     }
 }
 
@@ -1486,5 +1533,46 @@ mod tests {
         assert!(!validate_plane(buf.as_ptr(), 64, 10, 12, 4));
         assert!(!validate_plane(buf.as_ptr(), 50, 16, 12, 4));
         assert!(!validate_plane(ptr::null(), 64, 16, 12, 4));
+    }
+
+    #[test]
+    #[ignore]
+    fn perf_bench_dmabuf_attribs() {
+        use std::time::Instant;
+        let frame = abi::Frame {
+            pixel_format: abi::PIXEL_DMABUF,
+            color_flags: abi::COLOR_BT709,
+            width: 1280,
+            height: 720,
+            aspect: 16.0 / 9.0,
+            pts_ns: 0,
+            position_ms: 0,
+            period_ns: 33_333_333,
+            discontinuity: false,
+            planes: [ptr::null(); 3],
+            plane_lens: [0; 3],
+            strides: [0; 3],
+            dmabuf_fourcc: 0x3231_564e,
+            dmabuf_modifier: 0x0100_0000_0000_0001,
+            dmabuf_num_planes: 2,
+            dmabuf_fds: [11, 12, -1],
+            dmabuf_offsets: [0, 921_600, 0],
+            dmabuf_strides: [1280, 1280, 0],
+            sample_ref: ptr::null_mut(),
+        };
+        let t0 = Instant::now();
+        let mut acc = 0i64;
+        for _ in 0..500_000 {
+            let (attribs, len) = build_dmabuf_attribs(&frame, 1280, 720, true).unwrap();
+            acc += attribs[0] as i64 + len as i64;
+            std::hint::black_box(&attribs[..len]);
+        }
+        let elapsed = t0.elapsed();
+        std::hint::black_box(acc);
+        eprintln!(
+            "BENCH dmabuf_attribs_500k: {:?} ({:.1} ns/frame)",
+            elapsed,
+            elapsed.as_nanos() as f64 / 500_000.0
+        );
     }
 }

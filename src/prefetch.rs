@@ -42,9 +42,35 @@ struct Playlist {
     indices: HashMap<Url, usize>,
 }
 
+#[derive(Clone)]
+pub(crate) struct SharedBytes(Arc<Vec<u8>>);
+
+impl SharedBytes {
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+}
+
+impl AsRef<[u8]> for SharedBytes {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+}
+
+impl std::ops::Deref for SharedBytes {
+    type Target = [u8];
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.0.as_slice()
+    }
+}
+
 enum Segment {
     Downloading,
-    Ready(Arc<[u8]>),
+    Ready(SharedBytes),
     Unavailable,
 }
 
@@ -91,7 +117,7 @@ impl Prefetch {
         self.shared.changed.notify_all();
     }
 
-    pub(crate) fn segment(&self, url: &Url) -> Option<Arc<[u8]>> {
+    pub(crate) fn segment(&self, url: &Url) -> Option<SharedBytes> {
         let mut state = self.shared.state.lock().ok()?;
         if state.stopped || state.workers == 0 {
             return None;
@@ -247,7 +273,7 @@ fn worker(shared: &Shared, http: &ureq::Agent) {
     }
 }
 
-fn fetch(http: &ureq::Agent, url: &Url) -> Option<Arc<[u8]>> {
+fn fetch(http: &ureq::Agent, url: &Url) -> Option<SharedBytes> {
     let response = http
         .get(url.as_str())
         .header("Accept-Encoding", "identity")
@@ -281,7 +307,7 @@ fn fetch(http: &ureq::Agent, url: &Url) -> Option<Arc<[u8]>> {
     {
         return None;
     }
-    Some(Arc::from(data))
+    Some(SharedBytes(Arc::new(data)))
 }
 
 #[cfg(test)]
@@ -362,7 +388,7 @@ mod tests {
             ..State::default()
         };
         // Fill 4 segments x 3.2 MiB = 12.8 MiB (> MAX_CACHE_BYTES = 12 MiB).
-        let big = Arc::<[u8]>::from(vec![0x47; 3_200_000]);
+        let big = SharedBytes(Arc::new(vec![0x47; 3_200_000]));
         for idx in 0..4 {
             state.entries.insert(idx, Segment::Ready(big.clone()));
         }
@@ -374,5 +400,26 @@ mod tests {
         state.entries.retain(|entry, _| *entry >= 4);
         let job = state.next_job().expect("lookahead resumes once cache drains");
         assert_eq!(job.index, 4);
+    }
+
+    #[test]
+    #[ignore]
+    fn perf_bench_prefetch_4mb_wrap() {
+        let mut raw = vec![0x47u8; 4 * 1024 * 1024];
+        raw[1024] = 0x55;
+        let t0 = Instant::now();
+        for _ in 0..100 {
+            let owned = raw.clone();
+            let seg = Segment::Ready(SharedBytes(Arc::new(owned)));
+            if let Segment::Ready(buf) = seg {
+                std::hint::black_box(buf[1024]);
+            }
+        }
+        let elapsed = t0.elapsed();
+        eprintln!(
+            "BENCH prefetch_4mb_wrap_100x: {:?} ({:.3} ms/op)",
+            elapsed,
+            elapsed.as_secs_f64() * 1000.0 / 100.0
+        );
     }
 }

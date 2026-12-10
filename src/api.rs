@@ -1,6 +1,8 @@
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::io::Read;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use url::Url;
 
@@ -113,16 +115,16 @@ pub struct Detail {
     pub synopsis: Option<String>,
 }
 
+pub fn is_valid_http_url(url: &Url) -> bool {
+    matches!(url.scheme(), "http" | "https")
+        && url.host().is_some()
+        && url.username().is_empty()
+        && url.password().is_none()
+}
+
 pub fn http_url(text: &str) -> Option<Url> {
     let url = Url::parse(text.trim()).ok()?;
-    if !matches!(url.scheme(), "http" | "https")
-        || url.host().is_none()
-        || !url.username().is_empty()
-        || url.password().is_some()
-    {
-        return None;
-    }
-    Some(url)
+    is_valid_http_url(&url).then_some(url)
 }
 
 pub fn server_url(text: &str) -> Result<Url, Error> {
@@ -134,21 +136,70 @@ pub fn server_url(text: &str) -> Result<Url, Error> {
 }
 
 pub fn agent(timeout: Duration) -> ureq::Agent {
-    ureq::Agent::config_builder()
-        .max_redirects(0)
-        .http_status_as_error(false)
-        .timeout_global(Some(timeout))
-        .build()
-        .into()
+    shared_agent(timeout)
+}
+
+pub fn shared_agent(timeout: Duration) -> ureq::Agent {
+    shared_redirect_agent(timeout, 0)
 }
 
 pub fn redirect_agent(timeout: Duration, max_redirects: u32) -> ureq::Agent {
+    shared_redirect_agent(timeout, max_redirects)
+}
+
+pub fn shared_redirect_agent(timeout: Duration, max_redirects: u32) -> ureq::Agent {
+    static POOL: OnceLock<Mutex<HashMap<(u64, u32), ureq::Agent>>> = OnceLock::new();
+    let pool = POOL.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = (timeout.as_millis() as u64, max_redirects);
+    if let Ok(mut guard) = pool.lock() {
+        return guard
+            .entry(key)
+            .or_insert_with(|| {
+                ureq::Agent::config_builder()
+                    .max_redirects(max_redirects)
+                    .http_status_as_error(false)
+                    .timeout_global(Some(timeout))
+                    .build()
+                    .into()
+            })
+            .clone();
+    }
     ureq::Agent::config_builder()
         .max_redirects(max_redirects)
         .http_status_as_error(false)
         .timeout_global(Some(timeout))
         .build()
         .into()
+}
+
+pub fn read_body_limited(
+    response: ureq::http::Response<ureq::Body>,
+    limit: u64,
+) -> Result<Vec<u8>, Error> {
+    let cap = response
+        .headers()
+        .get("content-length")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|len| len.trim().parse::<u64>().ok())
+        .map(|len| (len + 1).min(limit + 1) as usize)
+        .unwrap_or(0);
+    let mut bytes = Vec::with_capacity(cap);
+    response
+        .into_body()
+        .into_reader()
+        .take(limit + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| {
+            if error.kind() == std::io::ErrorKind::TimedOut {
+                Error::Timeout
+            } else {
+                Error::Network
+            }
+        })?;
+    if bytes.len() as u64 > limit {
+        return Err(Error::InvalidResponse);
+    }
+    Ok(bytes)
 }
 
 pub fn stream_agent() -> ureq::Agent {
@@ -336,22 +387,7 @@ fn check_status(status: u16) -> Result<(), Error> {
 
 fn decode<T: DeserializeOwned>(response: ureq::http::Response<ureq::Body>) -> Result<T, Error> {
     check_status(response.status().as_u16())?;
-    let mut bytes = Vec::new();
-    response
-        .into_body()
-        .into_reader()
-        .take(API_LIMIT + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|error| {
-            if error.kind() == std::io::ErrorKind::TimedOut {
-                Error::Timeout
-            } else {
-                Error::Network
-            }
-        })?;
-    if bytes.len() as u64 > API_LIMIT {
-        return Err(Error::InvalidResponse);
-    }
+    let bytes = read_body_limited(response, API_LIMIT)?;
     serde_json::from_slice(&bytes).map_err(|_| Error::InvalidResponse)
 }
 
