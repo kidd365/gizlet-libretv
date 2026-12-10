@@ -1,5 +1,5 @@
 id = "io.github.kidd365.libretv"
-name = "掌帧"
+name = "影盒"
 version = "0.2.17"
 description = "Browse a live poster wall on launch and stream from your own Baidu Netdisk, Quark Drive, or LibreTV server on Gizlet OS. Sign in by phone QR code with Chinese Pinyin search, auto-next episodes, and 480p/720p/original playback."
 runtime = 1
@@ -19,8 +19,8 @@ screenshots = [
 ]
 
 [names]
-zh-CN = "掌帧"
-en = "PalmReel"
+zh-CN = "影盒"
+en = "CineBox"
 
 [descriptions]
 zh-CN = "在掌机首页浏览已保存的点播源，收藏影片和单集，支持手机扫码测源、百度网盘、夸克网盘与自建 LibreTV 播放。"

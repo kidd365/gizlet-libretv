@@ -47,9 +47,9 @@ const BTN_MODE: usize = 0x13c;
 
 pub(crate) fn app_name(english: bool) -> &'static str {
     if english {
-        "PalmReel"
+        "CineBox"
     } else {
-        "掌帧"
+        "影盒"
     }
 }
 
@@ -619,13 +619,15 @@ pub(crate) struct Active {
     pub last_saved: Instant,
     pub hud_visible_until: Option<Instant>,
     pub hud_was_shown: bool,
+    pub drawer_open: bool,
+    pub drawer_tab: u8,
     pub auto_next_at: Option<Instant>,
     pub last_countdown_sec: Option<u64>,
 }
 
 impl Active {
     pub(crate) fn hud_shown(&self) -> bool {
-        if self.media.error.is_some() || self.media.ended() {
+        if self.media.error.is_some() || self.media.ended() || self.drawer_open {
             return true;
         }
         if self.media.paused
@@ -779,6 +781,7 @@ pub(crate) struct App {
     pub(crate) cloud_accounts: Accounts,
     pub(crate) route: Route,
     pub(crate) tab: Tab,
+    pub(crate) rail_expanded: bool,
     detail_origin: Route,
     play_origin: Route,
     qr_origin: Route,
@@ -859,6 +862,8 @@ pub(crate) struct App {
 pub(crate) enum Msg {
     Back,
     Tab(Tab),
+    TabDelta(i8),
+    ToggleRail,
     SelectCategory(Category),
     OpenHomeSources,
     CloseHomeSources,
@@ -907,6 +912,11 @@ pub(crate) enum Msg {
     Pause,
     Skip(i8),
     ToggleHud,
+    TogglePlayerDrawer,
+    PlayerDrawerTab(i8),
+    SetPlayerDrawerTab(u8),
+    SetQuality(cloud::Quality),
+    PlayCloudSibling(usize),
     ReplayVideo,
     RetryPlayback,
     RetryWithProxy,
@@ -949,6 +959,7 @@ impl App {
             cloud_accounts,
             route: Route::Home,
             tab: Tab::Discover,
+            rail_expanded: false,
             detail_origin: Route::Home,
             play_origin: Route::Home,
             qr_origin: Route::Home,
@@ -3195,6 +3206,8 @@ impl App {
             last_saved: Instant::now(),
             hud_visible_until: Some(Instant::now() + HUD_TIMEOUT),
             hud_was_shown: true,
+            drawer_open: false,
+            drawer_tab: 0,
             auto_next_at: None,
             last_countdown_sec: None,
         });
@@ -3253,6 +3266,7 @@ impl App {
             active.last_saved = Instant::now();
             active.hud_visible_until = Some(Instant::now() + HUD_TIMEOUT);
             active.hud_was_shown = true;
+            active.drawer_open = false;
             active.auto_next_at = None;
             active.last_countdown_sec = None;
         }
@@ -3288,6 +3302,7 @@ impl App {
             active.last_saved = Instant::now();
             active.hud_visible_until = Some(Instant::now() + HUD_TIMEOUT);
             active.hud_was_shown = true;
+            active.drawer_open = false;
             active.auto_next_at = None;
             active.last_countdown_sec = None;
         }
@@ -3480,6 +3495,8 @@ impl rayui::App for App {
                 Route::Home => {
                     if self.home_source_picker_open {
                         self.home_source_picker_open = false;
+                    } else if self.rail_expanded {
+                        self.rail_expanded = false;
                     } else if self.tab == Tab::Baidu && self.cloud_pane(Provider::Baidu).can_go_up()
                     {
                         self.cloud_up(Provider::Baidu);
@@ -3521,6 +3538,13 @@ impl rayui::App for App {
                     self.notice = None;
                 }
                 Route::Playback => {
+                    if let Some(active) = self.active.as_mut() {
+                        if active.drawer_open {
+                            active.drawer_open = false;
+                            active.show_hud(HUD_TIMEOUT);
+                            return;
+                        }
+                    }
                     self.record();
                     self.active = None;
                     self.route = self.play_origin;
@@ -3528,6 +3552,7 @@ impl rayui::App for App {
             },
             Msg::Tab(tab) => {
                 self.home_source_picker_open = false;
+                self.rail_expanded = false;
                 self.tab = tab;
                 self.route = Route::Home;
                 self.notice = None;
@@ -3550,6 +3575,37 @@ impl rayui::App for App {
                     Tab::Favorites | Tab::Recent => self.enqueue_favorite_and_recent_covers(),
                     Tab::Settings => {}
                 }
+            }
+            Msg::TabDelta(delta) => {
+                let count = 6isize;
+                let next = (self.tab.index() as isize + isize::from(delta)).rem_euclid(count) as usize;
+                let target = Tab::from_index(next);
+                self.home_source_picker_open = false;
+                self.tab = target;
+                self.route = Route::Home;
+                self.notice = None;
+                match target {
+                    Tab::Discover => {
+                        if self.is_vod_home_active() {
+                            if let Some(items) =
+                                self.current_vod_page().map(|page| page.items.clone())
+                            {
+                                self.enqueue_vod_covers(&items);
+                            } else if !self.vod_loading {
+                                self.load_vod_home(false);
+                            }
+                        } else {
+                            self.ensure_hot_discover_loaded();
+                        }
+                    }
+                    Tab::Baidu => self.ensure_cloud_loaded(Provider::Baidu),
+                    Tab::Quark => self.ensure_cloud_loaded(Provider::Quark),
+                    Tab::Favorites | Tab::Recent => self.enqueue_favorite_and_recent_covers(),
+                    Tab::Settings => {}
+                }
+            }
+            Msg::ToggleRail => {
+                self.rail_expanded = !self.rail_expanded;
             }
             Msg::SelectCategory(category) => self.select_hot_category(category),
             Msg::OpenHomeSources => {
@@ -3923,7 +3979,108 @@ impl rayui::App for App {
             }
             Msg::ToggleHud => {
                 if let Some(active) = self.active.as_mut() {
+                    if active.drawer_open {
+                        active.drawer_open = false;
+                    }
                     active.toggle_hud();
+                }
+            }
+            Msg::TogglePlayerDrawer => {
+                if let Some(active) = self.active.as_mut() {
+                    active.drawer_open = !active.drawer_open;
+                    active.show_hud(HUD_TIMEOUT);
+                }
+            }
+            Msg::PlayerDrawerTab(delta) => {
+                if let Some(active) = self.active.as_mut() {
+                    if active.drawer_open {
+                        active.drawer_tab = (active.drawer_tab as i8 + delta).rem_euclid(3) as u8;
+                    }
+                }
+            }
+            Msg::SetPlayerDrawerTab(tab) => {
+                if let Some(active) = self.active.as_mut() {
+                    active.drawer_tab = tab.min(2);
+                }
+            }
+            Msg::SetQuality(quality) => {
+                let changed = self.library.quality != quality;
+                self.library.quality = quality;
+                self.save();
+                let label = quality.label(self.english).to_owned();
+                self.show_toast(if self.english {
+                    format!("Quality: {label}")
+                } else {
+                    format!("画质：{label}")
+                });
+                if changed && self.active.as_ref().is_some_and(Active::is_cloud) {
+                    let cloud_info = self.active.as_ref().and_then(|active| match &active.source {
+                        PlaybackSource::Cloud {
+                            provider,
+                            item,
+                            folder_path,
+                            folder_name,
+                            siblings,
+                        } => Some((
+                            *provider,
+                            item.clone(),
+                            folder_path.clone(),
+                            folder_name.clone(),
+                            siblings.clone(),
+                            active.media.retry_position(),
+                        )),
+                        _ => None,
+                    });
+                    if let Some((provider, item, folder_path, folder_name, siblings, position_ms)) =
+                        cloud_info
+                    {
+                        self.record_in_memory();
+                        self.active = None;
+                        self.route = Route::Home;
+                        self.tab = Tab::for_provider(provider);
+                        self.resolve_cloud_video(
+                            provider,
+                            item,
+                            folder_path,
+                            folder_name,
+                            siblings,
+                            position_ms,
+                        );
+                    }
+                }
+            }
+            Msg::PlayCloudSibling(index) => {
+                let sibling_info = self.active.as_ref().and_then(|active| match &active.source {
+                    PlaybackSource::Cloud {
+                        provider,
+                        folder_path,
+                        folder_name,
+                        siblings,
+                        ..
+                    } => siblings.get(index).cloned().map(|item| {
+                        (
+                            *provider,
+                            item,
+                            folder_path.clone(),
+                            folder_name.clone(),
+                            siblings.clone(),
+                        )
+                    }),
+                    _ => None,
+                });
+                if let Some((provider, item, folder_path, folder_name, siblings)) = sibling_info {
+                    self.record();
+                    self.active = None;
+                    self.route = Route::Home;
+                    self.tab = Tab::for_provider(provider);
+                    self.resolve_cloud_video(
+                        provider,
+                        item,
+                        folder_path,
+                        folder_name,
+                        siblings,
+                        0,
+                    );
                 }
             }
             Msg::ReplayVideo => self.replay_video(),
@@ -4494,6 +4651,7 @@ mod tests {
             cloud_accounts: Accounts::default(),
             route: Route::Home,
             tab: Tab::Discover,
+            rail_expanded: false,
             detail_origin: Route::Home,
             play_origin: Route::Home,
             qr_origin: Route::Home,

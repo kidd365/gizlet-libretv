@@ -1,28 +1,28 @@
-# 掌帧（PalmReel）for Gizlet OS
+# 影盒（CineBox）for Gizlet OS
 
-Rust 编写的 R36S 掌机影视客户端。主页「发现」自动加载已保存的点播源片库。通过左上角「片源」列表选择首页片库，按 `L2` / `R2` 切换大类。应用也支持扫码登录自己的 **百度网盘** 和 **夸克网盘**，并兼容自建 LibreTV v2。
+Rust 编写的 R36S 掌机影视客户端。采用自动折叠左侧图标导航轨与随片微光影院界面，主页「发现」自动加载已保存的点播源片库。通过顶部「片源」列表选择首页片库，按 `L2` / `R2` 切换大类。应用也支持扫码登录自己的 **百度网盘** 和 **夸克网盘**，并兼容自建 LibreTV v2。
 
 ## 安装
 
 基准系统为 R36S V30 上的 Gizlet OS `v0.4.59` 及配套 Runtime 1。不同屏幕版本的 R36S 应先核对适用镜像。发行版与板型说明见 [Gizlet OS v0.4.59](https://github.com/gizlet/os/releases/tag/v0.4.59) 和 [R36 板级说明](https://github.com/gizlet/os/blob/v0.4.59/boards/gameconsole/r36/README.md)。
 
-已发布的版本可通过 **Gizlet Store** 安装。旧版安装可在同一商店条目中更新，应用 ID 仍为 `io.github.kidd365.libretv`。手动安装时，将 `./scripts/dev.sh package` 在 `dist/` 下生成的 `.gzl` 通过 SSH 或 TF 卡复制为掌机上的 `/home/PalmReel.gzl`，然后在掌机执行以下命令。
+已发布的版本可通过 **Gizlet Store** 安装。旧版安装可在同一商店条目中更新，应用 ID 仍为 `io.github.kidd365.libretv`。手动安装时，将 `./scripts/dev.sh package` 在 `dist/` 下生成的 `.gzl` 通过 SSH 或 TF 卡复制为掌机上的 `/home/CineBox.gzl`，然后在掌机执行以下命令。
 
 ```sh
-gizlet install /home/PalmReel.gzl
+gizlet install /home/CineBox.gzl
 gizlet start io.github.kidd365.libretv
 ```
 
-也可以安装后从 Launcher 选择 **掌帧**。
+也可以安装后从 Launcher 选择 **影盒**。
 
 ## 支持平台与限制
 
 - **Gizlet OS (`aarch64-unknown-linux-gnu`, `lite`)**：完整支持海报墙发现、百度/夸克网盘扫码登录、局域网伴侣页与 GStreamer 视频解码播放。
-- **为何不提供 Windows / macOS 桌面商店包**：掌帧的视频解码管线在运行时按需加载 Linux 共享库 `libgizlet_libretv_media.so`，并依赖 Gizlet OS Runtime 1 预置的 GStreamer 1.22（含 HLS / H.264 / AAC / ALSA 插件）与 `libraylib.so.600`，未在桌面端打包数百 MB 的 Windows/macOS GStreamer 运行时依赖，因此商店仅发布 Gizlet OS 掌机包。Linux 桌面仅用于开发预览与回归测试。
+- **为何不提供 Windows / macOS 桌面商店包**：影盒的视频解码管线在运行时按需加载 Linux 共享库 `libgizlet_libretv_media.so`，并依赖 Gizlet OS Runtime 1 预置的 GStreamer 1.22（含 HLS / H.264 / AAC / ALSA 插件）与 `libraylib.so.600`，未在桌面端打包数百 MB 的 Windows/macOS GStreamer 运行时依赖，因此商店仅发布 Gizlet OS 掌机包。Linux 桌面仅用于开发预览与回归测试。
 
 ## 核心功能
 
-- **掌机影院界面与完整封面适配**。采用暖影厅深色主题（`#FF9F7C` 暖珊瑚焦点、轻量卡片分层与统一 4 列海报墙），并依据缓存封面的实际宽高比自适应渲染（2:3 竖版封面完整铺满、横版封面按原比例居中置入暗色底衬，不再粗暴裁切预览图；无封面卡片自动呈现暖色首字微光占位）。
+- **自动折叠侧轨与随片微光影院**。采用左侧可折叠图标导航轨（默认紧凑收窄、点击左上角应用图标即可展开完整栏目与名称），大幅释放 4:3 纵向空间，让 4 列 2:3 全出血海报墙单屏完整呈现两排封面；背景随当前频道/影片色调柔和晕染微光，搭配纯白焦点框、顶部「继续看」一键续播条与完整封面宽高比自适应渲染。
 - **主页片库与紧凑筛选导航**。首页优先使用上次选过的点播源，否则使用已保存的第一项；片源列表只显示已配置的源。片源切换、分类标签、搜索与 `搜片` 按钮整合进顶部单行工具栏，按 `L2` / `R2` 切换大类，按方向键选择第二行细分分类。
 - **英雄选集页与四列剧集网格**。选集详情页顶部直接展示完整封面、片名/年份/清晰度、简介与「继续播放 / 立即播放」大按钮及收藏状态，下方采用紧凑 4 列单键选集网格（每页 16 集、`X` 键直接收藏/取消收藏当前焦点集、高亮上次观看集数），无需在繁琐的多余按钮间左右跳焦。
 - **收藏夹与最近记录缩略图卡片**。收藏夹和最近记录条目均展示 2:3 小尺寸封面缩略图，最近播放行下方附带对齐的渐变进度条与已看时长，支持一键直达选集或断点续播。
@@ -43,9 +43,9 @@ gizlet start io.github.kidd365.libretv
 | 方向键 | 在海报墙、网盘封面、剧集和屏幕键盘中移动焦点 |
 | A | 确认或切换播放与暂停 |
 | B | 返回（在网盘子目录或搜索结果中返回上一级；其他标签页返回「发现」；输入页删除字符；不会退出整个程序） |
-| FN | 随时按掌机 `FN` 键保存进度并退出掌帧 |
+| FN | 随时按掌机 `FN` 键保存进度并退出影盒 |
 | X | 搜片或盘内搜索。选集页收藏或取消收藏当前集，收藏夹移除当前项，播放网盘视频时切换画质 |
-| Y | 刷新片单或网盘目录；播放时切换下一集 / 下一个视频 |
+| Y | 刷新片单或网盘目录；播放时呼出/收起右侧悬浮三标签抽屉（选集 / 画质 / 解码信息） |
 | START | 打开「手机扫码配置」局域网页面；全屏播放时显示或隐藏控制栏 |
 | 左右方向键 | 在支持跳转的视频中后退或前进约 10 秒 |
 
@@ -102,7 +102,7 @@ gizlet run io.github.kidd365.libretv --probe
 LIBRETV_TRACE=1 gizlet run io.github.kidd365.libretv --smoke http://HOST:PORT/vod.m3u8
 ```
 
-安装应用后，把 `tools/handheld-check.sh` 和 `tools/sample-pss.sh` 一起复制到掌机的 `/home`。退出正在运行的掌帧，在掌机执行下方命令。`HOST:PORT` 填运行样片 HTTP 服务的电脑地址和端口。开发机可在样片目录运行 `python3 -m http.server 8000`。
+安装应用后，把 `tools/handheld-check.sh` 和 `tools/sample-pss.sh` 一起复制到掌机的 `/home`。退出正在运行的影盒，在掌机执行下方命令。`HOST:PORT` 填运行样片 HTTP 服务的电脑地址和端口。开发机可在样片目录运行 `python3 -m http.server 8000`。
 
 ```sh
 cd /home

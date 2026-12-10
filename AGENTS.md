@@ -1,6 +1,6 @@
-# PalmReel (掌帧)
+# CineBox (影盒)
 
-Handheld media discovery and personal cloud-drive video player for Gizlet OS (`640×480` R36S screen), combining an instant poster wall, QR login for Baidu Netdisk and Quark Drive, and LibreTV v2 / direct-source playback. Setup, controls, and key files are in [README.md](README.md).
+Handheld media discovery and personal cloud-drive video player for Gizlet OS (`640×480` R36S screen), combining a collapsible left-rail ambient poster wall, QR login for Baidu Netdisk and Quark Drive, and LibreTV v2 / direct-source playback. Setup, controls, and key files are in [README.md](README.md).
 
 ## Commands
 
@@ -8,7 +8,7 @@ Run these from the repository root. `./scripts/dev.sh test` must pass before eac
 
 | Command | Does |
 | --- | --- |
-| `./scripts/dev.sh run` | Builds the desktop media preview and opens PalmReel in a `640×480` window |
+| `./scripts/dev.sh run` | Builds the desktop media preview and opens CineBox in a `640×480` window |
 | `./scripts/dev.sh build` | Compiles the host binary and `libgizlet_libretv_media.so` with `--locked --features media` |
 | `./scripts/dev.sh test` | Runs Rust unit tests (`cargo test --locked --features media`) |
 | `./scripts/dev.sh package` | Writes the `.gzl` packages declared in `gizlet.toml` to `dist/` |
