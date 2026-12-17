@@ -235,16 +235,38 @@ impl FnExitWatcher {
     }
 }
 
+fn runtime_font_fallback(
+    configured: Option<&std::path::Path>,
+    plugins: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    let has_pair = |dir: &std::path::Path| {
+        dir.join("GizletSans-Regular.ttf").is_file() && dir.join("GizletSans-Bold.ttf").is_file()
+    };
+    if configured.is_some_and(has_pair) {
+        return None;
+    }
+    std::env::split_paths(plugins?)
+        .filter(|path| path.is_absolute() && path.ends_with("lib/gstreamer-1.0"))
+        .filter_map(|path| Some(path.parent()?.parent()?.join("share/fonts")))
+        .find(|dir| has_pair(dir))
+}
+
 fn main() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     unsafe {
         libc::mallopt(libc::M_ARENA_MAX, 2);
         libc::mallopt(libc::M_TRIM_THRESHOLD, 128 * 1024);
     }
+    if cfg!(feature = "gizlet-os") {
+        let configured = std::env::var_os("GIZLET_FONT_DIR").map(PathBuf::from);
+        let plugins = std::env::var_os("GST_PLUGIN_SYSTEM_PATH_1_0");
+        if let Some(fonts) = runtime_font_fallback(configured.as_deref(), plugins.as_deref()) {
+            std::env::set_var("GIZLET_FONT_DIR", fonts);
+        }
+    }
     let mut arguments = std::env::args().skip(1);
     let result = match arguments.next().as_deref() {
         None => {
-            std::env::remove_var("GIZLET_FONT_DIR");
             #[cfg(target_os = "linux")]
             unsafe {
                 libc::prctl(
@@ -5013,6 +5035,24 @@ mod tests {
             hot_ui_cache: std::cell::RefCell::new(super::HotUiCache::default()),
             details_ui_cache: std::cell::RefCell::new(super::DetailsUiCache::default()),
         }
+    }
+
+    #[test]
+    fn runtime_font_pair_prefers_launcher_then_recovers_from_runtime() {
+        let mut suffix = [0u8; 8];
+        getrandom::fill(&mut suffix).unwrap();
+        let root = std::env::temp_dir().join(format!("cinebox-fonts-{:016x}", u64::from_le_bytes(suffix)));
+        let fonts = root.join("share/fonts");
+        let plugins = root.join("lib/gstreamer-1.0");
+        let paths = std::env::join_paths([root.join("irrelevant"), plugins]).unwrap();
+        std::fs::create_dir_all(&fonts).unwrap();
+        std::fs::write(fonts.join("GizletSans-Regular.ttf"), []).unwrap();
+        assert_eq!(super::runtime_font_fallback(None, Some(&paths)), None);
+        std::fs::write(fonts.join("GizletSans-Bold.ttf"), []).unwrap();
+        assert_eq!(super::runtime_font_fallback(Some(&fonts), Some(&paths)), None);
+        assert_eq!(super::runtime_font_fallback(None, Some(&paths)), Some(fonts.clone()));
+        assert_eq!(super::runtime_font_fallback(Some(&root), Some(&paths)), Some(fonts));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

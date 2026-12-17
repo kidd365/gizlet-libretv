@@ -1336,6 +1336,8 @@ pub fn trace(message: std::fmt::Arguments<'_>) {
 }
 
 pub fn probe() -> Result<(), Error> {
+    let system_fonts = rayui::platform::fonts::Fonts::new(["影盒"]).has_phosphor();
+    println!("gizlet_sans={}", if system_fonts { "yes" } else { "no" });
     if let Some(runtime_tag) = std::env::var_os("GST_PLUGIN_SYSTEM_PATH_1_0")
         .map(PathBuf::from)
         .and_then(|plugins| {
