@@ -1,4 +1,5 @@
 mod media_abi;
+mod streams;
 
 use gst::prelude::*;
 use gst_video::VideoFrameExt;
@@ -576,6 +577,8 @@ fn extract_debug_hint(debug_text: &str, msg_text: &str) -> Option<String> {
 }
 
 struct Player {
+    streams: streams::Streams,
+    speed: f64,
     pipeline: gst::Pipeline,
     bus: gst::Bus,
     sink: gst_app::AppSink,
@@ -632,7 +635,11 @@ impl Player {
         pipeline.set_property("uri", uri);
         pipeline.set_property("video-sink", &video_sink);
         // native-video prevents playsink from inserting redundant software videoconvert/videoscale.
-        pipeline.set_property_from_str("flags", "soft-volume+audio+video+buffering+native-video");
+        let streams = streams::Streams::new(&pipeline);
+        pipeline.set_property_from_str("flags", "soft-volume+audio+video+text+buffering+native-video");
+        if let Ok(filter) = gst::ElementFactory::make("scaletempo").build() {
+            pipeline.set_property("audio-filter", filter);
+        }
         configure_presentation_clock(&pipeline, handheld);
         if smooth_vod {
             pipeline.set_property(
@@ -714,6 +721,8 @@ impl Player {
             .bus()
             .ok_or_else(|| "gst-playbin|missing pipeline bus".to_owned())?;
         let mut player = Self {
+            streams,
+            speed: 1.0,
             pipeline,
             bus,
             sink,
@@ -758,6 +767,8 @@ impl Player {
             let Some(message) = self.bus.pop() else { break };
             use gst::MessageView;
             match message.view() {
+                MessageView::StreamCollection(message) => self.streams.collect(&message.stream_collection(), &mut self.info),
+                MessageView::StreamsSelected(message) => self.streams.selected(&message.streams(), &mut self.info),
                 MessageView::Error(error) => {
                     let gerr = error.error();
                     let kind = if gerr.matches(gst::ResourceError::NotAuthorized) {
@@ -839,6 +850,7 @@ impl Player {
                 _ => {}
             }
         }
+        self.streams.poll(&mut self.info);
         if was_buffering != (self.info.buffering < 100) && trace_enabled() {
             eprintln!(
                 "libretv buffering={} position_ms={}",
@@ -1174,6 +1186,22 @@ impl Player {
 
     fn control(&mut self, command: u32, position: u64) -> bool {
         match command {
+            SELECT_AUDIO | SELECT_TEXT => self.streams.select(&self.pipeline, &mut self.info, command, position as usize),
+            TEXT_DELAY => {
+                self.streams.delay(position as i64);
+                true
+            }
+            SPEED if matches!(position, 75 | 100 | 125 | 150 | 200) => {
+                let Some(at) = self.pipeline.query_position::<gst::ClockTime>() else { return false };
+                let rate = position as f64 / 100.0;
+                let ok = self.seek_to(rate, at, gst::SeekFlags::ACCURATE);
+                if ok { self.speed = rate; }
+                ok
+            }
+            VOLUME => {
+                self.pipeline.set_property("volume", position.min(1000) as f64 / 1000.0);
+                true
+            }
             PAUSE | PLAY => {
                 self.wants_playback = command == PLAY;
                 self.last_delivered_pts = None;
@@ -1185,21 +1213,22 @@ impl Player {
                 } else {
                     gst::SeekFlags::KEY_UNIT
                 };
-                let result = self.pipeline.seek_simple(
-                    gst::SeekFlags::FLUSH | flags,
-                    gst::ClockTime::from_mseconds(position),
-                );
-                if result.is_ok() {
-                    self.info.flags &= !ENDED;
-                    self.info.buffering = 100;
-                    self.pending_preroll = false;
-                    self.last_query = None;
-                    self.last_delivered_pts = None;
-                }
-                result.is_ok()
+                self.seek_to(self.speed, gst::ClockTime::from_mseconds(position), flags)
             }
             _ => false,
         }
+    }
+
+    fn seek_to(&mut self, rate: f64, at: gst::ClockTime, flags: gst::SeekFlags) -> bool {
+        if self.pipeline.seek(rate, gst::SeekFlags::FLUSH | flags, gst::SeekType::Set, at,
+            gst::SeekType::None, gst::ClockTime::NONE).is_err() { return false; }
+        self.info.flags &= !ENDED;
+        self.info.buffering = 100;
+        self.info.caption.fill(0);
+        self.pending_preroll = false;
+        self.last_query = None;
+        self.last_delivered_pts = None;
+        true
     }
 
     fn decoder_summary(&self) -> String {
@@ -1236,6 +1265,66 @@ fn message(output: *mut c_char, capacity: usize, value: &str) {
 #[no_mangle]
 extern "C" fn libretv_media_version() -> u32 {
     ABI
+}
+
+const _: Inspect = libretv_media_inspect;
+
+#[no_mangle]
+unsafe extern "C" fn libretv_media_inspect(uri: *const c_char, output: *mut c_char, capacity: usize, pixels: *mut u8) -> u64 {
+    let Ok(uri) = CStr::from_ptr(uri).to_str() else { return NO_TIME };
+    if !uri.starts_with("file:///") || gst::init().is_err() { return NO_TIME; }
+    let Ok(player) = gst::ElementFactory::make("playbin3").property("uri", uri).build() else { return NO_TIME };
+    let caps = gst::Caps::builder("video/x-raw")
+        .field("width", PREVIEW_WIDTH as i32)
+        .field("height", PREVIEW_HEIGHT as i32)
+        .field("format", "RGB").build();
+    let sink = gst_app::AppSink::builder().max_buffers(1).sync(false).caps(&caps).build();
+    player.set_property("video-sink", &sink);
+    player.set_property_from_str("flags", "video");
+    let result = (|| {
+        player.set_state(gst::State::Paused).ok()?;
+        player.state(gst::ClockTime::from_seconds(4)).0.ok()?;
+        let mut sample = sink.try_pull_preroll(gst::ClockTime::from_mseconds(200))?;
+        let duration = player.query_duration::<gst::ClockTime>().map_or(0, |time| time.mseconds());
+        if !pixels.is_null() {
+            if duration > 4000 && player.seek_simple(gst::SeekFlags::KEY_UNIT | gst::SeekFlags::FLUSH,
+                gst::ClockTime::from_mseconds((duration / 5).min(60_000))).is_ok() {
+                if let Some(later) = sink.try_pull_preroll(gst::ClockTime::from_seconds(2)) { sample = later; }
+            }
+            let buffer = sample.buffer()?.map_readable().ok()?;
+            if buffer.len() < PREVIEW_BYTES { return None; }
+            ptr::copy_nonoverlapping(buffer.as_ptr(), pixels, PREVIEW_BYTES);
+        }
+        let mut video = String::new();
+        let mut tracks = Vec::new();
+        if let Some(bus) = player.bus() {
+            while let Some(event) = bus.pop() {
+                if let gst::MessageView::StreamCollection(collection) = event.view() {
+                    tracks.clear();
+                    for stream in collection.stream_collection().iter() {
+                        let Some(caps) = stream.caps() else { continue };
+                        let Some(format) = caps.structure(0) else { continue };
+                        let codec = format.name().as_str().split('/').next_back().unwrap_or("").trim_start_matches("x-");
+                        if stream.stream_type().contains(gst::StreamType::VIDEO) {
+                            let width = format.get::<i32>("width").unwrap_or_default();
+                            let height = format.get::<i32>("height").unwrap_or_default();
+                            video = format!("{width}×{height} · {}", codec.to_ascii_uppercase());
+                        }
+                        if stream.stream_type().contains(gst::StreamType::AUDIO) {
+                            let language = stream.tags().and_then(|tags| tags.get::<gst::tags::LanguageCode>()
+                                .map(|value| value.get().to_string())).unwrap_or_default();
+                            let codec = if format.get::<i32>("mpegversion").ok() == Some(4) { "AAC" } else { codec };
+                            tracks.push(format!("{} {language}", codec.to_ascii_uppercase()));
+                        }
+                    }
+                }
+            }
+        }
+        message(output, capacity, &format!("{video}\n{}", tracks.join(" / ")));
+        Some(duration)
+    })();
+    let _ = player.set_state(gst::State::Null);
+    result.unwrap_or(NO_TIME)
 }
 
 #[no_mangle]
@@ -1561,6 +1650,8 @@ mod tests {
             video_frames_in: Arc::new(AtomicU64::new(0)),
             used_hw_video: Arc::new(AtomicBool::new(false)),
             decoders: Arc::new(Mutex::new(DecoderTracker::default())),
+            streams: Default::default(),
+            speed: 1.0,
             info: Info {
                 buffering: 100,
                 ..Info::default()

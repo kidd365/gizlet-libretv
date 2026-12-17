@@ -135,7 +135,7 @@ impl Drop for Companion {
     }
 }
 
-fn local_ipv4() -> Option<String> {
+pub(crate) fn local_ipv4() -> Option<String> {
     let socket = UdpSocket::bind("0.0.0.0:0").ok()?;
     socket.connect("223.5.5.5:80").ok()?;
     match socket.local_addr().ok()?.ip() {

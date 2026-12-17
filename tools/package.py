@@ -19,6 +19,7 @@ MANIFEST_FIELDS = (
     "category",
     "color",
     "runtime",
+    "background",
 )
 
 

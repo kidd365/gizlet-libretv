@@ -227,10 +227,10 @@ class Desktop:
             process = subprocess.Popen([self.binary], stdout=log, stderr=log, env=env)
             try:
                 def window():
-                    ids = xdotool("search", "--onlyvisible", "--pid", str(process.pid), "--name", "^LibreTV$")
+                    ids = xdotool("search", "--onlyvisible", "--pid", str(process.pid), "--name", "^(CineBox|影盒)$")
                     return ids.stdout.strip().splitlines()[0] if ids.returncode == 0 and ids.stdout.strip() else None
 
-                window_id = until(window, "LibreTV window")
+                window_id = until(window, "CineBox window")
                 subprocess.run(["xdotool", "windowmove", window_id, "0", "0"], check=True)
                 subprocess.run(["xdotool", "windowfocus", window_id], check=True)
                 sleep(0.3)

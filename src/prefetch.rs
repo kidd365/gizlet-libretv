@@ -20,6 +20,7 @@ pub(crate) struct Prefetch {
 
 #[derive(Default)]
 struct Shared {
+    traffic: crate::traffic::Traffic,
     state: Mutex<State>,
     changed: Condvar,
 }
@@ -81,6 +82,12 @@ struct Job {
 }
 
 impl Prefetch {
+    pub(crate) fn new(traffic: crate::traffic::Traffic) -> Self {
+        Self {
+            shared: Arc::new(Shared { traffic, ..Default::default() }),
+        }
+    }
+
     pub(crate) fn install(&self, text: &str, resolve: impl Fn(&str) -> Option<Url>) {
         let Some(playlist) = Playlist::parse(text, resolve) else {
             return;
@@ -259,11 +266,15 @@ fn worker(shared: &Shared, http: &ureq::Agent) {
             state = next;
         };
         drop(state);
-        let result = fetch(http, &job.url)
+        let result = fetch(http, &job.url, &shared.traffic)
             .map(Segment::Ready)
             .unwrap_or(Segment::Unavailable);
         if let Ok(mut state) = shared.state.lock() {
             if !state.stopped && state.generation == job.generation {
+                let result = match result {
+                    Segment::Ready(bytes) if state.cached_bytes() + bytes.len() > MAX_CACHE_BYTES => Segment::Unavailable,
+                    value => value,
+                };
                 if let Some(entry) = state.entries.get_mut(&job.index) {
                     *entry = result;
                 }
@@ -273,7 +284,7 @@ fn worker(shared: &Shared, http: &ureq::Agent) {
     }
 }
 
-fn fetch(http: &ureq::Agent, url: &Url) -> Option<SharedBytes> {
+fn fetch(http: &ureq::Agent, url: &Url, traffic: &crate::traffic::Traffic) -> Option<SharedBytes> {
     let response = http
         .get(url.as_str())
         .header("Accept-Encoding", "identity")
@@ -290,7 +301,7 @@ fn fetch(http: &ureq::Agent, url: &Url) -> Option<SharedBytes> {
     if length.is_some_and(|length| length > SEGMENT_LIMIT) {
         return None;
     }
-    let mut body = response.into_body().into_reader();
+    let mut body = traffic.count(response.into_body().into_reader());
     let mut prefix = [0; 188 * 3];
     body.read_exact(&mut prefix).ok()?;
     if prefix.chunks_exact(188).any(|packet| packet[0] != 0x47) {

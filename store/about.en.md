@@ -4,7 +4,8 @@ CineBox opens directly to your saved VOD catalog on your Gizlet handheld. You ca
 
 ## Main Features
 
-- **Auto-collapsing Deck Rail & Ambient Cinema UI.** A slim collapsible left icon rail with the app icon frees full vertical height for a 4-column 2:3 full-bleed poster wall, one-click Continue Watching strip, and adaptive ambient poster-tinted backdrop; during playback, press `Y` to open the floating 3-tab drawer (Episodes / Quality / Decoder Info) without leaving the video.
+- **Display and playback.** Choose from four interface sizes and set the player size, seek interval and auto-hide time. Press `Y` to open playback settings, including speed, aspect ratio, audio tracks and text subtitles.
+- **Local library.** Browse folders and group episodes by season, with artwork, playback progress and support for sidecar SRT and ASS subtitles.
 - **Home catalogs and grouped categories.** CineBox reopens your last selected source or starts with your first saved source. Press `L2` or `R2` to move between main categories and use the D-pad to choose a subcategory.
 - **Favorites & Recent.** Save a title or an individual episode on the Episodes page. Press `R` from Discover to open Favorites, with mini-posters and aligned watch-progress bars in Recent.
 - **Handheld VOD playback.** CineBox selects a 540p-or-lower HLS rendition when available. Supported direct HLS sources fetch upcoming segments in parallel and continue buffering while paused.
@@ -17,8 +18,8 @@ CineBox opens directly to your saved VOD catalog on your Gizlet handheld. You ca
 
 - Press `L` and `R` to switch across **Discover**, **Favorites**, **Baidu**, **Quark**, **Recent**, and **Settings**, or to flip pages in lists and Pinyin candidates.
 - Press `X` on Discover or inside a cloud drive to open the Chinese Pinyin / Latin search keyboard; during cloud playback, `X` cycles video quality (480p / 720p / Original).
-- Press `Y` to refresh the current catalog or folder, or skip to the next episode / video during playback.
-- Press `B` to go back or delete text. Press the handheld `FN` key anytime to save progress and exit CineBox.
+- Press `Y` to refresh a list or open the playback panel. Use `L / R` to switch between episodes, quality, decoder information, playback and audio/video options.
+- Press `B` to go back or delete text. `FN` opens the system menu on compatible systems and exits on older versions.
 - Your watch history, cached covers, settings, and cloud sessions (`cloud.json`, mode `0600`) stay inside `GIZLET_SAVE_DIR` and can be cleared anytime from Settings.
 
 ## Credits

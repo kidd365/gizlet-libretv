@@ -1,8 +1,9 @@
 id = "io.github.kidd365.libretv"
 name = "影盒"
-version = "0.2.17"
+version = "0.2.18"
 description = "Browse a live poster wall on launch and stream from your own Baidu Netdisk, Quark Drive, or LibreTV server on Gizlet OS. Sign in by phone QR code with Chinese Pinyin search, auto-next episodes, and 480p/720p/original playback."
 runtime = 1
+background = ["audio"]
 color = "#FF9F7C"
 kind = "app"
 category = "app"
@@ -32,8 +33,8 @@ zh-CN = "store/about.zh-CN.md"
 
 [[controls]]
 button = "dpad"
-action = "Move focus; Left/Right seeks 10s during playback"
-actions = { zh-CN = "移动焦点；播放时左右快退/快进 10 秒" }
+action = "Move focus or seek by the selected interval"
+actions = { zh-CN = "移动焦点，播放时左右按设定秒数快退或快进" }
 
 [[controls]]
 button = "a"
@@ -52,8 +53,8 @@ actions = { zh-CN = "搜片、收藏或移除单集，或在网盘播放时切�
 
 [[controls]]
 button = "y"
-action = "Refresh list, or skip to next episode/video"
-actions = { zh-CN = "刷新列表；播放时切换下一集 / 下一个视频" }
+action = "Refresh list or open the playback panel"
+actions = { zh-CN = "刷新列表，播放时打开或关闭快捷面板" }
 
 [[controls]]
 button = "l"

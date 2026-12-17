@@ -1,10 +1,15 @@
 use std::ffi::{c_char, c_void};
 
-pub const ABI: u32 = 8;
+pub const ABI: u32 = 9;
 pub const PAUSE: u32 = 1;
 pub const PLAY: u32 = 2;
 pub const SEEK: u32 = 3;
 pub const SEEK_EXACT: u32 = 4;
+pub const VOLUME: u32 = 5;
+pub const SPEED: u32 = 6;
+pub const SELECT_AUDIO: u32 = 7;
+pub const SELECT_TEXT: u32 = 8;
+pub const TEXT_DELAY: u32 = 9;
 pub const NO_TIME: u64 = u64::MAX;
 
 pub const OPEN_SOFTWARE_DECODE: u32 = 1 << 0;
@@ -45,6 +50,13 @@ pub struct Info {
     pub video_frames_in: u64,
     pub video_rendered: u64,
     pub video_dropped: u64,
+    pub audio_count: u32,
+    pub text_count: u32,
+    pub audio_index: u32,
+    pub text_index: u32,
+    pub audio_label: [u8; 48],
+    pub caption: [u8; 768],
+    pub caption_end: u64,
 }
 
 impl Default for Info {
@@ -59,6 +71,13 @@ impl Default for Info {
             video_frames_in: 0,
             video_rendered: 0,
             video_dropped: 0,
+            audio_count: 0,
+            text_count: 0,
+            audio_index: 0,
+            text_index: 0,
+            audio_label: [0; 48],
+            caption: [0; 768],
+            caption_end: 0,
         }
     }
 }
@@ -87,6 +106,10 @@ pub struct Frame {
 }
 
 pub type Version = unsafe extern "C" fn() -> u32;
+pub const PREVIEW_WIDTH: usize = 240;
+pub const PREVIEW_HEIGHT: usize = 136;
+pub const PREVIEW_BYTES: usize = PREVIEW_WIDTH * PREVIEW_HEIGHT * 3;
+pub type Inspect = unsafe extern "C" fn(*const c_char, *mut c_char, usize, *mut u8) -> u64;
 pub type Open = unsafe extern "C" fn(*const c_char, u32, *mut c_char, usize) -> *mut c_void;
 pub type Poll = unsafe extern "C" fn(*mut c_void, *mut Info, *mut c_char, usize);
 pub type Deliver = unsafe extern "C" fn(*mut c_void, *const Frame) -> bool;

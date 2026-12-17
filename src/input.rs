@@ -19,7 +19,7 @@ impl CategoryTriggers {
             return None;
         }
         let controls = self.controls.get_or_insert_with(Controls::default);
-        let raw = controls.read_raw(now, false);
+        let raw = controls.read_raw(now);
         let buttons = [Button::L2, Button::R2];
         let down = buttons.map(|button| raw.pad.down(button) || raw.keys.down(button));
         let presses = buttons.map(|button| controls.presses().down(button));
@@ -84,6 +84,8 @@ impl Dictionary {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Purpose {
+    Television,
+    Pair,
     Server,
     Password,
     Search,
@@ -102,7 +104,7 @@ impl Purpose {
     }
 
     pub fn is_url(self) -> bool {
-        matches!(self, Purpose::Server | Purpose::Address | Purpose::Manifest)
+        matches!(self, Purpose::Server | Purpose::Address | Purpose::Manifest | Purpose::Television | Purpose::Pair)
     }
 }
 

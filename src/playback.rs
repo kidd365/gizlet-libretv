@@ -194,6 +194,7 @@ struct PendingClose {
 }
 
 pub fn sanitize_url_for_log(url: &Url) -> String {
+    if url.scheme() == "file" { return "local-media".to_owned(); }
     let scheme = url.scheme();
     let host = url.host_str().unwrap_or("-");
     let path = url.path();
@@ -206,6 +207,7 @@ pub fn sanitize_url_for_log(url: &Url) -> String {
 }
 
 pub fn sanitize_diag_text(input: &str) -> String {
+    if input.contains("file:///") { return "Local media diagnostic".into(); }
     let mut stripped_urls = String::with_capacity(input.len());
     let mut rest = input;
     while let Some(pos) = rest.find("http://").or_else(|| rest.find("https://")) {
@@ -311,7 +313,14 @@ fn append_diag_line(path: &Path, line: &str) {
     }
 }
 
+static PRIVATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_private(enabled: bool) {
+    PRIVATE.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
 pub fn diag_log(event: &str) {
+    if PRIVATE.load(std::sync::atomic::Ordering::Relaxed) { return; }
     static START: OnceLock<Instant> = OnceLock::new();
     let elapsed = START.get_or_init(Instant::now).elapsed();
     let clean = sanitize_diag_text(event);
@@ -349,6 +358,7 @@ fn classify_with_relay(gst_error: Error, relay_detail: Option<&str>) -> Error {
 }
 
 struct Media {
+    inspect: abi::Inspect,
     open: abi::Open,
     poll: abi::Poll,
     next: abi::Next,
@@ -401,6 +411,7 @@ impl Media {
                 return Err(Error::Incompatible);
             }
             Ok(Self {
+                inspect: symbol(&library, b"libretv_media_inspect")?,
                 open: symbol(&library, b"libretv_media_open")?,
                 poll: symbol(&library, b"libretv_media_poll")?,
                 next: symbol(&library, b"libretv_media_next")?,
@@ -413,6 +424,38 @@ impl Media {
             })
         }
     }
+}
+
+pub struct FileInfo {
+    pub duration: u64,
+    pub video: String,
+    pub audio: String,
+    pub image: Option<PathBuf>,
+}
+
+pub fn inspect_file(path: &Path, cache: &Path, id: &str, screenshot: bool) -> Option<FileInfo> {
+    let media = Media::get().ok()?;
+    let uri = CString::new(Url::from_file_path(path).ok()?.as_str()).ok()?;
+    let mut metadata = [0 as c_char; 1024];
+    let output = cache.join(format!("{id}.png"));
+    let mut pixels = Vec::new();
+    if screenshot && !output.is_file() {
+        pixels.resize(abi::PREVIEW_BYTES, 0);
+    }
+    let destination = if pixels.is_empty() { std::ptr::null_mut() } else { pixels.as_mut_ptr() };
+    let duration = unsafe { (media.inspect)(uri.as_ptr(), metadata.as_mut_ptr(), metadata.len(), destination) };
+    if duration == abi::NO_TIME { return None; }
+    let description = read_code(&metadata);
+    let (video, audio) = description.split_once('\n')?;
+    if !pixels.is_empty() && std::fs::create_dir_all(cache).is_ok() {
+        let _ = image::save_buffer(&output, &pixels, abi::PREVIEW_WIDTH as u32, abi::PREVIEW_HEIGHT as u32, image::ColorType::Rgb8);
+    }
+    Some(FileInfo {
+        duration,
+        video: video.to_string(),
+        audio: audio.to_string(),
+        image: (screenshot && output.is_file()).then_some(output),
+    })
 }
 
 unsafe fn symbol<T: Copy>(library: &Library, name: &[u8]) -> Result<T, Error> {
@@ -653,6 +696,8 @@ fn spawn_open(
 }
 
 pub struct Playback {
+    pub rate: crate::traffic::Rate,
+    skips: SkipQueue,
     request: Request,
     video_caps: VideoCaps,
     opening: Option<Receiver<Result<Native, (Error, Option<String>)>>>,
@@ -698,6 +743,8 @@ impl Playback {
         let opening = spawn_open(request.clone(), force_sw, video_caps);
         let now = Instant::now();
         Self {
+            rate: crate::traffic::Rate::new(now),
+            skips: SkipQueue::default(),
             request,
             video_caps,
             opening: opening.as_ref().map(|_| ()).and(opening),
@@ -798,7 +845,14 @@ impl Playback {
         false
     }
 
-    pub fn tick(&mut self, hud_visible: bool) -> bool {
+    pub fn tick(&mut self, hud_visible: bool, render: bool, awake: bool) -> bool {
+        let now = Instant::now();
+        if let Some((target, command)) = self.skips.take_due(now) {
+            self.seek(target, command);
+        }
+        let rate_changed = self.native.as_ref()
+            .and_then(|native| native.relay.as_ref())
+            .is_some_and(|relay| self.rate.update(now, relay.downloaded()));
         let previous = (self.info, self.error, self.seek_failed);
         let previous_visible = (
             self.info.buffering < 100,
@@ -828,6 +882,7 @@ impl Playback {
                 self.opening = None;
                 match result {
                     Ok(mut native) => {
+                        self.rate = crate::traffic::Rate::new(self.elapsed);
                         if self.paused {
                             native.control(abi::PAUSE, 0);
                         }
@@ -891,7 +946,9 @@ impl Playback {
                         surface: &mut self.surface,
                         release_sample: native.media.release_sample,
                     };
-                    native.next(upload, (&mut ctx as *mut UploadCtx<'_>).cast());
+                    if render || !self.decoder_ready || self.seeking.is_some() {
+                        native.next(upload, (&mut ctx as *mut UploadCtx<'_>).cast());
+                    }
                     drew_frame = self.surface.frames.uploaded != was_uploaded;
                     if drew_frame && !self.decoder_ready {
                         self.decoder_ready = true;
@@ -935,7 +992,8 @@ impl Playback {
                 }
             }
         }
-        self.check_handheld_decode_rate();
+        if render { self.check_handheld_decode_rate(); }
+        else { self.decode_rate.sample = None; }
         if let Some((target, started)) = self.seeking {
             if drew_frame
                 && self
@@ -1003,9 +1061,9 @@ impl Playback {
             self.close_async();
         }
         self.hold
-            .update(!self.paused && !self.ended() && self.error.is_none());
-        if hud_visible || !self.decoder_ready || self.seeking.is_some() {
-            drew_frame || previous != (self.info, self.error, self.seek_failed)
+            .update(awake && !self.paused && !self.ended() && self.error.is_none());
+        if (hud_visible && render) || !self.decoder_ready || self.seeking.is_some() {
+            drew_frame || rate_changed || previous != (self.info, self.error, self.seek_failed)
         } else {
             let current_visible = (
                 self.info.buffering < 100,
@@ -1065,15 +1123,40 @@ impl Playback {
         }
     }
 
+    pub fn set_volume(&mut self, volume: u64) -> bool {
+        self.native.as_mut().is_some_and(|native| native.control(abi::VOLUME, volume))
+    }
+
+    pub fn configure(&mut self, command: u32, value: u64) -> bool {
+        self.native.as_mut().is_some_and(|native| native.control(command, value))
+    }
+
+    pub fn seek_absolute(&mut self, position_ms: u64) {
+        if self.seekable() {
+            self.skips = SkipQueue::default();
+            self.seek(position_ms, abi::SEEK_EXACT);
+        }
+    }
+
     pub fn skip(&mut self, delta_ms: i64) {
-        let Some(position) = self
-            .seeking
-            .map(|(target, _)| target)
-            .or_else(|| self.position())
-        else {
+        if !self.seekable() || self.error.is_some() || self.pending_resume.is_some() {
             return;
+        }
+        let Some(position) = self.target().or_else(|| self.position()) else { return };
+        let target = clamp_target(position.saturating_add_signed(delta_ms), self.duration());
+        let command = if self.paused || delta_ms.unsigned_abs() <= 2500 {
+            abi::SEEK_EXACT
+        } else {
+            abi::SEEK
         };
-        self.seek(position.saturating_add_signed(delta_ms), abi::SEEK);
+        if self.skips.push(Instant::now(), target, command) {
+            self.seek(target, command);
+        }
+    }
+
+    pub fn target(&self) -> Option<u64> {
+        self.skips.pending.map(|(target, _)| target)
+            .or_else(|| self.seeking.map(|(target, _)| target))
     }
 
     fn seek(&mut self, target: u64, command: u32) {
@@ -1093,13 +1176,13 @@ impl Playback {
 
     pub fn retry_position(&self) -> u64 {
         self.pending_resume
-            .or_else(|| self.seeking.map(|(position, _)| position))
+            .or_else(|| self.target())
             .or_else(|| self.position())
             .unwrap_or(0)
     }
 
     pub fn can_persist(&self) -> bool {
-        self.decoder_ready && self.pending_resume.is_none() && self.seeking.is_none()
+        self.decoder_ready && self.pending_resume.is_none() && self.target().is_none() && !self.seek_failed
     }
 
     pub fn position(&self) -> Option<u64> {
@@ -1193,6 +1276,29 @@ fn clamp_target(target: u64, duration: Option<u64>) -> u64 {
 }
 
 #[derive(Default)]
+struct SkipQueue {
+    until: Option<Instant>,
+    pending: Option<(u64, u32)>,
+}
+
+impl SkipQueue {
+    fn push(&mut self, now: Instant, target: u64, command: u32) -> bool {
+        let immediate = self.until.is_none_or(|until| now >= until);
+        self.until = Some(now + Duration::from_millis(180));
+        self.pending = (!immediate).then_some((target, command));
+        immediate
+    }
+
+    fn take_due(&mut self, now: Instant) -> Option<(u64, u32)> {
+        if self.until.is_some_and(|until| now >= until) {
+            self.until = None;
+            return self.pending.take();
+        }
+        None
+    }
+}
+
+#[derive(Default)]
 struct PowerHold {
     #[cfg(unix)]
     connection: Option<std::os::unix::net::UnixStream>,
@@ -1222,6 +1328,7 @@ impl PowerHold {
 }
 
 pub fn trace(message: std::fmt::Arguments<'_>) {
+    if PRIVATE.load(std::sync::atomic::Ordering::Relaxed) { return; }
     static ENABLED: OnceLock<bool> = OnceLock::new();
     if *ENABLED.get_or_init(|| std::env::var_os("LIBRETV_TRACE").is_some()) {
         eprintln!("libretv {message}");
@@ -1346,6 +1453,21 @@ mod tests {
     use std::thread;
     use std::time::{Duration, Instant};
     use url::Url;
+
+    #[test]
+    fn rapid_skip_coalesces_and_clamps() {
+        let mut queue = super::SkipQueue::default();
+        let now = std::time::Instant::now();
+        let after = |ms| now + std::time::Duration::from_millis(ms);
+        assert!(queue.push(now, 15_000, 3));
+        assert!(!queue.push(after(100), 30_000, 3));
+        assert!(!queue.push(after(200), 45_000, 3));
+        assert_eq!(queue.take_due(after(350)), None);
+        assert_eq!(queue.take_due(after(380)), Some((45_000, 3)));
+        assert_eq!(queue.take_due(after(500)), None);
+        assert_eq!(super::clamp_target(45_000, Some(40_000)), 39_250);
+        assert_eq!(super::clamp_target(0, Some(200)), 0);
+    }
 
     #[test]
     fn classifies_relay_http_and_auth_errors_over_generic_format() {

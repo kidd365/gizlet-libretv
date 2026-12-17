@@ -16,12 +16,17 @@ const HISTORY_LIMIT: usize = 24;
 pub const CUSTOM_SOURCE_LIMIT: usize = 32;
 pub const FAVORITES_LIMIT: usize = 128;
 const FAVORITES_FILE_LIMIT: u64 = 2 * 1024 * 1024;
-const FILE_LIMIT: u64 = 128 * 1024;
+const FILE_LIMIT: u64 = 2 * 1024 * 1024;
 const CACHE_LIMIT: u64 = 1024 * 1024;
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Library {
+    pub display: crate::display::Display,
+    pub clock: crate::sync::Clock,
+    pub local_root: Option<PathBuf>,
+    pub television: String,
+    pub local_progress: HashMap<String, u64>,
     pub server: String,
     pub source_manifest: String,
     pub custom_sources: Vec<Source>,
@@ -37,6 +42,11 @@ pub struct Library {
 impl Default for Library {
     fn default() -> Self {
         Self {
+            display: Default::default(),
+            clock: Default::default(),
+            local_root: None,
+            television: String::new(),
+            local_progress: HashMap::new(),
             server: String::new(),
             source_manifest: String::new(),
             custom_sources: Vec::new(),
@@ -140,6 +150,7 @@ impl Store {
 
     pub fn load(&self) -> io::Result<Library> {
         let mut library: Library = self.read("library.json", FILE_LIMIT)?.unwrap_or_default();
+        library.display.validate();
         if library.home_source_key.as_deref() == Some("__hot__") {
             library.home_source_key = None;
         }
@@ -244,7 +255,11 @@ impl Store {
         }
     }
 
-    fn read<T: DeserializeOwned>(&self, name: &str, limit: u64) -> io::Result<Option<T>> {
+    pub fn local_cache(&self) -> PathBuf {
+        self.directory.join("frames")
+    }
+
+    pub(crate) fn read<T: DeserializeOwned>(&self, name: &str, limit: u64) -> io::Result<Option<T>> {
         let file = match File::open(self.directory.join(name)) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -265,7 +280,7 @@ impl Store {
         Ok(Some(serde_json::from_slice(&bytes)?))
     }
 
-    fn write(&self, name: &str, value: &impl Serialize) -> io::Result<()> {
+    pub(crate) fn write(&self, name: &str, value: &impl Serialize) -> io::Result<()> {
         fs::create_dir_all(&self.directory)?;
         let mut random = [0u8; 8];
         getrandom::fill(&mut random).map_err(|error| io::Error::other(error.to_string()))?;
@@ -380,6 +395,7 @@ impl Library {
     }
 
     pub fn record(&mut self, watch: Watch) {
+        self.clock.watch(&watch);
         self.history.retain(|old| {
             old.server != watch.server
                 || old.film.source_key != watch.film.source_key
@@ -390,6 +406,7 @@ impl Library {
     }
 
     pub fn record_cloud(&mut self, watch: CloudWatch) {
+        self.clock.drive(&watch);
         self.cloud_history.retain(|old| {
             old.provider != watch.provider || old.item.id != watch.item.id
         });

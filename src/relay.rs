@@ -1,5 +1,6 @@
 use crate::api::{self, Error, Session};
 use crate::prefetch::Prefetch;
+use crate::traffic::Traffic;
 use std::collections::{HashMap, VecDeque};
 use std::io::{Cursor, Read};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -126,6 +127,7 @@ struct InlineManifest {
 }
 
 enum Mode {
+    File(std::path::PathBuf),
     LibreTv {
         server: Url,
         session: Session,
@@ -138,6 +140,8 @@ enum Mode {
 }
 
 struct Route {
+    peer: Option<std::net::IpAddr>,
+    traffic: Traffic,
     local: Url,
     prefix: String,
     mode: Mode,
@@ -161,6 +165,7 @@ impl Relay {
             target,
             None,
             handheld_quality,
+            None,
         )
     }
 
@@ -179,7 +184,26 @@ impl Relay {
             target,
             initial_manifest,
             handheld_quality,
+            None,
         )
+    }
+
+    pub fn for_tv(request: &crate::playback::Request, receiver: std::net::SocketAddr) -> Result<(Self, Url), Error> {
+        let mode = if let Ok(path) = request.url.to_file_path() {
+            if !crate::local::allowed(&path, &crate::local::roots()) || !crate::local::supported(&path) {
+                return Err(Error::InvalidResponse);
+            }
+            Mode::File(path)
+        } else if request.proxy.is_none() && api::is_valid_http_url(&request.url) {
+            Mode::Custom {
+                headers: request.headers.clone(),
+                targets: Mutex::new(TargetStore::new(MAX_TARGETS)),
+                inline_manifest: Mutex::new(None),
+            }
+        } else {
+            return Err(Error::InvalidResponse);
+        };
+        Self::spawn(mode, &request.url, request.manifest.clone(), false, Some(receiver))
     }
 
     pub fn last_error(&self) -> Option<String> {
@@ -188,6 +212,10 @@ impl Relay {
 
     pub fn prefetch_stats(&self) -> Option<(u32, u32, u32)> {
         self.route.prefetch.as_ref()?.stats()
+    }
+
+    pub fn downloaded(&self) -> u64 {
+        self.route.traffic.total()
     }
 
     pub fn stop(&self) {
@@ -202,17 +230,28 @@ impl Relay {
         target: &Url,
         initial_manifest: Option<String>,
         handheld_quality: bool,
+        receiver: Option<std::net::SocketAddr>,
     ) -> Result<(Self, Url), Error> {
-        let listener = Arc::new(Server::http("127.0.0.1:0").map_err(|_| Error::Network)?);
+        let bind = if let Some(receiver) = receiver {
+            let socket = std::net::UdpSocket::bind("0.0.0.0:0").map_err(|_| Error::Network)?;
+            socket.connect(receiver).map_err(|_| Error::Network)?;
+            std::net::SocketAddr::new(socket.local_addr().map_err(|_| Error::Network)?.ip(), 0)
+        } else {
+            std::net::SocketAddr::from(([127, 0, 0, 1], 0))
+        };
+        let listener = Arc::new(Server::http(bind).map_err(|_| Error::Network)?);
         let mut token = [0u8; 16];
         getrandom::fill(&mut token).map_err(|_| Error::Network)?;
         let token: String = token.iter().map(|byte| format!("{byte:02x}")).collect();
         let local = Url::parse(&format!("http://{}/", listener.server_addr()))
             .map_err(|_| Error::Network)?;
+        let traffic = Traffic::default();
         let prefetch = (handheld_quality
             && matches!(&mode, Mode::Custom { headers, .. } if headers.is_empty()))
-            .then(Prefetch::default);
+            .then(|| Prefetch::new(traffic.clone()));
         let route = Arc::new(Route {
+            peer: receiver.map(|address| address.ip()),
+            traffic,
             local,
             prefix: format!("/{token}"),
             mode,
@@ -231,6 +270,9 @@ impl Relay {
                 .lines()
                 .any(|line| line.trim() == "#EXT-X-ENDLIST");
             if let Some(rewritten) = route.rewrite_custom_manifest(target, &manifest_text) {
+                if let Some(prefetch) = &route.prefetch {
+                    prefetch.install(&manifest_text, |value| resolve_hls_uri(target, value));
+                }
                 if let Mode::Custom {
                     inline_manifest, ..
                 } = &route.mode
@@ -327,6 +369,11 @@ impl Route {
 
     fn register_entry(&self, target: &Url) -> Option<(Option<Arc<str>>, Url)> {
         match &self.mode {
+            Mode::File(_) => {
+                let mut url = self.local.clone();
+                url.set_path(&self.prefix);
+                Some((None, url))
+            }
             Mode::LibreTv { .. } => Some((None, self.local_url(target))),
             Mode::Custom { targets, .. } => {
                 let key = targets.lock().ok()?.register(target, true)?;
@@ -350,6 +397,10 @@ impl Route {
     }
 
     fn serve(&self, request: Request) {
+        if self.peer.is_some_and(|peer| request.remote_addr().is_none_or(|addr| addr.ip() != peer)) {
+            let _ = request.respond(Response::empty(403));
+            return;
+        }
         let is_head = match request.method() {
             Method::Get => false,
             Method::Head => true,
@@ -359,6 +410,7 @@ impl Route {
             }
         };
         match &self.mode {
+            Mode::File(path) => crate::airplay::serve_file(request, &self.prefix, path),
             Mode::LibreTv { server, session } => {
                 self.serve_libretv(request, is_head, server, session)
             }
@@ -435,9 +487,7 @@ impl Route {
         }
         if manifest {
             let mut text = String::new();
-            let result = incoming
-                .into_body()
-                .into_reader()
+            let result = self.traffic.count(incoming.into_body().into_reader())
                 .take(MANIFEST_LIMIT + 1)
                 .read_to_string(&mut text);
             let output = result
@@ -477,7 +527,7 @@ impl Route {
             .get("content-length")
             .and_then(|value| value.to_str().ok())
             .and_then(|length| length.parse().ok());
-        let body = incoming.into_body().into_reader();
+        let body = self.traffic.count(incoming.into_body().into_reader());
         let _ = request.respond(Response::new(
             StatusCode(status),
             headers,
@@ -654,7 +704,7 @@ impl Route {
             && !content_type.contains("json")
             && !content_type.contains("html")
         {
-            let body = incoming.into_body().into_reader();
+            let body = self.traffic.count(incoming.into_body().into_reader());
             let _ = request.respond(Response::new(
                 StatusCode(status),
                 resp_headers,
@@ -666,7 +716,7 @@ impl Route {
             return;
         }
 
-        let mut reader = incoming.into_body().into_reader();
+        let mut reader = self.traffic.count(incoming.into_body().into_reader());
         let prefix = read_prefix(&mut reader, PEEK_BYTES);
         match classify_prefix(&prefix, &content_type, current.path()) {
             PrefixKind::Manifest => {
@@ -1461,6 +1511,8 @@ mod tests {
         manifest.push_str("#EXT-X-ENDLIST\n");
         let base = Url::parse("https://cdn.example.test/live/index.m3u8").unwrap();
         let route = Route {
+            peer: None,
+            traffic: Default::default(),
             local: Url::parse("http://127.0.0.1:18080/r/").unwrap(),
             prefix: "/r".to_owned(),
             mode: Mode::Custom {

@@ -1,16 +1,26 @@
 mod api;
+mod airplay;
 mod catalog;
 mod cloud;
 mod companion;
+mod display;
+mod download;
 mod input;
+mod local;
 mod media_abi;
+mod options;
 mod playback;
 mod posters;
 mod prefetch;
+mod prepare;
 mod qr;
 mod relay;
+mod session;
 mod store;
+mod sync;
+mod traffic;
 mod ui;
+mod updates;
 mod video_gl;
 
 use crate::api::{Client, Detail, Episode, Film, Session, Source};
@@ -39,7 +49,6 @@ use std::time::{Duration, Instant};
 
 const SAVE_EVERY: Duration = Duration::from_secs(15);
 const QR_POLL_EVERY: Duration = Duration::from_secs(2);
-const HUD_TIMEOUT: Duration = Duration::from_secs(4);
 const AUTO_NEXT_DELAY: Duration = Duration::from_secs(3);
 const TOAST_TTL: Duration = Duration::from_secs(3);
 static EXIT: AtomicBool = AtomicBool::new(false);
@@ -252,6 +261,16 @@ fn main() {
             return;
         }
         Some("--probe") if arguments.next().is_none() => playback::probe(),
+        Some("--smoke-file") => {
+            let path = arguments.next().and_then(|name| PathBuf::from(name).canonicalize().ok());
+            if arguments.next().is_some() { usage(); }
+            path.filter(|file| local::supported(file) && file.is_file() && local::allowed(file, &local::roots()))
+                .and_then(|file| url::Url::from_file_path(file).ok())
+                .ok_or(playback::Error::Format)
+                .and_then(|url| playback::smoke(Request {
+                    url, proxy: None, headers: Vec::new(), manifest: None, smooth_vod: false,
+                }))
+        }
         Some("--smoke") => {
             let url = arguments.next();
             if arguments.next().is_some() {
@@ -281,7 +300,7 @@ fn main() {
 }
 
 fn usage() -> ! {
-    eprintln!("usage: gizlet-libretv [--probe | --smoke HTTP_URL]");
+    eprintln!("usage: gizlet-libretv [--probe | --smoke HTTP_URL | --smoke-file VIDEO]");
     std::process::exit(2);
 }
 
@@ -308,7 +327,8 @@ pub(crate) enum Tab {
     Baidu = 2,
     Quark = 3,
     Recent = 4,
-    Settings = 5,
+    Local = 5,
+    Settings = 6,
 }
 
 impl Tab {
@@ -323,6 +343,7 @@ impl Tab {
             2 => Tab::Baidu,
             3 => Tab::Quark,
             4 => Tab::Recent,
+            5 => Tab::Local,
             _ => Tab::Settings,
         }
     }
@@ -597,10 +618,12 @@ pub(crate) enum Notice {
 
 pub(crate) enum PlaybackSource {
     Direct,
+    Local(local::Queue),
     Film {
         server_key: String,
         film: Film,
         episode: usize,
+        queue: Arc<[Episode]>,
     },
     Cloud {
         provider: Provider,
@@ -612,12 +635,16 @@ pub(crate) enum PlaybackSource {
 }
 
 pub(crate) struct Active {
+    cast: Option<airplay::Cast>,
+    pending: Option<prepare::Pending>,
+    options: options::Options,
     pub media: Playback,
     pub request: Request,
     pub source: PlaybackSource,
     pub label: String,
     pub last_saved: Instant,
-    pub hud_visible_until: Option<Instant>,
+    hud_started: Option<Instant>,
+    hud_timeout: Option<Duration>,
     pub hud_was_shown: bool,
     pub drawer_open: bool,
     pub drawer_tab: u8,
@@ -637,19 +664,19 @@ impl Active {
         {
             return true;
         }
-        self.hud_visible_until
-            .is_some_and(|until| Instant::now() < until)
+        self.hud_started
+            .is_some_and(|start| self.hud_timeout.is_none_or(|timeout| start.elapsed() < timeout))
     }
 
-    pub(crate) fn show_hud(&mut self, duration: Duration) {
-        self.hud_visible_until = Some(Instant::now() + duration);
+    fn show_hud(&mut self) {
+        self.hud_started = Some(Instant::now());
     }
 
     pub(crate) fn toggle_hud(&mut self) {
         if self.hud_shown() && !self.media.paused && self.media.has_frame() {
-            self.hud_visible_until = None;
+            self.hud_started = None;
         } else {
-            self.hud_visible_until = Some(Instant::now() + Duration::from_secs(5));
+            self.show_hud();
         }
     }
 
@@ -676,20 +703,20 @@ impl Active {
             PlaybackSource::Film { film, .. } => film.name.clone(),
             PlaybackSource::Cloud { item, .. } => item.name.clone(),
             PlaybackSource::Direct => self.label.clone(),
+            PlaybackSource::Local(queue) => queue.files[queue.index].title.clone(),
         }
     }
 
-    pub(crate) fn has_next(&self, detail: Option<&Detail>) -> bool {
-        match &self.source {
-            PlaybackSource::Film { episode, .. } => detail.is_some_and(|detail| {
-                detail.episodes.iter().any(|candidate| candidate.key > *episode)
-            }),
-            PlaybackSource::Cloud { item, siblings, .. } => siblings
-                .iter()
-                .position(|candidate| candidate.id == item.id)
-                .is_some_and(|pos| pos + 1 < siblings.len()),
-            PlaybackSource::Direct => false,
-        }
+    pub(crate) fn adjacent(&self, offset: isize) -> Option<usize> {
+        let (index, count) = match &self.source {
+            PlaybackSource::Film { episode, queue, .. } =>
+                (queue.iter().position(|entry| entry.key == *episode)?, queue.len()),
+            PlaybackSource::Cloud { item, siblings, .. } =>
+                (siblings.iter().position(|entry| entry.id == item.id)?, siblings.len()),
+            PlaybackSource::Direct => return None,
+            PlaybackSource::Local(queue) => (queue.index, queue.files.len()),
+        };
+        index.checked_add_signed(offset).filter(|next| *next < count)
     }
 }
 
@@ -777,6 +804,7 @@ fn sources_stamp(custom: &[Source], direct: &[Source]) -> u64 {
 pub(crate) struct App {
     store: Store,
     pub(crate) library: Library,
+    display_edit: Option<(display::Field, display::Display)>,
     pub(crate) favorites: Vec<Favorite>,
     pub(crate) cloud_accounts: Accounts,
     pub(crate) route: Route,
@@ -787,6 +815,7 @@ pub(crate) struct App {
     qr_origin: Route,
     companion_origin: Route,
     pub(crate) english: bool,
+    swap_ab: bool,
     // Discover
     pub(crate) category: Category,
     category_triggers: CategoryTriggers,
@@ -847,6 +876,11 @@ pub(crate) struct App {
     // Covers, Playback, Status
     pub(crate) posters: Posters,
     pub(crate) active: Option<Active>,
+    session_ui: session::Session,
+    local: local::Browser,
+    download: Option<download::Job>,
+    updates: updates::Updates,
+    transfer: Option<sync::Transfer>,
     pub(crate) notice: Option<(Notice, Option<api::Error>)>,
     pub(crate) toast: Option<(u64, String, Instant)>,
     toast_seq: u64,
@@ -861,6 +895,31 @@ pub(crate) struct App {
 #[derive(Clone)]
 pub(crate) enum Msg {
     Back,
+    EditDisplay(display::Field),
+    AdjustDisplay(i8),
+    SaveDisplay,
+    ChangeView(session::Mode),
+    FocusPicture,
+    Timer,
+    Private,
+    ScreenOff,
+    Stop,
+    PreviousVideo,
+    QueueItem(usize),
+    AdjustOption(options::OptionKey, i8),
+    Browse(Option<PathBuf>, bool),
+    LocalPage(i8),
+    LocalGroup(usize),
+    LocalSeason(u32),
+    LocalDetails(usize),
+    FilterLocal,
+    SaveOffline,
+    CheckUpdates,
+    HostSync,
+    CancelSync,
+    StartCast,
+    ReturnCast,
+    PlayLocal(usize, bool),
     Tab(Tab),
     TabDelta(i8),
     ToggleRail,
@@ -953,8 +1012,12 @@ impl App {
             read_start.elapsed().as_millis()
         ));
         let mut app = Self {
+            updates: updates::Updates::load(&store),
+            transfer: None,
             store,
             library,
+            display_edit: None,
+            swap_ab: std::env::var("GIZLET_SWAP_AB").is_ok_and(|value| value == "1"),
             favorites,
             cloud_accounts,
             route: Route::Home,
@@ -1017,6 +1080,9 @@ impl App {
             episode_page: 0,
             posters,
             active: None,
+            session_ui: Default::default(),
+            local: Default::default(),
+            download: None,
             notice,
             toast: None,
             toast_seq: 0,
@@ -1890,6 +1956,9 @@ impl App {
             }),
         });
         if self.store.save_favorites(&self.favorites).is_ok() {
+            if key.is_none() { self.updates.read(&self.store, &self.favorites[0], self.detail.as_ref()); }
+            self.library.clock.favorite(&self.favorites[0], false);
+            self.save();
             self.show_toast(if self.english { "Added to Favorites" } else { "已加入收藏夹" });
         } else {
             self.favorites.remove(0);
@@ -1903,6 +1972,8 @@ impl App {
         }
         let favorite = self.favorites.remove(index);
         if self.store.save_favorites(&self.favorites).is_ok() {
+            self.library.clock.favorite(&favorite, true);
+            self.save();
             self.show_toast(if self.english { "Removed from Favorites" } else { "已取消收藏" });
         } else {
             self.favorites.insert(index, favorite);
@@ -1918,6 +1989,7 @@ impl App {
             self.notice = Some((Notice::FavoriteServerChanged, None));
             return;
         }
+        if !self.session_ui.private { self.updates.read(&self.store, &favorite, None); }
         self.open_details(
             favorite.film,
             favorite.episode.map(ResumeEpisode::Favorite),
@@ -2319,6 +2391,10 @@ impl App {
                         self.open_media(request, source, label, resume_ms);
                     }
                     Err(error) => {
+                        if self.session_ui.advancing {
+                            self.session_ui.advancing = false;
+                            self.show_toast(if self.english { "Next episode unavailable" } else { "下一集暂不可用" });
+                        }
                         playback::diag_log(&format!(
                             "cloud-resolve-err provider={provider:?} err={error:?}"
                         ));
@@ -2906,8 +2982,9 @@ impl App {
     }
 
     fn enqueue_result_posters(&mut self) {
-        let first = self.result_page * ui::RESULT_ROWS;
-        let end = (first + ui::RESULT_ROWS).min(self.results.len());
+        let count = self.library.display.scale.results();
+        let first = self.result_page * count;
+        let end = (first + count).min(self.results.len());
         let urls: Vec<String> = self.results[first..end]
             .iter()
             .filter_map(|film| film.poster.clone())
@@ -2928,6 +3005,7 @@ impl App {
 
     fn edit(&mut self, purpose: Purpose) {
         let value = match purpose {
+            Purpose::Television => self.library.television.clone(),
             Purpose::Server => self.library.server.clone(),
             Purpose::Manifest => self.library.source_manifest.clone(),
             Purpose::Search => self.query.clone(),
@@ -2968,6 +3046,21 @@ impl App {
 
     fn submit(&mut self, purpose: Purpose, value: String) -> bool {
         match purpose {
+            Purpose::Pair => {
+                if !self.pair(Some(&value)) {
+                    self.show_toast(if self.english { "Invalid pairing code" } else { "配对码无效" });
+                    return false;
+                }
+            }
+            Purpose::Television => {
+                if airplay::address(&value).is_none() {
+                    self.show_toast(if self.english { "Use LAN IP or IP:port" } else { "请输入局域网 IP 或 IP:端口" });
+                    return false;
+                }
+                self.library.television = value.trim().to_owned();
+                self.save();
+                if self.route == Route::Playback { self.start_cast(); }
+            }
             Purpose::Server => {
                 let trimmed = value.trim();
                 if trimmed.is_empty() {
@@ -3126,7 +3219,7 @@ impl App {
             }
         };
         if let Some(index) = detail.episodes.iter().position(|episode| Some(episode.key) == key) {
-            self.episode_page = index / ui::EPISODE_ROWS;
+            self.episode_page = index / self.library.display.scale.episodes();
             self.play_episode(detail.episodes[index].key, position_ms);
         } else {
             self.notice = Some((Notice::EpisodeMissing, None));
@@ -3170,6 +3263,7 @@ impl App {
             server_key: self.active_server_key(),
             film,
             episode: episode.key,
+            queue: self.detail.as_ref().map(|detail| detail.episodes.clone()).unwrap_or_default().into(),
         };
         self.open_media(
             Request {
@@ -3192,19 +3286,34 @@ impl App {
         label: String,
         start_ms: u64,
     ) {
-        if self.route != Route::Playback {
+        if self.active.is_some() {
+            self.record();
+        }
+        let advancing = std::mem::take(&mut self.session_ui.advancing);
+        if !advancing {
+            self.session_ui.mode = session::Mode::Full;
+            self.session_ui.picture_focus = false;
+        }
+        self.session_ui.end_item();
+        if self.route != Route::Playback && self.session_ui.mode == session::Mode::Full {
             self.play_origin = self.route;
         }
-        self.route = Route::Playback;
+        if self.session_ui.mode == session::Mode::Full {
+            self.route = Route::Playback;
+        }
         self.notice = None;
         self.active = None;
         self.active = Some(Active {
+            cast: None,
+            pending: None,
+            options: options::Options::new(request.url.to_file_path().ok().as_deref()),
             media: Playback::open(request.clone(), start_ms),
             request,
             source,
             label,
             last_saved: Instant::now(),
-            hud_visible_until: Some(Instant::now() + HUD_TIMEOUT),
+            hud_started: Some(Instant::now()),
+            hud_timeout: self.library.display.timeout(),
             hud_was_shown: true,
             drawer_open: false,
             drawer_tab: 0,
@@ -3264,7 +3373,7 @@ impl App {
             active.request = request.clone();
             active.media = Playback::open(request, start_ms);
             active.last_saved = Instant::now();
-            active.hud_visible_until = Some(Instant::now() + HUD_TIMEOUT);
+            active.show_hud();
             active.hud_was_shown = true;
             active.drawer_open = false;
             active.auto_next_at = None;
@@ -3300,7 +3409,7 @@ impl App {
             active.media.stop();
             active.media = Playback::open(request, 0);
             active.last_saved = Instant::now();
-            active.hud_visible_until = Some(Instant::now() + HUD_TIMEOUT);
+            active.show_hud();
             active.hud_was_shown = true;
             active.drawer_open = false;
             active.auto_next_at = None;
@@ -3348,44 +3457,79 @@ impl App {
     }
 
     fn play_next_video(&mut self) {
+        if let Some(index) = self.active.as_ref().and_then(|active| active.adjacent(1)) {
+            self.change_item(index);
+        }
+    }
+
+    fn play_local(&mut self, queue: local::Queue, resume: bool) {
+        let Some(item) = queue.files.get(queue.index) else { return };
+        if !local::allowed(&item.path, &local::roots()) || !item.path.is_file() || !local::supported(&item.path) {
+            self.show_toast(if self.english { "File unavailable" } else { "文件已移除或存储卡不可用" });
+            self.session_ui.advancing = false;
+            return;
+        }
+        let Ok(url) = url::Url::from_file_path(&item.path) else { return };
+        let position = if resume { self.library.local_progress.get(&item.id).copied().unwrap_or(0) } else { 0 };
+        let label = item.name();
+        let request = Request { url, proxy: None, headers: vec![], manifest: None, smooth_vod: false };
+        self.open_media(request, PlaybackSource::Local(queue), label, position);
+    }
+
+    fn change_item(&mut self, index: usize) {
         let Some(active) = self.active.as_ref() else {
             return;
         };
         match &active.source {
-            PlaybackSource::Film { episode, .. } => {
-                let next = self
-                    .detail
-                    .as_ref()
-                    .and_then(|detail| detail.episodes.iter().find(|cand| cand.key > *episode))
-                    .map(|cand| cand.key);
-                if let Some(key) = next {
-                    self.record();
-                    self.active = None;
-                    self.play_episode(key, 0);
-                }
+            PlaybackSource::Local(queue) => {
+                let item = local::Queue { files: queue.files.clone(), index };
+                self.session_ui.advancing = true;
+                self.play_local(item, false);
+            }
+            PlaybackSource::Film { film, server_key, queue, .. } => {
+                let Some(episode) = queue.get(index) else { return };
+                let source = PlaybackSource::Film {
+                    film: film.clone(),
+                    server_key: server_key.clone(),
+                    queue: queue.clone(),
+                    episode: episode.key,
+                };
+                let mut request = active.request.clone();
+                request.url = episode.url.clone();
+                request.manifest = match active.prepared(index) {
+                    Some(prepare::Prepared::Manifest(text)) => Some(text),
+                    _ => None,
+                };
+                let label = ui::episode_title(episode, self.english);
+                self.session_ui.advancing = true;
+                self.open_media(request, source, label, 0);
             }
             PlaybackSource::Cloud {
                 provider,
-                item,
                 folder_path,
                 folder_name,
                 siblings,
                 ..
             } => {
-                let next = siblings
-                    .iter()
-                    .position(|cand| cand.id == item.id)
-                    .and_then(|pos| siblings.get(pos + 1))
-                    .cloned();
+                let next = siblings.get(index).cloned();
                 if let Some(next_item) = next {
                     let provider = *provider;
                     let folder_path = folder_path.clone();
                     let folder_name = folder_name.clone();
                     let siblings = siblings.clone();
+                    if let Some(prepare::Prepared::Cloud(stream)) = active.prepared(index) {
+                        self.session_ui.advancing = true;
+                        self.finish_cloud(provider, CloudIntent::Resolve {
+                            item: next_item, folder_path, folder_name, siblings, resume_ms: 0,
+                        }, CloudOutcome::Stream(Ok(stream), None));
+                        return;
+                    }
                     self.record();
-                    self.active = None;
-                    self.route = Route::Home;
-                    self.tab = Tab::for_provider(provider);
+                    self.session_ui.advancing = true;
+                    if let Some(active) = self.active.as_mut() {
+                        active.auto_next_at = None;
+                        if !active.media.paused { active.media.toggle(); }
+                    }
                     self.resolve_cloud_video(
                         provider,
                         next_item,
@@ -3413,6 +3557,9 @@ impl App {
     }
 
     fn record_inner(&mut self, async_save: bool, persist: bool) {
+        if self.session_ui.private {
+            return;
+        }
         let Some(active) = self.active.as_mut() else {
             return;
         };
@@ -3420,17 +3567,26 @@ impl App {
             return;
         }
         let duration_ms = active.media.duration().unwrap_or(0);
-        let position_ms = if active.media.ended() {
+        let position_ms = if let Some(cast) = &active.cast {
+            cast.at
+        } else if active.media.ended() {
             0
         } else {
             active.media.position().unwrap_or(0)
         };
         active.last_saved = Instant::now();
         let updated = match &active.source {
+            PlaybackSource::Local(queue) => {
+                let id = &queue.files[queue.index].id;
+                self.library.clock.local(id);
+                self.library.local_progress.insert(id.clone(), position_ms);
+                true
+            }
             PlaybackSource::Film {
                 server_key,
                 film,
                 episode,
+                ..
             } => {
                 self.library.record(Watch {
                     server: server_key.clone(),
@@ -3477,6 +3633,15 @@ impl rayui::App for App {
         ui::app_theme()
     }
 
+    fn zoom(&self) -> f32 {
+        match self.display_edit {
+            Some((display::Field::Controls, draft)) => draft.hud(),
+            Some((_, draft)) => draft.scale,
+            None if self.route == Route::Playback => self.library.display.hud(),
+            None => self.library.display.scale,
+        }.factor()
+    }
+
     fn title(&self) -> String {
         app_name(self.english).into()
     }
@@ -3490,7 +3655,112 @@ impl rayui::App for App {
     }
 
     fn update(&mut self, message: Msg, _cx: &mut Cx) {
+        if self.session_ui.dark.is_some() {
+            self.session_ui.wake();
+            return;
+        }
         match message {
+            Msg::ChangeView(mode) => self.switch_view(mode),
+            Msg::FocusPicture => self.session_ui.picture_focus = !self.session_ui.picture_focus,
+            Msg::Back if self.session_ui.picture_focus => self.session_ui.picture_focus = false,
+            Msg::Stop => self.stop_session(),
+            Msg::QueueItem(index) => self.change_item(index),
+            Msg::AdjustOption(key, delta) => {
+                if let Some(active) = &mut self.active {
+                    if !active.options.change(key, delta, &mut active.media) {
+                        self.show_toast(if self.english { "Unavailable for this stream" } else { "当前视频不支持此操作" });
+                    }
+                }
+            }
+            Msg::Browse(path, recursive) => {
+                if recursive {
+                    self.library.local_root = path.clone();
+                    self.save();
+                }
+                self.local.browse(path, recursive, &self.store);
+            }
+            Msg::LocalPage(delta) => {
+                let pages = self.local.groups.len().div_ceil(24);
+                self.local.page = change_page(self.local.page, delta, pages);
+            }
+            Msg::LocalGroup(index) => {
+                if let Some(group) = self.local.groups.get(index) {
+                    self.local.group = Some(index);
+                    self.local.season = self.local.seasons(index).first().copied();
+                    if group.len() == 1 { self.local.details = group.first().copied(); }
+                }
+            }
+            Msg::LocalSeason(season) => self.local.season = Some(season),
+            Msg::LocalDetails(index) => self.local.details = Some(index),
+            Msg::FilterLocal => {
+                use local::Filter;
+                self.local.filter = match self.local.filter {
+                    Filter::All => Filter::Movies,
+                    Filter::Movies => Filter::Series,
+                    Filter::Series => Filter::Animation,
+                    Filter::Animation => Filter::Recent,
+                    Filter::Recent => Filter::All,
+                };
+                self.local.page = 0;
+                self.local.regroup();
+            }
+            Msg::SaveOffline => self.save_offline(),
+            Msg::CheckUpdates => self.check_updates(true),
+            Msg::CancelSync => self.transfer = None,
+            Msg::HostSync => {
+                if !self.pair(None) {
+                    self.show_toast(if self.english { "Connect to Wi-Fi first" } else { "请先连接局域网" });
+                }
+            }
+            Msg::StartCast => self.start_cast(),
+            Msg::ReturnCast => self.finish_cast(true),
+            Msg::PlayLocal(index, resume) => {
+                if let Some(queue) = self.local.queue(index) {
+                    self.play_local(queue, resume);
+                }
+            }
+            Msg::PreviousVideo => {
+                if let Some(index) = self.active.as_ref().and_then(|active| active.adjacent(-1)) {
+                    self.change_item(index);
+                }
+            }
+            Msg::Private => {
+                if !self.session_ui.private { self.record(); }
+                self.session_ui.private = !self.session_ui.private;
+                playback::set_private(self.session_ui.private);
+                self.session_ui.end_item();
+            }
+            Msg::Timer => {
+                self.session_ui.timer = self.session_ui.timer.step(Instant::now());
+            }
+            Msg::ScreenOff => {
+                if let Some(active) = &mut self.active { active.drawer_open = false; }
+                if self.session_ui.screen_off().is_err() {
+                    self.show_toast(if self.english { "Screen control unavailable" } else { "当前系统不支持息屏" });
+                }
+            }
+            Msg::EditDisplay(field) => self.display_edit = Some((field, self.library.display)),
+            Msg::AdjustDisplay(delta) => {
+                if let Some((field, draft)) = self.display_edit.as_mut() {
+                    draft.step(*field, delta);
+                }
+            }
+            Msg::Back if self.display_edit.is_some() => self.display_edit = None,
+            Msg::SaveDisplay => {
+                if let Some((_, draft)) = self.display_edit {
+                    let old = std::mem::replace(&mut self.library.display, draft);
+                    if self.save() {
+                        self.result_page = self.result_page * old.scale.results() / draft.scale.results();
+                        self.episode_page = self.episode_page * old.scale.episodes() / draft.scale.episodes();
+                        if let Some(active) = &mut self.active {
+                            active.hud_timeout = draft.timeout();
+                        }
+                        self.display_edit = None;
+                    } else {
+                        self.library.display = old;
+                    }
+                }
+            }
             Msg::Back => match self.route {
                 Route::Home => {
                     if self.home_source_picker_open {
@@ -3504,6 +3774,8 @@ impl rayui::App for App {
                         && self.cloud_pane(Provider::Quark).can_go_up()
                     {
                         self.cloud_up(Provider::Quark);
+                    } else if self.tab == Tab::Local && self.local.back(&self.store) {
+                        self.notice = None;
                     } else if self.tab != Tab::Discover {
                         self.tab = Tab::Discover;
                         self.notice = None;
@@ -3541,19 +3813,18 @@ impl rayui::App for App {
                     if let Some(active) = self.active.as_mut() {
                         if active.drawer_open {
                             active.drawer_open = false;
-                            active.show_hud(HUD_TIMEOUT);
+                            active.show_hud();
                             return;
                         }
                     }
-                    self.record();
-                    self.active = None;
-                    self.route = self.play_origin;
+                    self.stop_session();
                 }
             },
             Msg::Tab(tab) => {
                 self.home_source_picker_open = false;
                 self.rail_expanded = false;
                 self.tab = tab;
+                if tab == Tab::Favorites { self.check_updates(false); }
                 self.route = Route::Home;
                 self.notice = None;
                 match tab {
@@ -3573,15 +3844,17 @@ impl rayui::App for App {
                     Tab::Baidu => self.ensure_cloud_loaded(Provider::Baidu),
                     Tab::Quark => self.ensure_cloud_loaded(Provider::Quark),
                     Tab::Favorites | Tab::Recent => self.enqueue_favorite_and_recent_covers(),
+                    Tab::Local => self.local.refresh(&self.store),
                     Tab::Settings => {}
                 }
             }
             Msg::TabDelta(delta) => {
-                let count = 6isize;
+                let count = 7isize;
                 let next = (self.tab.index() as isize + isize::from(delta)).rem_euclid(count) as usize;
                 let target = Tab::from_index(next);
                 self.home_source_picker_open = false;
                 self.tab = target;
+                if target == Tab::Favorites { self.check_updates(false); }
                 self.route = Route::Home;
                 self.notice = None;
                 match target {
@@ -3601,6 +3874,7 @@ impl rayui::App for App {
                     Tab::Baidu => self.ensure_cloud_loaded(Provider::Baidu),
                     Tab::Quark => self.ensure_cloud_loaded(Provider::Quark),
                     Tab::Favorites | Tab::Recent => self.enqueue_favorite_and_recent_covers(),
+                    Tab::Local => self.local.refresh(&self.store),
                     Tab::Settings => {}
                 }
             }
@@ -3910,7 +4184,7 @@ impl rayui::App for App {
                 }
             }
             Msg::ResultPage(delta) => {
-                let pages = self.results.len().div_ceil(ui::RESULT_ROWS);
+                let pages = self.results.len().div_ceil(self.library.display.scale.results());
                 let page = change_page(self.result_page, delta, pages);
                 if self.result_page != page {
                     self.result_page = page;
@@ -3919,7 +4193,7 @@ impl rayui::App for App {
             }
             Msg::EpisodePage(delta) => {
                 if let Some(detail) = self.detail.as_ref() {
-                    let pages = detail.episodes.len().div_ceil(ui::EPISODE_ROWS);
+                    let pages = detail.episodes.len().div_ceil(self.library.display.scale.episodes());
                     self.episode_page = change_page(self.episode_page, delta, pages);
                 }
             }
@@ -3967,14 +4241,14 @@ impl rayui::App for App {
             Msg::Pause => {
                 if let Some(active) = self.active.as_mut() {
                     active.media.toggle();
-                    active.show_hud(HUD_TIMEOUT);
+                    active.show_hud();
                 }
                 self.record();
             }
             Msg::Skip(direction) => {
                 if let Some(active) = self.active.as_mut() {
-                    active.media.skip(i64::from(direction) * 10_000);
-                    active.show_hud(HUD_TIMEOUT);
+                    active.media.skip(i64::from(direction) * i64::from(self.library.display.skip_seconds) * 1000);
+                    active.show_hud();
                 }
             }
             Msg::ToggleHud => {
@@ -3988,19 +4262,19 @@ impl rayui::App for App {
             Msg::TogglePlayerDrawer => {
                 if let Some(active) = self.active.as_mut() {
                     active.drawer_open = !active.drawer_open;
-                    active.show_hud(HUD_TIMEOUT);
+                    active.show_hud();
                 }
             }
             Msg::PlayerDrawerTab(delta) => {
                 if let Some(active) = self.active.as_mut() {
                     if active.drawer_open {
-                        active.drawer_tab = (active.drawer_tab as i8 + delta).rem_euclid(3) as u8;
+                        active.drawer_tab = (active.drawer_tab as i8 + delta).rem_euclid(5) as u8;
                     }
                 }
             }
             Msg::SetPlayerDrawerTab(tab) => {
                 if let Some(active) = self.active.as_mut() {
-                    active.drawer_tab = tab.min(2);
+                    active.drawer_tab = tab.min(4);
                 }
             }
             Msg::SetQuality(quality) => {
@@ -4103,14 +4377,20 @@ impl rayui::App for App {
                 startup.drew = true;
             }
         }
-        if EXIT.load(AtomicOrdering::Relaxed) || self.fn_exit.poll_pressed() {
+        if EXIT.load(AtomicOrdering::Relaxed) || (!rayui::media::available() && self.fn_exit.poll_pressed()) {
             self.record();
             self.active = None;
             self.close_companion();
             cx.quit();
             return true;
         }
-        let mut changed = self.route != Route::Playback && self.posters.poll();
+        let mut changed = self.process_session(cx);
+        changed |= self.poll_cast();
+        changed |= self.poll_download();
+        changed |= self.updates.poll(&self.store);
+        changed |= self.poll_pair();
+        changed |= self.local.poll(&self.store, self.tab == Tab::Local && self.route == Route::Home);
+        changed |= self.route != Route::Playback && self.posters.poll();
         let can_step_category = self.route == Route::Home
             && self.tab == Tab::Discover
             && self.editor.is_none()
@@ -4312,16 +4592,23 @@ impl rayui::App for App {
         let mut should_record_async = false;
         if let Some(active) = self.active.as_mut() {
             let ended = active.media.ended();
+            let waiting = !active.media.has_frame() || active.media.info.buffering < 100;
             let hud_visible = active.hud_shown();
-            changed |= active.media.tick(hud_visible);
+            let foreground = !cfg!(feature = "gizlet-os") || !unsafe { rayui::ffi::IsWindowHidden() };
+            let render = foreground && self.session_ui.dark.is_none() && self.session_ui.mode != session::Mode::Listen;
+            changed |= active.media.tick(hud_visible, render, foreground && self.session_ui.dark.is_none());
+            if waiting && active.media.has_frame() && active.media.info.buffering == 100 {
+                active.show_hud();
+            }
+            active.prepare(self.session_ui.timer, &self.cloud_accounts, self.library.quality);
             if !ended && active.media.ended() {
                 should_record = true;
-                if active.has_next(self.detail.as_ref()) {
+                if active.adjacent(1).is_some() && self.session_ui.timer != session::Timer::End {
                     active.auto_next_at = Some(Instant::now() + AUTO_NEXT_DELAY);
                     active.last_countdown_sec = Some(AUTO_NEXT_DELAY.as_secs());
                 }
                 changed = true;
-            } else if active.media.can_persist()
+            } else if !self.session_ui.private && active.media.can_persist()
                 && !active.media.paused
                 && !active.media.ended()
                 && active.media.error.is_none()
@@ -4647,6 +4934,8 @@ mod tests {
         App {
             store,
             library: Library::default(),
+            display_edit: None,
+            swap_ab: false,
             favorites: Vec::new(),
             cloud_accounts: Accounts::default(),
             route: Route::Home,
@@ -4709,6 +4998,11 @@ mod tests {
             episode_page: 0,
             posters,
             active: None,
+            session_ui: Default::default(),
+            local: Default::default(),
+            download: None,
+            updates: Default::default(),
+            transfer: None,
             notice: None,
             toast: None,
             toast_seq: 0,

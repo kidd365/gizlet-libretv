@@ -662,12 +662,18 @@ pub struct VideoDraw {
 }
 
 impl VideoDraw {
-    pub fn draw(&self, painter: &Painter, rect: Rect) {
+    pub fn draw(&self, painter: &Painter, rect: Rect, mode: usize) {
         if rect.w <= 0.0 || rect.h <= 0.0 || self.aspect <= 0.0 {
             return;
         }
-        let width = rect.w.min(rect.h * self.aspect);
-        let height = width / self.aspect;
+        let aspect = match mode {
+            1 => rect.w / rect.h,
+            3 => 4.0 / 3.0,
+            4 => 16.0 / 9.0,
+            _ => self.aspect,
+        };
+        let width = if mode == 2 { rect.w.max(rect.h * aspect) } else { rect.w.min(rect.h * aspect) };
+        let height = width / aspect;
         let x = rect.cx() - width / 2.0;
         let y = rect.cy() - height / 2.0;
 

@@ -24,8 +24,6 @@ pub(crate) struct CardUi {
 }
 
 pub(super) const CANDIDATES: usize = 8;
-pub(super) const RESULT_ROWS: usize = 12;
-pub(super) const EPISODE_ROWS: usize = 16;
 const SCROLL_TILE_PAD: f32 = 12.0;
 const SCROLL_CONTROL_PAD: f32 = 12.0;
 const POSTER_CARD_HEIGHT: f32 = 278.0;
@@ -120,6 +118,7 @@ fn home_ambient_tint(app: &App, vod_snap: Option<&crate::VodUiSnapshot>) -> Colo
         Tab::Baidu => rgb(0x1E4068),
         Tab::Quark => rgb(0x37286A),
         Tab::Recent => rgb(0x19473D),
+        Tab::Local => rgb(0x143A47),
         Tab::Settings => rgb(0x232D47),
     }
 }
@@ -197,6 +196,7 @@ fn rail_nav_item(
         Tab::Baidu => rgb(0x38BDF8),
         Tab::Quark => rgb(0xA78BFA),
         Tab::Recent => rgb(0x34D399),
+        Tab::Local => rgb(0x2DD4BF),
         Tab::Settings => rgb(0xCBD5E1),
     };
     let icon_el = icon(icon_kind, 24.0).color(if active {
@@ -300,7 +300,7 @@ fn left_rail(app: &App) -> Element<Msg> {
     })
     .fill();
 
-    let items = column([
+    let mut items = column([
         rail_brand_button(app),
         spacer().height(Size::Fixed(6.0)),
         rail_nav_item(
@@ -344,6 +344,14 @@ fn left_rail(app: &App) -> Element<Msg> {
             expanded,
         ),
         rail_nav_item(
+            Tab::Local,
+            Icon::Storage,
+            tr(english, "本地", "Local"),
+            None,
+            app.tab == Tab::Local,
+            expanded,
+        ),
+        rail_nav_item(
             Tab::Settings,
             Icon::Gear,
             tr(english, "设置", "Settings"),
@@ -351,8 +359,20 @@ fn left_rail(app: &App) -> Element<Msg> {
             app.tab == Tab::Settings,
             expanded,
         ),
+    ]);
+    if app.active.is_some() {
+        let mut playing = button(if expanded { tr(english, "返回播放", "Now playing") } else { "▶" })
+            .key("back-to-player")
+            .on_press_hint(Msg::ChangeView(crate::session::Mode::Full), tr(english, "返回播放", "Player"))
+            .fill_width();
+        if app.session_ui.mode == crate::session::Mode::Picture {
+            playing = playing.on_secondary(Msg::FocusPicture, tr(english, "控制小窗", "Control PiP"));
+        }
+        items = items.child(playing);
+    }
+    let items = items.children([
         spacer().fill(),
-        text(if expanded { "L / R 切栏" } else { "L/R" })
+        text(if expanded { tr(english, "L / R 切栏", "L / R Tabs") } else { "L/R" })
             .style(Type::Caption)
             .color(rgba(0xFFFFFF, 110))
             .text_align(Align::Center),
@@ -364,7 +384,7 @@ fn left_rail(app: &App) -> Element<Msg> {
         bottom: 12.0,
         left: 9.0,
     })
-    .fill();
+    .fill().scroll();
 
     stack([rail_bg, items])
         .width(Size::Fixed(width))
@@ -372,6 +392,83 @@ fn left_rail(app: &App) -> Element<Msg> {
 }
 
 pub(super) fn view(app: &App) -> Element<Msg> {
+    let base = browse(app);
+    if app.session_ui.mode != crate::session::Mode::Picture || app.route == Route::Playback
+        || app.editor.is_some() || app.display_edit.is_some() {
+        return base;
+    }
+    let Some(active) = &app.active else { return base };
+    let frame = active.media.video_frame();
+    let focused = app.session_ui.picture_focus;
+    let video = custom(move |painter, rect, _| {
+        painter.rect(rect.x, rect.y, rect.w, rect.h, 8.0, rgb(0x050608));
+        if let Some(frame) = &frame { frame.draw(painter, rect, 0); }
+        painter.outline(rect.x, rect.y, rect.w, rect.h, 8.0, 2.0, rgb(0xFFFFFF));
+        if focused { painter.focus_ring(rect.x, rect.y, rect.w, rect.h, 8.0, 1.0); }
+    })
+    .key("pip-video")
+    .width(Size::Fixed(264.0))
+    .height(Size::Fixed(148.0))
+    .on_press_hint(Msg::ChangeView(crate::session::Mode::Full), tr(app.english, "全屏", "Full screen"))
+    .on_secondary(Msg::Pause, tr(app.english, "播放/暂停", "Play/pause"))
+    .on_tertiary(Msg::NextVideo, tr(app.english, "下一集", "Next"))
+    .on_back_hint(Msg::Back, tr(app.english, "片库", "Browse"))
+    .on_menu(Msg::FocusPicture, tr(app.english, "片库", "Browse"));
+    let video = if focused { video.autofocus() } else { video };
+    let overlay = column([spacer().fill(), row([spacer().fill(), video]).fill_width()])
+        .padding(Insets { top: 0.0, right: 18.0, bottom: 52.0, left: 0.0 }).fill();
+    if focused {
+        let hint = stack([
+            custom(|painter, rect, _| painter.rect(rect.x, rect.y, rect.w, rect.h, 0.0, rgb(0x0B0E17))).fill(),
+            column([text(tr(app.english, "确认 全屏 · X 暂停/继续 · Y 下一集 · 返回 片库", "Confirm Full · X Pause/Play · Y Next · Back Browse"))
+                .style(Type::Caption)]).fill().center(),
+        ]).height(Size::Fixed(44.0)).fill_width();
+        stack([base.disabled(true), overlay, column([spacer().fill(), hint]).fill()])
+            .key("pip-active").focus_scope().fill()
+    } else {
+        stack([base, overlay]).on_menu(Msg::FocusPicture, tr(app.english, "控制小窗", "Control PiP")).fill()
+    }
+}
+
+fn browse(app: &App) -> Element<Msg> {
+    if let Some(transfer) = &app.transfer {
+        let english = app.english;
+        let body = column([
+            text(tr(english, "同步收藏和进度", "Sync favorites and progress")).style(Type::Headline),
+            wrap_note(if transfer.code.is_empty() { tr(english, "同步中…", "Syncing…") }
+                else { tr(english, "在同一局域网的另一台影盒输入以下配对码，三分钟内有效。", "Enter this code on the other CineBox on your LAN within three minutes.") }),
+            text(transfer.code.clone()).style(Type::BodyStrong).wrap(),
+            primary(tr(english, "取消", "Cancel"), Msg::CancelSync).autofocus(),
+        ]).gap(18.0).pad(14.0).fill().scroll();
+        return page("CineBox").body(body).on_back(Msg::CancelSync).into();
+    }
+    if let Some((field, draft)) = app.display_edit {
+        let english = app.english;
+        let mut preview = column([
+            section(tr(english, "实时预览", "Live preview")),
+            text(tr(english, "山海之间 · 第 12 集", "Between Tides · Episode 12"))
+                .style(Type::Headline),
+            text(tr(english, "继续播放", "Resume playback")).style(Type::BodyStrong),
+            progress(0.36).fill_width(),
+            quiet("00:15:30  /  00:43:00"),
+            divider(),
+            button(format!("←   {}   →", draft.label(field, english)))
+                .key("display-value")
+                .on_adjust(Msg::AdjustDisplay)
+                .on_press_hint(Msg::SaveDisplay, tr(english, "保存", "Save"))
+                .autofocus()
+                .fill_width(),
+            quiet(tr(english, "左右调整，确认保存，返回取消", "Left/right to adjust, confirm to save, back to cancel")),
+        ]).gap(14.0).pad(20.0).fill().scroll();
+        if matches!(app.notice, Some((Notice::Save, _))) {
+            preview = preview.children(notice(app));
+        }
+        return page(field.title(english))
+            .key(("display", field))
+            .body(preview)
+            .on_back_hint(Msg::Back, tr(english, "取消", "Cancel"))
+            .into();
+    }
     if let Some(editor) = app.editor.as_ref() {
         return edit(app, editor);
     }
@@ -395,7 +492,7 @@ pub(super) fn view(app: &App) -> Element<Msg> {
             Tab::Baidu => !app.cloud_pane(Provider::Baidu).items.is_empty(),
             Tab::Quark => !app.cloud_pane(Provider::Quark).items.is_empty(),
             Tab::Favorites => !app.favorites.is_empty(),
-            Tab::Recent | Tab::Settings => true,
+            Tab::Recent | Tab::Local | Tab::Settings => true,
         };
         let body = match app.tab {
             Tab::Discover => {
@@ -407,10 +504,12 @@ pub(super) fn view(app: &App) -> Element<Msg> {
             Tab::Baidu => cloud_tab(app, Provider::Baidu),
             Tab::Quark => cloud_tab(app, Provider::Quark),
             Tab::Recent => recent_tab(app),
+            Tab::Local => local_tab(app),
             Tab::Settings => settings_tab(app),
         };
         let back_hint = match app.tab {
             _ if app.rail_expanded => Some(tr(english, "收起侧轨", "Collapse")),
+            Tab::Local if app.local.directory.is_some() => Some(tr(english, "返回", "Back")),
             Tab::Baidu if app.cloud_pane(Provider::Baidu).can_go_up() => {
                 Some(tr(english, "返回上级", "Up"))
             }
@@ -438,8 +537,11 @@ pub(super) fn view(app: &App) -> Element<Msg> {
                 layers.push(picker_el);
             }
         }
+        let local_page = (app.tab == Tab::Local).then_some((
+            app.local.directory.as_ref(), app.local.group, app.local.details, app.local.recursive,
+        ));
         let mut root = stack(layers)
-            .key(("home", app.tab.index(), home_ready))
+            .key(("home", app.tab.index(), home_ready, local_page))
             .fill()
             .focus_scope()
             .on_page(Msg::TabDelta);
@@ -1219,7 +1321,7 @@ fn discover(
                     card_el
                 })
                 .collect();
-            let mut scroll_children = vec![grid(4, tiles).gap(14.0).fill_width()];
+            let mut scroll_children = vec![grid(app.library.display.scale.columns(), tiles).gap(14.0).fill_width()];
             if page_num > 1 || page_num < page_count {
                 scroll_children.push(
                     row([
@@ -1342,7 +1444,7 @@ fn discover(
                 })
                 .collect();
             body = body.child(
-                column([grid(4, tiles).gap(14.0).fill_width()])
+                column([grid(app.library.display.scale.columns(), tiles).gap(14.0).fill_width()])
                     .pad(SCROLL_TILE_PAD)
                     .fill()
                     .scroll(),
@@ -1351,7 +1453,8 @@ fn discover(
     }
 
     body.on_tertiary(Msg::RefreshDiscover, tr(english, "刷新", "Refresh"))
-        .on_menu(Msg::OpenCompanion, tr(english, "手机配置", "Phone setup"))
+        .on_menu(if app.session_ui.mode == crate::session::Mode::Picture { Msg::FocusPicture } else { Msg::OpenCompanion },
+            if app.session_ui.mode == crate::session::Mode::Picture { "PiP" } else { tr(english, "手机配置", "Phone setup") })
 }
 
 fn poster_detail(app: &App) -> Element<Msg> {
@@ -1720,7 +1823,7 @@ fn cloud_tab(app: &App, provider: Provider) -> Element<Msg> {
                     item_tile
                 })
                 .collect();
-            column([grid(3, tiles).gap(14.0).fill_width()])
+            column([grid(app.library.display.scale.cloud_columns(), tiles).gap(14.0).fill_width()])
                 .gap(10.0)
                 .pad(SCROLL_TILE_PAD)
                 .fill()
@@ -1793,7 +1896,8 @@ fn cloud_tab(app: &App, provider: Provider) -> Element<Msg> {
     }
 
     body.on_tertiary(Msg::CloudRefresh(provider), tr(english, "刷新", "Refresh"))
-        .on_menu(Msg::OpenCompanion, tr(english, "手机配置", "Phone setup"))
+        .on_menu(if app.session_ui.mode == crate::session::Mode::Picture { Msg::FocusPicture } else { Msg::OpenCompanion },
+            if app.session_ui.mode == crate::session::Mode::Picture { "PiP" } else { tr(english, "手机配置", "Phone setup") })
 }
 
 fn cloud_onboarding(provider: Provider, english: bool) -> Element<Msg> {
@@ -2234,6 +2338,7 @@ fn favorites_tab(app: &App) -> Element<Msg> {
                     .autofocus(),
             );
     }
+    content = content.on_tertiary(Msg::CheckUpdates, tr(english, "检查更新", "Check updates"));
     for (index, favorite) in app.favorites.iter().enumerate() {
         let source = short(&favorite.film.source_name, 20);
         let name = short(&favorite.film.name, 20);
@@ -2252,6 +2357,10 @@ fn favorites_tab(app: &App) -> Element<Msg> {
                 tr(english, "查看选集", "Episodes"),
             ),
         };
+        let count = app.updates.count(favorite);
+        let detail = if count > 0 && favorite.episode.is_none() {
+            if english { format!("{count} new · {detail}") } else { format!("新增 {count} 集 · {detail}") }
+        } else { detail };
         let item = list_row(title)
             .key((
                 "favorite",
@@ -2305,6 +2414,120 @@ fn favorites_tab(app: &App) -> Element<Msg> {
         );
     }
     content
+}
+
+fn local_tab(app: &App) -> Element<Msg> {
+    let browser = &app.local;
+    let english = app.english;
+    let mut body = column([]).gap(10.0).pad(14.0).fill().scroll();
+    if let Some((index, file)) = browser.details.and_then(|index| Some((index, browser.videos.get(index)?))) {
+        let resume = app.library.local_progress.get(&file.id).copied().unwrap_or_default();
+        let play = if resume > 0 {
+            format!("{} · {}", tr(english, "继续播放", "Resume"), time(resume))
+        } else { tr(english, "立即播放", "Play").into() };
+        let cover = file.cover.as_deref().map(|path| (path, file.dimensions.0, file.dimensions.1));
+        let meta = column([
+            text(file.name()).style(Type::Title).wrap(),
+            quiet(format!("{:.1} MiB · {}", file.bytes as f64 / 1048576.0, time(file.duration))),
+            quiet(if file.video.is_empty() { "—" } else { &file.video }),
+            wrap_note(format!("{} · {}", tr(english, "音轨", "Audio"), file.audio)),
+        ]).fill_width().gap(8.0);
+        body = body.child(row([
+            smart_poster_box(cover, &file.title, accent_color(&file.title), 220.0, 180.0, 12.0),
+            meta,
+        ]).gap(12.0).fill_width())
+            .child(primary(&play, Msg::PlayLocal(index, true)).autofocus());
+        if resume > 0 {
+            body = body.child(button(tr(english, "从头播放", "Start over"))
+                .on_press(Msg::PlayLocal(index, false)).fill_width());
+        }
+        return body.child(wrap_note(file.plot.clone()))
+            .child(wrap_note(file.path.file_name().unwrap_or_default().to_string_lossy().to_string()));
+    }
+    if let Some(group) = browser.group.filter(|group| *group < browser.groups.len()) {
+        let files = &browser.groups[group];
+        let title = &browser.videos[files[0]].title;
+        body = body.child(text(title.clone()).style(Type::Headline).wrap());
+        let seasons = browser.seasons(group);
+        body = body.child(row(seasons.into_iter().map(|season| {
+            button(format!("S{season:02}")).on_press(Msg::LocalSeason(season))
+                .button_style(if browser.season == Some(season) { ButtonStyle::Filled } else { ButtonStyle::Tonal })
+        })).gap(8.0).fill_width().scroll());
+        for index in files {
+            let file = &browser.videos[*index];
+            if browser.season != Some(file.season) { continue; }
+            let detail = app.library.local_progress.get(&file.id).map(|position| time(*position))
+                .unwrap_or_else(|| time(file.duration));
+            let row = list_row(file.name()).detail(detail)
+                .on_press(Msg::LocalDetails(*index))
+                .on_secondary(Msg::PlayLocal(*index, true), tr(english, "播放", "Play"));
+            body = body.child(if files.iter().find(|item| browser.videos[**item].season == file.season) == Some(index) {
+                row.autofocus()
+            } else { row });
+        }
+        return body;
+    }
+    let Some(folder) = &browser.directory else {
+        body = body.key("local-roots").child(section(tr(english, "本地影视库", "Local videos")));
+        if let Some(root) = &app.library.local_root {
+            body = body.child(list_row(tr(english, "已选影视库", "Saved library")).autofocus()
+                .detail(root.to_string_lossy().to_string()).on_press(Msg::Browse(Some(root.clone()), true)));
+        }
+        for (index, root) in browser.folders.iter().enumerate() {
+            let entry = list_row(root.to_string_lossy().to_string()).chevron()
+                .on_press(Msg::Browse(Some(root.clone()), false));
+            body = body.child(if index == 0 && app.library.local_root.is_none() { entry.autofocus() } else { entry });
+        }
+        return body.child(wrap_note(tr(english, "进入视频文件夹，选择「扫描为影视库」。", "Open a folder and select Scan library.")));
+    };
+    let folder_label = folder.file_name().unwrap_or_default().to_string_lossy().to_string();
+    let switch = if browser.recursive { tr(english, "文件夹", "Folders") } else { tr(english, "扫描为影视库", "Scan library") };
+    let mut controls = row([button(switch).on_press(Msg::Browse(Some(folder.clone()), !browser.recursive)).autofocus().fill_width()]);
+    if browser.recursive {
+        let label = if english { ["All", "Movies", "Series", "Animation", "Recent"] }
+            else { ["全部", "电影", "剧集", "动漫", "最近添加"] }[browser.filter as usize];
+        controls = controls.child(button(label).fill_width().on_press(Msg::FilterLocal));
+    }
+    body = body.child(section(folder_label)).child(controls.gap(10.0).fill_width())
+        .on_tertiary(Msg::Browse(Some(folder.clone()), browser.recursive), tr(english, "刷新", "Refresh"));
+    if browser.error {
+        body = body.child(wrap_note(tr(english, "部分目录无法读取，请检查存储卡。", "Check storage. Some folders could not be opened.")));
+    }
+    if browser.loading {
+        body = body.child(quiet(tr(english, "扫描中…", "Scanning…")));
+    } else if browser.videos.is_empty() && browser.folders.is_empty() {
+        body = body.child(quiet(tr(english, "没有找到视频", "No videos found")));
+    }
+    if !browser.recursive {
+        for path in &browser.folders {
+            body = body.child(list_row(path.file_name().unwrap_or_default().to_string_lossy().to_string())
+                .chevron().on_press(Msg::Browse(Some(path.clone()), false)));
+        }
+        for (index, video) in browser.videos.iter().enumerate() {
+            body = body.child(list_row(video.name()).detail(time(video.duration))
+                .on_press(Msg::LocalDetails(index))
+                .on_secondary(Msg::PlayLocal(index, true), tr(english, "播放", "Play")));
+        }
+        return body;
+    }
+    let tiles = browser.groups.iter().enumerate().skip(browser.page * 24).take(24).map(|(index, group)| {
+        let video = &browser.videos[group[0]];
+        let subtitle = if video.episode.is_some() {
+            if english { format!("{} episodes", group.len()) } else { format!("共 {} 集", group.len()) }
+        } else { video.year.clone() };
+        let card = CardUi {
+            title: video.title.as_str().into(),
+            subtitle: subtitle.into(),
+            badge: None,
+            monogram: poster_monogram(&video.title).into(),
+            accent: accent_color(&video.title),
+        };
+        let cover = video.cover.as_deref().map(|path| (path, video.dimensions.0, video.dimensions.1));
+        poster_card(card, cover, CLOUD_ART_HEIGHT, CLOUD_CARD_HEIGHT, false)
+            .key(("local", video.id.as_str(), index)).on_press(Msg::LocalGroup(index))
+    });
+    body.child(grid(app.library.display.scale.cloud_columns(), tiles.collect()).gap(12.0).fill_width())
+        .children(pagination(browser.page, browser.groups.len().div_ceil(24), Msg::LocalPage, english))
 }
 
 fn settings_tab(app: &App) -> Element<Msg> {
@@ -2378,7 +2601,33 @@ fn settings_tab(app: &App) -> Element<Msg> {
         short(&summary, 46)
     };
 
-    let mut content = column([
+    let settings = crate::display::FIELDS.into_iter().map(|field| {
+        let option = list_row(field.title(english))
+            .key(("display-field", field))
+            .detail(app.library.display.label(field, english))
+            .chevron()
+            .on_press(Msg::EditDisplay(field));
+        if field == crate::display::Field::Interface {
+            option.autofocus()
+        } else {
+            option
+        }
+    });
+    let mut content = column([section(tr(english, "显示与播放", "Display & Playback"))])
+        .children(settings)
+        .child(list_row(tr(english, "AirPlay 电视地址", "AirPlay receiver"))
+            .detail(if app.library.television.is_empty() { "IP:7000" } else { &app.library.television })
+            .on_press(Msg::Edit(Purpose::Television)))
+        .child(list_row(tr(english, "私密播放（本次运行）", "Private playback this session"))
+            .with_switch(app.session_ui.private)
+            .on_press(Msg::Private))
+        .child(section(tr(english, "多设备同步", "Device sync")))
+        .child(list_row(tr(english, "生成一次性配对码", "Create pairing code"))
+            .detail(tr(english, "局域网同步收藏和进度，较新的修改优先", "Sync favorites and progress on LAN, newer changes win"))
+            .on_press(Msg::HostSync).disabled(app.session_ui.private))
+        .child(list_row(tr(english, "输入配对码同步", "Enter pairing code"))
+            .on_press(Msg::Edit(Purpose::Pair)).disabled(app.session_ui.private))
+        .children([
         section(tr(english, "网盘账号与快捷配置", "Cloud Accounts & Setup")),
         list_row(tr(english, "手机扫码配置 (推荐)", "Phone LAN Setup"))
             .detail(tr(
@@ -2387,8 +2636,7 @@ fn settings_tab(app: &App) -> Element<Msg> {
                 "Batch-paste & test VOD sources or paste cloud cookies",
             ))
             .chevron()
-            .on_press(Msg::OpenCompanion)
-            .autofocus(),
+            .on_press(Msg::OpenCompanion),
         list_row(tr(english, "百度网盘账号", "Baidu Netdisk"))
             .detail(baidu_detail)
             .chevron()
@@ -2604,13 +2852,14 @@ fn results(app: &App) -> Element<Msg> {
         };
         content = content.child(quiet(warning));
     }
-    let start = app.result_page * RESULT_ROWS;
+    let per_page = app.library.display.scale.results();
+    let start = app.result_page * per_page;
     let tiles: Vec<Element<Msg>> = app
         .results
         .iter()
         .enumerate()
         .skip(start)
-        .take(RESULT_ROWS)
+        .take(per_page)
         .map(|(index, film)| {
             let cached = film
                 .poster
@@ -2641,14 +2890,14 @@ fn results(app: &App) -> Element<Msg> {
         .collect();
     content
         .child(
-            column([grid(4, tiles).gap(14.0).fill_width()])
+            column([grid(app.library.display.scale.columns(), tiles).gap(14.0).fill_width()])
                 .pad(SCROLL_TILE_PAD)
                 .fill()
                 .scroll(),
         )
         .children(pagination(
             app.result_page,
-            app.results.len().div_ceil(RESULT_ROWS),
+            app.results.len().div_ceil(per_page),
             Msg::ResultPage,
             english,
         ))
@@ -2682,7 +2931,7 @@ fn details(app: &App) -> Element<Msg> {
             .filter(|text| !text.trim().is_empty())
             .map(|text| short(text, 108));
 
-        let mut meta = column([text(short(&film.name, 28)).style(Type::Headline)]).gap(6.0);
+        let mut meta = column([text(short(&film.name, 44)).style(Type::Headline).wrap()]).gap(6.0);
         if !subtitle.is_empty() {
             meta = meta.child(text(subtitle).style(Type::Caption).role(Role::Primary));
         }
@@ -2744,7 +2993,11 @@ fn details(app: &App) -> Element<Msg> {
                     .on_press(Msg::ToggleFavorite(None)),
             );
             meta = meta.child(spacer().height(Size::Fixed(4.0))).child(
-                row(actions).gap(10.0).align(Align::Center).fill_width(),
+                if app.library.display.scale.columns() == 2 {
+                    column(actions).gap(8.0).fill_width()
+                } else {
+                    row(actions).gap(10.0).align(Align::Center).fill_width()
+                },
             );
         }
 
@@ -2800,12 +3053,13 @@ fn details(app: &App) -> Element<Msg> {
             .fill_width(),
         );
 
-    let start = app.episode_page * EPISODE_ROWS;
+    let per_page = app.library.display.scale.episodes();
+    let start = app.episode_page * per_page;
     let selected = detail
         .episodes
         .iter()
         .skip(start)
-        .take(EPISODE_ROWS)
+        .take(per_page)
         .map(|episode| {
             let saved = details_snap
                 .as_ref()
@@ -2832,10 +3086,10 @@ fn details(app: &App) -> Element<Msg> {
             btn
         });
     content
-        .child(grid(4, selected.collect()).fill_width().gap(10.0))
+        .child(grid(app.library.display.scale.columns(), selected.collect()).fill_width().gap(10.0))
         .children(pagination(
             app.episode_page,
-            detail.episodes.len().div_ceil(EPISODE_ROWS),
+            detail.episodes.len().div_ceil(per_page),
             Msg::EpisodePage,
             english,
         ))
@@ -2870,6 +3124,8 @@ fn edit(app: &App, editor: &Editor) -> Element<Msg> {
     let cancel_hint = tr(english, "取消输入", "Cancel");
     let title = match editor.purpose {
         Purpose::Server => tr(english, "LibreTV 服务地址", "LibreTV Server Address"),
+        Purpose::Television => tr(english, "AirPlay 电视地址", "AirPlay receiver"),
+        Purpose::Pair => tr(english, "输入配对码", "Pairing code"),
         Purpose::Manifest => tr(english, "直连片源 JSON 地址", "Direct Source JSON URL"),
         Purpose::Password => tr(english, "登录 LibreTV", "Sign in to LibreTV"),
         Purpose::Search => tr(english, "聚合搜片", "Search Titles"),
@@ -2879,6 +3135,8 @@ fn edit(app: &App, editor: &Editor) -> Element<Msg> {
     };
     let placeholder = match editor.purpose {
         Purpose::Server => "https://libretv.example.com",
+        Purpose::Television => "192.168.1.100:7000",
+        Purpose::Pair => "IP:port/key",
         Purpose::Manifest => "https://example.com/sources.json",
         Purpose::Password => tr(english, "站点密码", "Server password"),
         Purpose::Search | Purpose::BaiduSearch | Purpose::QuarkSearch => {
@@ -2992,6 +3250,8 @@ fn edit(app: &App, editor: &Editor) -> Element<Msg> {
                 Key::Backspace => tr(english, "删除", "Delete").into(),
                 Key::Done => match editor.purpose {
                     Purpose::Server => tr(english, "连接", "Connect"),
+                    Purpose::Television => tr(english, "确认", "Confirm"),
+                    Purpose::Pair => tr(english, "同步", "Sync"),
                     Purpose::Manifest => tr(english, "保存", "Save"),
                     Purpose::Search | Purpose::BaiduSearch | Purpose::QuarkSearch => {
                         tr(english, "搜索", "Search")
@@ -3056,9 +3316,23 @@ fn player(app: &App) -> Element<Msg> {
         return page(app_name(english)).on_back(Msg::Back).into();
     };
     let media = &active.media;
+    if let Some(cast) = &active.cast {
+        let state = if cast.connected { tr(english, "电视正在播放", "Playing on TV") }
+            else { tr(english, "正在连接电视…", "Connecting…") };
+        return page("AirPlay")
+            .body(column([
+                text(state).style(Type::Headline),
+                text(short(&active.title(), 42)).wrap(),
+                quiet(time(cast.at)),
+                primary(tr(english, "浏览片库", "Browse library"), Msg::ChangeView(crate::session::Mode::Listen)).autofocus(),
+                button(tr(english, "回掌机继续", "Resume here")).fill_width().on_press(Msg::ReturnCast),
+                button(tr(english, "停止播放", "Stop")).fill_width().on_press(Msg::Stop),
+            ]).gap(14.0).pad(16.0).fill().scroll())
+            .on_back_hint(Msg::ChangeView(crate::session::Mode::Listen), tr(english, "片库", "Library")).into();
+    }
     let title = short(&active.title(), 38);
     let image_frame = media.video_frame();
-    let position = media.position().unwrap_or(0);
+    let position = media.target().or_else(|| media.position()).unwrap_or(0);
     let duration = media.duration().unwrap_or(0);
     let at = if duration == 0 {
         time(position)
@@ -3070,12 +3344,28 @@ fn player(app: &App) -> Element<Msg> {
     } else {
         (position as f32 / duration as f32).clamp(0.0, 1.0)
     };
-    let has_next = active.has_next(app.detail.as_ref());
+    let has_next = active.adjacent(1).is_some();
 
+    let ratio_mode = active.options.ratio;
+    let caption = active.options.caption(media);
+    let visible = active.hud_shown();
     let stage = custom(move |painter, rect, _| {
         painter.rect(rect.x, rect.y, rect.w, rect.h, 0.0, rgb(0x050608));
         if let Some(frame) = image_frame {
-            frame.draw(painter, rect);
+            painter.push_clip(rect);
+            frame.draw(painter, rect, ratio_mode);
+            painter.pop_clip();
+        }
+        if let Some((text, size, color, mut position)) = caption.as_ref() {
+            if visible && position > 0.7 { position = 0.60; }
+            let count = text.lines().count().min(3);
+            for (index, line) in text.lines().take(3).enumerate() {
+                let fitted = painter.fit(line, rect.w - 48.0, *size, Weight::Bold);
+                let width = painter.measure(&fitted, *size, Weight::Bold);
+                let center = rect.y + position * rect.h + (index as f32 - (count as f32 - 1.0) * 0.5) * (size + 6.0);
+                painter.rect(rect.cx() - width * 0.5 - 10.0, center - size * 0.5 - 3.0, width + 20.0, size + 6.0, 4.0, rgba(0x000000, 175));
+                painter.text_center(&fitted, rect.cx(), center, *size, Weight::Bold, rgb(*color));
+            }
         }
     })
     .key("player-stage")
@@ -3241,7 +3531,10 @@ fn player(app: &App) -> Element<Msg> {
         controls = controls.on_secondary(Msg::ToggleHud, tr(english, "信息栏", "HUD"));
     }
 
-    let mut layers = vec![stage, controls];
+    let mut layers = vec![stage];
+    if !active.drawer_open {
+        layers.push(controls);
+    }
     if image_frame.is_none() {
         layers.push(
             column([
@@ -3256,7 +3549,9 @@ fn player(app: &App) -> Element<Msg> {
     }
 
     if active.hud_shown() {
-        let state_text = if media.seek_failed {
+        let state_text = if media.target().is_some() {
+            tr(english, "跳转中…", "Seeking…").to_owned()
+        } else if media.seek_failed {
             tr(english, "无法跳到该位置", "Could not seek").to_owned()
         } else if media.paused {
             tr(english, "已暂停", "Paused").to_owned()
@@ -3269,13 +3564,14 @@ fn player(app: &App) -> Element<Msg> {
         } else {
             active.label.clone()
         };
-        let mut hint_parts = vec![if media.paused {
-            tr(english, "A 继续", "A Play")
-        } else {
-            tr(english, "A 暂停", "A Pause")
-        }];
+        let swapped = app.swap_ab;
+        let (confirm, back) = if swapped { ("B", "A") } else { ("A", "B") };
+        let play_hint = format!("{confirm} {pause_label}");
+        let back_hint = format!("{back} {}", tr(english, "返回", "Back"));
+        let skip_hint = format!("←→ ±{}{}", app.library.display.skip_seconds, tr(english, "秒", "s"));
+        let mut hint_parts = vec![play_hint.as_str()];
         if media.seekable() {
-            hint_parts.push(tr(english, "←→ ±10秒", "←→ ±10s"));
+            hint_parts.push(&skip_hint);
         }
         if active.is_cloud() {
             hint_parts.push(tr(english, "X 切画质", "X Quality"));
@@ -3283,10 +3579,10 @@ fn player(app: &App) -> Element<Msg> {
         hint_parts.push(if active.drawer_open {
             tr(english, "Y 收起面板", "Y Close")
         } else {
-            tr(english, "Y 选集/画质", "Y Drawer")
+            tr(english, "Y 快捷面板", "Y Drawer")
         });
         hint_parts.push(tr(english, "START 隐藏", "START HUD"));
-        hint_parts.push(tr(english, "B 返回", "B Back"));
+        hint_parts.push(&back_hint);
 
         let right_inset = if active.drawer_open { 356.0 } else { 20.0 };
         let top_bg = custom(|painter, rect, _| {
@@ -3328,6 +3624,14 @@ fn player(app: &App) -> Element<Msg> {
             painter.outline(rect.x, rect.y, rect.w, rect.h, r, 1.0, rgba(0xFFFFFF, 44));
         })
         .fill();
+        let speed = match media.rate.value {
+            Some(bytes) if bytes >= 1_000_000 => format!("{:.2} MB/s", bytes as f64 / 1_000_000.0),
+            Some(bytes) => format!("{:.0} KB/s", bytes as f64 / 1000.0),
+            None => "—".into(),
+        };
+        let stats = format!("{} {speed}   ·   {} {}%   ·   {} {}",
+            tr(english, "网速", "Speed"), tr(english, "缓冲", "Buffer"),
+            media.info.buffering, tr(english, "掉帧", "Dropped"), media.info.video_dropped);
         let bottom_dock = stack([
             dock_bg,
             column([
@@ -3340,8 +3644,10 @@ fn player(app: &App) -> Element<Msg> {
                 .align(Align::Center)
                 .gap(12.0),
                 progress(ratio).fill_width(),
+                text(stats).style(Type::Caption).wrap(),
                 text(hint_parts.join("  ·  "))
                     .style(Type::Caption)
+                    .wrap()
                     .role(Role::OnSurfaceVariant),
             ])
             .gap(8.0)
@@ -3370,9 +3676,11 @@ fn player(app: &App) -> Element<Msg> {
         layers.push(t);
     }
 
-    let mut root = stack(layers).key((Route::Playback, "live")).fill();
+    let mut root = stack(layers).key((Route::Playback, active.drawer_open.then_some(active.drawer_tab))).fill();
     if active.drawer_open {
         root = root
+            .focus_scope()
+            .on_menu(Msg::ToggleHud, tr(english, "信息栏", "HUD"))
             .on_page(Msg::PlayerDrawerTab)
             .on_tertiary(Msg::TogglePlayerDrawer, tr(english, "收起面板", "Close"))
             .on_back_hint(Msg::Back, tr(english, "收起面板", "Close"));
@@ -3385,10 +3693,12 @@ fn player_drawer(app: &App, active: &crate::Active, at: &str) -> Element<Msg> {
     let tab = active.drawer_tab;
     let tab_labels = [
         tr(english, "选集", "Eps"),
-        tr(english, "画质", "Quality"),
+        tr(english, "画质", "Video"),
         tr(english, "解码", "Info"),
+        tr(english, "播放", "Play"),
+        tr(english, "音画", "A/V"),
     ];
-    let tab_row = row(tab_labels.into_iter().enumerate().map(|(idx, label)| {
+    let tab_row = grid(3, tab_labels.into_iter().enumerate().map(|(idx, label)| {
         let selected = idx as u8 == tab;
         button(label)
             .key(("drawer-tab", idx))
@@ -3400,17 +3710,24 @@ fn player_drawer(app: &App, active: &crate::Active, at: &str) -> Element<Msg> {
             })
             .fill_width()
             .on_press(Msg::SetPlayerDrawerTab(idx as u8))
-    }))
+    }).collect())
     .gap(6.0)
     .fill_width();
 
     let body: Element<Msg> = match tab {
         0 => match &active.source {
-            PlaybackSource::Film { episode, .. } => {
-                if let Some(detail) = app.detail.as_ref() {
+            PlaybackSource::Local(queue) => {
+                column(queue.files.iter().enumerate().map(|(index, video)| {
+                    let item = button(short(&video.name(), 20)).key(("local-sibling", index))
+                        .on_press(Msg::QueueItem(index)).fill_width();
+                    if index == queue.index { item.autofocus() } else { item }
+                })).gap(8.0).pad(6.0).fill().scroll()
+            }
+            PlaybackSource::Film { episode, queue, .. } => {
+                if !queue.is_empty() {
                     let cur_ep = *episode;
                     let mut btns = Vec::new();
-                    for ep in detail.episodes.iter().take(48) {
+                    for (index, ep) in queue.iter().enumerate() {
                         let is_cur = ep.key == cur_ep;
                         let mut b = button(short(&episode_title(ep, english), 6))
                             .key(("drawer-ep", ep.key))
@@ -3421,13 +3738,13 @@ fn player_drawer(app: &App, active: &crate::Active, at: &str) -> Element<Msg> {
                                 ButtonStyle::Tonal
                             })
                             .fill_width()
-                            .on_press_hint(Msg::Play(ep.key), tr(english, "切集", "Play"));
+                            .on_press_hint(Msg::QueueItem(index), tr(english, "切集", "Play"));
                         if is_cur {
                             b = b.autofocus();
                         }
                         btns.push(b);
                     }
-                    column([grid(3, btns).gap(8.0).fill_width()])
+                    column([grid(app.library.display.hud().cloud_columns(), btns).gap(8.0).fill_width()])
                         .fill()
                         .scroll()
                 } else {
@@ -3442,7 +3759,6 @@ fn player_drawer(app: &App, active: &crate::Active, at: &str) -> Element<Msg> {
                     let rows: Vec<Element<Msg>> = siblings
                         .iter()
                         .enumerate()
-                        .take(32)
                         .map(|(idx, sib)| {
                             let is_cur = sib.id == cur_id;
                             let mut b = button(short(&sib.name, 16))
@@ -3503,6 +3819,40 @@ fn player_drawer(app: &App, active: &crate::Active, at: &str) -> Element<Msg> {
             }
             column(items).gap(10.0).fill()
         }
+        4 => {
+            let fields = crate::options::KEYS.into_iter().enumerate().map(|(index, key)| {
+                let (title, value) = active.options.label(key, &active.media.info, english);
+                let entry = list_row(title).detail(value).key(("av", key))
+                    .on_adjust(move |step| Msg::AdjustOption(key, step))
+                    .on_press(Msg::AdjustOption(key, 1));
+                if index == 0 { entry.autofocus() } else { entry }
+            });
+            column(fields).gap(6.0).pad(6.0).fill().scroll()
+        }
+        3 => {
+            use crate::session::Mode;
+            let timer = format!("{} · {}", tr(english, "定时停止", "Timer"), app.session_ui.timer.label(english));
+            column([
+                button(tr(english, "后台听剧", "Listen while browsing"))
+                    .fill_width().on_press(Msg::ChangeView(Mode::Listen)).autofocus(),
+                button(tr(english, "小窗播放", "Picture in picture"))
+                    .fill_width().on_press(Msg::ChangeView(Mode::Picture)),
+                button(tr(english, "AirPlay 视频直投", "AirPlay video")).fill_width().on_press(Msg::StartCast),
+                button(tr(english, "息屏听剧", "Turn screen off")).fill_width().on_press(Msg::ScreenOff),
+                button(timer).fill_width().on_press(Msg::Timer),
+                button(if let Some(job) = &app.download {
+                    format!("{} · {} MiB", tr(english, "取消下载", "Cancel save"), job.mib())
+                } else {
+                    tr(english, "离线保存（仅限有授权内容）", "Save permitted video").into()
+                }).fill_width().on_press(Msg::SaveOffline)
+                    .disabled(app.download.is_none() && (matches!(active.source, PlaybackSource::Local(_))
+                        || active.request.proxy.is_some() || active.request.manifest.is_some())),
+                list_row(tr(english, "私密播放", "Private"))
+                    .with_switch(app.session_ui.private).on_press(Msg::Private),
+                button(tr(english, "停止并返回", "Stop and return")).fill_width().on_press(Msg::Stop),
+                wrap_note(tr(english, "息屏时按电源键恢复。", "Press Power to wake the screen.")),
+            ]).gap(10.0).pad(6.0).fill().scroll()
+        }
         _ => {
             let hw = active.media.info.flags & crate::media_abi::HW_DECODER != 0;
             let decoder = if hw {
@@ -3515,6 +3865,7 @@ fn player_drawer(app: &App, active: &crate::Active, at: &str) -> Element<Msg> {
                 PlaybackSource::Film { film, .. } => film.source_name.as_str(),
                 PlaybackSource::Cloud { provider, .. } => provider.label(english),
                 PlaybackSource::Direct => tr(english, "直连流", "Direct"),
+                PlaybackSource::Local(_) => tr(english, "本地", "Local"),
             };
             column([
                 text(format!("{}: {}", tr(english, "解码模式", "Decoder"), decoder))
