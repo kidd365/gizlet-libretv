@@ -18,7 +18,9 @@ CineBox opens directly to your saved VOD catalog on your Gizlet handheld. You ca
 
 - Press `L` and `R` to switch across **Discover**, **Favorites**, **Baidu**, **Quark**, **Recent**, and **Settings**, or to flip pages in lists and Pinyin candidates.
 - Press `X` on Discover or inside a cloud drive to open the Chinese Pinyin / Latin search keyboard; during cloud playback, `X` cycles video quality (480p / 720p / Original).
-- Press `Y` to refresh a list or open the playback panel. Use `L / R` to switch between episodes, quality, decoder information, playback and audio/video options.
+- During playback, press `R` to find AirPlay video receivers on your network and select a TV to start casting.
+- Press `Y` on the episode page or `L` during VOD playback. Select the episodes you have permission to download and press `START`. Find them in Local → Episode cache.
+- Press `Y` during playback to open the player panel. Use `L / R` inside the panel to switch tabs.
 - Press `B` to go back or delete text. `FN` opens the system menu on compatible systems and exits on older versions.
 - Your watch history, cached covers, settings, and cloud sessions (`cloud.json`, mode `0600`) stay inside `GIZLET_SAVE_DIR` and can be cleared anytime from Settings.
 

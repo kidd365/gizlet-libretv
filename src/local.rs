@@ -31,6 +31,15 @@ pub struct Video {
 impl Video {
     pub fn name(&self) -> String {
         if let Some(number) = self.episode {
+            if self
+                .path
+                .ancestors()
+                .nth(2)
+                .and_then(Path::file_name)
+                .is_some_and(|dir| dir == "CineBox")
+            {
+                return format!("{} · EP{number:02}", self.title);
+            }
             format!(
                 "S{:02}E{number:02} · {}",
                 self.season,

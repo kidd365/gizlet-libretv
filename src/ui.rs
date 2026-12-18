@@ -392,6 +392,9 @@ fn left_rail(app: &App) -> Element<Msg> {
 }
 
 pub(super) fn view(app: &App) -> Element<Msg> {
+    if let Some(picker) = &app.episode_cache.picker {
+        return cache_picker(app, picker);
+    }
     let base = browse(app);
     if app.session_ui.mode != crate::session::Mode::Picture || app.route == Route::Playback
         || app.editor.is_some() || app.display_edit.is_some() {
@@ -2473,6 +2476,18 @@ fn local_tab(app: &App) -> Element<Msg> {
             body = body.child(list_row(tr(english, "已选影视库", "Saved library")).autofocus()
                 .detail(root.to_string_lossy().to_string()).on_press(Msg::Browse(Some(root.clone()), true)));
         }
+        if app.cache_root().is_some() {
+            let pending = app.episode_cache.pending();
+            let label = if pending == 0 {
+                tr(english, "离线观看", "Watch offline").to_owned()
+            } else if english {
+                format!("{pending} pending · {} MiB", app.episode_cache.progress)
+            } else {
+                format!("剩余 {pending} 集 · 当前 {} MiB", app.episode_cache.progress)
+            };
+            body = body.child(list_row(tr(english, "剧集缓存", "Episode cache"))
+                .detail(label).chevron().on_press(Msg::CacheLibrary));
+        }
         for (index, root) in browser.folders.iter().enumerate() {
             let entry = list_row(root.to_string_lossy().to_string()).chevron()
                 .on_press(Msg::Browse(Some(root.clone()), false));
@@ -2615,9 +2630,6 @@ fn settings_tab(app: &App) -> Element<Msg> {
     });
     let mut content = column([section(tr(english, "显示与播放", "Display & Playback"))])
         .children(settings)
-        .child(list_row(tr(english, "AirPlay 电视地址", "AirPlay receiver"))
-            .detail(if app.library.television.is_empty() { "IP:7000" } else { &app.library.television })
-            .on_press(Msg::Edit(Purpose::Television)))
         .child(list_row(tr(english, "私密播放（本次运行）", "Private playback this session"))
             .with_switch(app.session_ui.private)
             .on_press(Msg::Private))
@@ -2904,6 +2916,93 @@ fn results(app: &App) -> Element<Msg> {
         .on_page(Msg::ResultPage)
 }
 
+fn cache_picker(app: &App, picker: &crate::episode_cache::Picker) -> Element<Msg> {
+    use crate::episode_cache::Status;
+    let english = app.english;
+    let title = tr(english, "剧集缓存", "Episode cache");
+    let mut content = column([text(short(&picker.title, 30)).style(Type::Title)])
+        .gap(10.0).pad(14.0).fill().scroll();
+    if picker.blocked {
+        content = content.child(wrap_note(tr(english,
+            "当前为账号代理播放，无法直接缓存。", "This stream requires a sign-in proxy and cannot be saved.")))
+            .child(primary(tr(english, "返回", "Back"), Msg::Back).autofocus());
+    } else if let Some(locations) = &picker.locations {
+        content = content.child(section(tr(english, "选择缓存目录", "Choose storage")));
+        for (index, directory) in locations.iter().enumerate() {
+            let entry = list_row(directory.to_string_lossy().to_string())
+                .detail(tr(english, "保存至此目录下的 CineBox 文件夹", "Save in the CineBox subfolder"))
+                .chevron().on_press(Msg::CacheDirectory(directory.clone()));
+            content = content.child(if index == 0 { entry.autofocus() } else { entry });
+        }
+        if locations.is_empty() {
+            content = content.child(wrap_note(tr(english, "没有可用目录，请检查存储卡。", "No storage available. Check your card.")))
+                .child(primary(tr(english, "重新检测", "Refresh"), Msg::CacheLocation).autofocus());
+        }
+    } else {
+        let cache = &app.episode_cache;
+        let per_page = app.library.display.scale.results();
+        let start = picker.page * per_page;
+        let count = picker.selected.len();
+        let pending = cache.pending();
+        let location = picker.root.as_ref().map(|root| root.to_string_lossy()).unwrap_or_default();
+        let directory = format!("{} · {}", tr(english, "目录", "Folder"), short_tail(&location, 22));
+        let action = if english { format!("Save {count} selected") } else { format!("开始缓存 · 已选 {count} 集") };
+        let mut focus_assigned = false;
+        let buttons = picker.episodes.iter().enumerate().skip(start).take(per_page).map(|(index, episode)| {
+            let status = cache.status(picker, index);
+            let mut label = short(&episode_title(episode, english), 9);
+            let suffix = match status {
+                Status::Running => format!(" · {}M", cache.progress),
+                Status::Queued => tr(english, " · 等待", " · Queued").into(),
+                Status::Saved => tr(english, " · 已存", " · Saved").into(),
+                Status::Failed => tr(english, " · 失败", " · Failed").into(),
+                _ => String::new(),
+            };
+            label.push_str(&suffix);
+            let hint = match status {
+                Status::Selected => tr(english, "取消选择", "Deselect"),
+                Status::Running | Status::Queued => tr(english, "取消缓存", "Cancel download"),
+                _ => tr(english, "选择", "Select"),
+            };
+            let mut entry = button(label)
+                .key(("cache-episode", episode.key))
+                .button_style(if status == Status::Selected { ButtonStyle::Filled } else { ButtonStyle::Tonal })
+                .fill_width()
+                .disabled(status == Status::Saved)
+                .on_press_hint(Msg::CacheSelect(index), hint);
+            if status == Status::Selected { entry = entry.icon(Icon::Check); }
+            if !focus_assigned && status != Status::Saved {
+                focus_assigned = true;
+                entry = entry.autofocus();
+            }
+            entry
+        }).collect();
+        let status = if pending > 0 {
+            if english { format!("{pending} pending · A cancels a queued episode") }
+            else { format!("剩余 {pending} 集 · 确认可取消正在缓存或排队的集数") }
+        } else {
+            tr(english, "按确认键多选，START 开始 · 仅缓存获准下载的视频", "Select episodes, START to save · Permitted content only").to_owned()
+        };
+        content = content
+            .child(row([
+                button(directory).button_style(ButtonStyle::Tonal).fill_width().on_press(Msg::CacheLocation),
+                button(action).fill_width().on_press(Msg::CacheSubmit).disabled(count == 0),
+            ]).gap(10.0).fill_width())
+            .child(wrap_note(status))
+            .child(grid(app.library.display.scale.columns(), buttons).gap(10.0).fill_width())
+            .children(pagination(picker.page, picker.episodes.len().div_ceil(per_page), Msg::CachePage, english))
+            .child(quiet(tr(english, "完成后到「本地 → 剧集缓存」观看", "Watch under Local / Episode cache")))
+            .on_menu(Msg::CacheSubmit, tr(english, "开始缓存", "Save"))
+            .on_page(Msg::CachePage);
+    }
+    page(title)
+        .key(("episode-cache", picker.locations.is_some(), picker.page))
+        .body(content)
+        .overlay(toast_overlay(app))
+        .on_back_hint(Msg::Back, tr(english, "返回", "Back"))
+        .into()
+}
+
 fn details(app: &App) -> Element<Msg> {
     let english = app.english;
     let mut content = column([]).gap(12.0).pad(SCROLL_CONTROL_PAD).fill().scroll();
@@ -2992,8 +3091,12 @@ fn details(app: &App) -> Element<Msg> {
                     .button_style(ButtonStyle::Tonal)
                     .on_press(Msg::ToggleFavorite(None)),
             );
+            actions.push(button(tr(english, "Y  剧集缓存", "Y  Cache"))
+                .key("episode-cache")
+                .button_style(ButtonStyle::Tonal)
+                .on_press(Msg::OpenCache));
             meta = meta.child(spacer().height(Size::Fixed(4.0))).child(
-                if app.library.display.scale.columns() == 2 {
+                if app.library.display.scale.columns() < 4 {
                     column(actions).gap(8.0).fill_width()
                 } else {
                     row(actions).gap(10.0).align(Align::Center).fill_width()
@@ -3094,6 +3197,7 @@ fn details(app: &App) -> Element<Msg> {
             english,
         ))
         .on_page(Msg::EpisodePage)
+        .on_tertiary(Msg::OpenCache, tr(english, "剧集缓存", "Cache"))
 }
 
 fn pagination(
@@ -3310,6 +3414,54 @@ fn edit(app: &App, editor: &Editor) -> Element<Msg> {
         .into()
 }
 
+fn receiver_picker(search: &crate::airplay::Discovery, english: bool) -> Element<Msg> {
+    let heading = tr(english, "AirPlay 投屏", "AirPlay");
+    let status = if search.failed {
+        tr(english, "无法搜索，请检查 Wi-Fi 连接", "Check your Wi-Fi connection")
+    } else if search.searching() {
+        tr(english, "正在搜索同一网络中的电视…", "Searching for TVs on this network…")
+    } else if search.devices.is_empty() {
+        tr(english, "未发现设备，请检查电视的 AirPlay 和 Wi-Fi", "No devices found. Check AirPlay and Wi-Fi on your TV.")
+    } else {
+        tr(english, "选择电视，继续播放当前视频", "Select a TV to continue playback")
+    };
+    let mut body = column([]).gap(8.0).pad(10.0).fill().scroll();
+    for (index, device) in search.devices.iter().enumerate() {
+        let entry = list_row(device.name.clone())
+            .key(("airplay-tv", device.peer))
+            .detail(device.peer.to_string())
+            .chevron()
+            .on_press_hint(Msg::CastTo(device.peer), tr(english, "投屏", "Cast"));
+        body = body.child(if index == 0 { entry.autofocus() } else { entry });
+    }
+    let again = button(tr(english, "重新搜索", "Search again"))
+        .on_press(Msg::SearchTvs).fill_width();
+    body = body.child(if search.devices.is_empty() { again.autofocus() } else { again })
+        .child(button(tr(english, "手动输入地址", "Enter address"))
+            .button_style(ButtonStyle::Tonal)
+            .fill_width().on_press(Msg::Edit(Purpose::Television)));
+    let shade = custom(|painter, rect, _| {
+        painter.rect(rect.x, rect.y, rect.w, rect.h, 0.0, rgba(0x050608, 135));
+    }).fill();
+    let panel = stack([
+        custom(|painter, rect, _| {
+            painter.rect(rect.x, rect.y, rect.w, rect.h, 20.0, rgba(0x101725, 249));
+            painter.outline(rect.x, rect.y, rect.w, rect.h, 20.0, 1.0, rgba(0xFFFFFF, 45));
+        }).fill(),
+        column([
+            text(heading).style(Type::Headline),
+            wrap_note(status),
+            divider(),
+            body,
+            quiet(tr(english, "确认投屏 · 返回继续观看", "Confirm to cast · Back to video")),
+        ]).pad(22.0).gap(10.0).fill(),
+    ]).width(Size::Fixed(475.0)).fill_height();
+    stack([shade, row([spacer().fill(), panel]).fill().pad(18.0)])
+        .key(("airplay-picker", search.devices.is_empty()))
+        .fill().focus_scope()
+        .on_back_hint(Msg::Back, tr(english, "返回", "Back"))
+}
+
 fn player(app: &App) -> Element<Msg> {
     let english = app.english;
     let Some(active) = app.active.as_ref() else {
@@ -3507,6 +3659,9 @@ fn player(app: &App) -> Element<Msg> {
             .on_back_hint(Msg::Back, tr(english, "返回", "Back"));
     }
 
+    if let Some(search) = &active.discovery {
+        return stack([stage, receiver_picker(search, english)]).key("tv-picker").fill();
+    }
     let pause_label = if media.paused {
         tr(english, "继续", "Play")
     } else {
@@ -3596,14 +3751,25 @@ fn player(app: &App) -> Element<Msg> {
             );
         })
         .fill();
+        let mut heading = row([
+            text(title.clone()).style(Type::Title).fill_width(),
+            text(short(&active.label, if active.drawer_open { 10 } else { 20 }))
+                .style(Type::Caption)
+                .color(rgb(0xFFFFFF)),
+        ]);
+        if !active.drawer_open {
+            if active.is_film() {
+                heading = heading.child(button(tr(english, "L  缓存", "L  Cache"))
+                    .key("hud-cache").button_style(ButtonStyle::Tonal).on_press(Msg::OpenCache));
+            }
+            heading = heading.child(button(tr(english, "R  投屏", "R  AirPlay"))
+                .key("hud-airplay")
+                .button_style(ButtonStyle::Tonal)
+                .on_press_hint(Msg::SearchTvs, tr(english, "投屏", "Cast")));
+        }
         let top_bar = stack([
             top_bg,
-            row([
-                text(title.clone()).style(Type::Title).fill_width(),
-                text(active.label.clone())
-                    .style(Type::Caption)
-                    .color(rgb(0xFFFFFF)),
-            ])
+            heading
             .gap(12.0)
             .align(Align::Center)
             .padding(Insets {
@@ -3684,6 +3850,10 @@ fn player(app: &App) -> Element<Msg> {
             .on_page(Msg::PlayerDrawerTab)
             .on_tertiary(Msg::TogglePlayerDrawer, tr(english, "收起面板", "Close"))
             .on_back_hint(Msg::Back, tr(english, "收起面板", "Close"));
+    } else {
+        root = root.on_page(Msg::PlayerShortcut)
+            .on_menu(Msg::ToggleHud, tr(english, "信息栏", "HUD"))
+            .on_back_hint(Msg::Back, tr(english, "返回", "Back"));
     }
     root
 }
@@ -3837,16 +4007,18 @@ fn player_drawer(app: &App, active: &crate::Active, at: &str) -> Element<Msg> {
                     .fill_width().on_press(Msg::ChangeView(Mode::Listen)).autofocus(),
                 button(tr(english, "小窗播放", "Picture in picture"))
                     .fill_width().on_press(Msg::ChangeView(Mode::Picture)),
-                button(tr(english, "AirPlay 视频直投", "AirPlay video")).fill_width().on_press(Msg::StartCast),
+                button(tr(english, "AirPlay 视频直投", "AirPlay video")).fill_width().on_press(Msg::SearchTvs),
                 button(tr(english, "息屏听剧", "Turn screen off")).fill_width().on_press(Msg::ScreenOff),
                 button(timer).fill_width().on_press(Msg::Timer),
-                button(if let Some(job) = &app.download {
+                if active.is_film() {
+                    button(tr(english, "剧集缓存", "Episode cache")).fill_width().on_press(Msg::OpenCache)
+                } else { button(if let Some(job) = &app.download {
                     format!("{} · {} MiB", tr(english, "取消下载", "Cancel save"), job.mib())
                 } else {
                     tr(english, "离线保存（仅限有授权内容）", "Save permitted video").into()
                 }).fill_width().on_press(Msg::SaveOffline)
-                    .disabled(app.download.is_none() && (matches!(active.source, PlaybackSource::Local(_))
-                        || active.request.proxy.is_some() || active.request.manifest.is_some())),
+                    .disabled(app.episode_cache.running.is_some() || (app.download.is_none() && (matches!(active.source, PlaybackSource::Local(_))
+                        || active.request.proxy.is_some() || active.request.manifest.is_some()))) },
                 list_row(tr(english, "私密播放", "Private"))
                     .with_switch(app.session_ui.private).on_press(Msg::Private),
                 button(tr(english, "停止并返回", "Stop and return")).fill_width().on_press(Msg::Stop),

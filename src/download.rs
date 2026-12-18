@@ -26,7 +26,7 @@ impl Drop for Job {
 }
 
 #[derive(Debug, PartialEq)]
-enum Failure {
+pub(crate) enum Failure {
     Unsupported,
     Disk,
     Network,
@@ -34,7 +34,7 @@ enum Failure {
 }
 
 impl Failure {
-    fn label(&self, english: bool) -> &'static str {
+    pub(crate) fn label(&self, english: bool) -> &'static str {
         match (self, english) {
             (Self::Unsupported, true) => {
                 "Only downloadable video files and unencrypted TS VOD are supported"
@@ -128,12 +128,41 @@ fn ts_segments(url: &Url, text: &str) -> Result<Vec<Url>, Failure> {
     Ok(items)
 }
 
+fn media_segments(
+    http: &ureq::Agent,
+    url: &Url,
+    response: ureq::http::Response<ureq::Body>,
+) -> Result<Vec<Url>, Failure> {
+    let read = |response: ureq::http::Response<ureq::Body>| {
+        response
+            .into_body()
+            .with_config()
+            .limit(2 * 1024 * 1024)
+            .read_to_string()
+            .map_err(|_| Failure::Network)
+    };
+    let text = read(response)?;
+    if !text.contains("#EXT-X-STREAM-INF") {
+        return ts_segments(url, &text);
+    }
+    let variant = crate::relay::offline_variant(url, &text).ok_or(Failure::Unsupported)?;
+    let child = http
+        .get(variant.as_str())
+        .call()
+        .map_err(|_| Failure::Network)?;
+    if child.status() != 200 {
+        return Err(Failure::Network);
+    }
+    ts_segments(&variant, &read(child)?)
+}
+
 fn download(
     root: &Path,
     name: &str,
     url: &Url,
     headers: &[(String, String)],
     progress: &Progress,
+    episode: bool,
 ) -> Result<(), Failure> {
     let http = api::agent(Duration::from_secs(300));
     let mut request = http.get(url.as_str());
@@ -184,7 +213,11 @@ fn download(
         .iter()
         .map(|value| format!("{value:02x}"))
         .collect::<String>();
-    let destination = root.join(format!("{}-{suffix}.{extension}", title.trim()));
+    let destination = if episode {
+        root.join(format!("{}.{extension}", title.trim()))
+    } else {
+        root.join(format!("{}-{suffix}.{extension}", title.trim()))
+    };
     let partial = root.join(format!(".cinebox-{suffix}.part"));
     let mut file = OpenOptions::new()
         .create_new(true)
@@ -197,13 +230,7 @@ fn download(
         if !headers.is_empty() {
             return Err(Failure::Unsupported);
         }
-        let text = response
-            .into_body()
-            .with_config()
-            .limit(2 * 1024 * 1024)
-            .read_to_string()
-            .map_err(|_| Failure::Network)?;
-        for segment in ts_segments(url, &text)? {
+        for segment in media_segments(&http, url, response)? {
             if progress.cancel.load(Ordering::Relaxed) {
                 return Err(Failure::Cancelled);
             }
@@ -221,10 +248,50 @@ fn download(
     if progress.cancel.load(Ordering::Relaxed) {
         return Err(Failure::Cancelled);
     }
+    if destination.try_exists().map_err(|_| Failure::Disk)? {
+        return Err(Failure::Disk);
+    }
     fs::rename(&staging.0, destination).map_err(|_| Failure::Disk)
 }
 
 impl Job {
+    pub fn cancel(&self) {
+        self.progress.cancel.store(true, Ordering::Relaxed);
+    }
+
+    pub fn episode(root: PathBuf, folder: String, name: String, url: Url) -> Self {
+        let progress = Arc::new(Progress::default());
+        let state = progress.clone();
+        let (sender, result) = mpsc::channel();
+        std::thread::spawn(move || {
+            let outcome = (|| {
+                let roots = local::roots();
+                if !api::is_valid_http_url(&url) {
+                    return Err(Failure::Unsupported);
+                }
+                if !root.is_dir() || !local::allowed(&root, &roots) {
+                    return Err(Failure::Disk);
+                }
+                let directory = root.join("CineBox");
+                let series = directory.join(folder);
+                for path in [&directory, &series] {
+                    if !path.exists() {
+                        fs::create_dir(path).map_err(|_| Failure::Disk)?;
+                    }
+                    if !path.is_dir() || !local::allowed(path, &roots) {
+                        return Err(Failure::Disk);
+                    }
+                }
+                if crate::episode_cache::saved(&series).contains(&name) {
+                    return Ok(());
+                }
+                download(&series, &name, &url, &[], &state, true)
+            })();
+            let _ = sender.send(outcome);
+        });
+        Self { progress, result }
+    }
+
     pub fn mib(&self) -> u64 {
         self.progress.bytes.load(Ordering::Relaxed) >> 20
     }
@@ -255,6 +322,7 @@ impl Job {
                 &request.url,
                 &request.headers,
                 &state,
+                false,
             ));
         });
         Ok(Self { progress, result })
@@ -264,7 +332,9 @@ impl Job {
 impl App {
     pub fn save_offline(&mut self) {
         if let Some(job) = &self.download {
-            job.progress.cancel.store(true, Ordering::Relaxed);
+            if self.episode_cache.running.is_none() {
+                job.cancel();
+            }
             return;
         }
         let Some(active) = &self.active else { return };
@@ -284,14 +354,18 @@ impl App {
 
     pub fn poll_download(&mut self) -> bool {
         let Some(job) = &self.download else {
-            return false;
+            return self.begin_next_cache();
         };
         let result = match job.result.try_recv() {
             Ok(result) => result,
-            Err(mpsc::TryRecvError::Empty) => return false,
+            Err(mpsc::TryRecvError::Empty) => return self.episode_cache.update_progress(job.mib()),
             Err(_) => Err(Failure::Network),
         };
         self.download = None;
+        if self.episode_cache.running.is_some() {
+            self.finish_episode_cache(result);
+            return true;
+        }
         match result {
             Ok(()) => {
                 self.show_toast(if self.english {
@@ -312,6 +386,26 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chooses_a_handheld_playlist_and_rejects_protected_or_separate_audio() {
+        let base = Url::parse("https://example.test/movie/master.m3u8").unwrap();
+        let list = "#EXTM3U\n#EXT-X-STREAM-INF:RESOLUTION=1920x1080\nhigh.m3u8\n#EXT-X-STREAM-INF:RESOLUTION=640x480\nlow/index.m3u8";
+        assert_eq!(
+            crate::relay::offline_variant(&base, list).unwrap().path(),
+            "/movie/low/index.m3u8"
+        );
+        assert!(crate::relay::offline_variant(
+            &base,
+            &format!("#EXT-X-SESSION-KEY:METHOD=AES-128\n{list}")
+        )
+        .is_none());
+        assert!(crate::relay::offline_variant(
+            &base,
+            "#EXTM3U\n#EXT-X-STREAM-INF:AUDIO=\"en\"\nvideo.m3u8"
+        )
+        .is_none());
+    }
 
     #[test]
     fn only_plain_finite_ts_playlists() {
@@ -345,10 +439,10 @@ mod tests {
             }
         });
         let progress = Progress::default();
-        download(&dir, "title", &url, &[], &progress).unwrap();
+        download(&dir, "title", &url, &[], &progress, false).unwrap();
         progress.cancel.store(true, Ordering::Relaxed);
         assert_eq!(
-            download(&dir, "title", &url, &[], &progress),
+            download(&dir, "title", &url, &[], &progress, false),
             Err(Failure::Cancelled)
         );
         worker.join().unwrap();

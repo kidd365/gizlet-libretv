@@ -5,8 +5,63 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from threading import Thread
 
 from PIL import Image
+
+
+def episode_cache(run, configure, media, sample):
+    requested = []
+
+    class Catalog(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            if self.path.startswith("/catalog"):
+                episodes = "#".join(
+                    f"第{index}集${base}/{index}.mp4" for index in range(1, 5)
+                )
+                data = json.dumps({
+                    "class": [{"type_id": 1, "type_name": "Series"}],
+                    "page": 1, "pagecount": 1, "total": 1,
+                    "list": [{"vod_id": "42", "vod_name": "Studio", "vod_play_url": episodes}],
+                }).encode()
+                mime = "application/json"
+            elif self.path.endswith(".mp4"):
+                requested.append(self.path)
+                data = sample.read_bytes()
+                mime = "video/mp4"
+            else:
+                self.send_error(404)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", mime)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Catalog) as server:
+        base = f"http://127.0.0.1:{server.server_port}"
+        configure({
+            "custom_sources": [{"key": "qa", "name": "QA", "url": f"{base}/catalog"}],
+            "local_root": str(media),
+        })
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            run("cache-selected", "wait:60,a,y,a,right,right,a,start,wait:120")
+            run("cache-reopened", "wait:60,a,y,start,wait:30")
+            assert requested == ["/1.mp4", "/3.mp4"], requested
+        finally:
+            server.shutdown()
+            thread.join(timeout=3)
+    files = sorted((media / "CineBox").rglob("*.mp4"))
+    assert [path.name for path in files] == ["Studio EP001.mp4", "Studio EP003.mp4"]
+    assert all(path.read_bytes() == sample.read_bytes() for path in files)
+    log = run("cache-offline", "l,l,down,a,wait:120,down,a,x,wait:90")
+    assert "open host=local-media" in log and "first-frame-ms=" in log
 
 
 def exercise(binary, sample, output, save, media):
@@ -86,7 +141,7 @@ def exercise(binary, sample, output, save, media):
     log = run("listen", play + ",y,l,l,a,b,b,wait:90")
     assert log.count("first-frame-ms=") == 1
     saved = state()["local_progress"]
-    private = "l,down,down,down,down,down,a," + play[2:]
+    private = "l,down,down,down,down,a," + play[2:]
     log = run("private", private + ",right,wait:35,a")
     assert state()["local_progress"] == saved
     assert "open host=" not in log
@@ -102,6 +157,7 @@ def exercise(binary, sample, output, save, media):
     (media / "Studio.S01E08.mp4").unlink()
     run("removed", enter)
     assert len(json.loads((save / "local-index.json").read_text())) == 1
+    episode_cache(run, configure, media, sample)
     media.rename(media.with_name("unmounted"))
     run("unmounted", enter)
     assert state()["local_root"] == str(media)

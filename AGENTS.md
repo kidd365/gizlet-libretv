@@ -22,6 +22,7 @@ Run these from the repository root. `./scripts/dev.sh test` must pass before eac
 - Read the keyboard and controllers through `rayui` (`v0.6.0`, which integrates `gizlet-device-input`), applying the player's mapping everywhere without adding a custom key table. Use `rayui::media` for the system audio session when the Runtime supports it.
 - Keep saves, favorites (`favorites.json`), poster cache, and cloud sessions (`cloud.json`, mode `0600`) under `GIZLET_SAVE_DIR`. Choose localized text from `GIZLET_LANG`.
 - Local videos and downloads are confined to user-selected media folders. Keep local paths, pairing keys, and account data out of diagnostics and TV requests. Test interface changes with `tools/playback-check.py` as described in the README.
+- Full-screen playback uses R to discover AirPlay receivers and L to select VOD episodes for caching. Keep discovery scoped to the picker and require an explicit selection before casting. Y opens episode caching on the detail page. Keep cached episodes separate from temporary next-episode prefetching.
 - Ship only code and assets the project may redistribute. Record each third-party asset in `ASSETS.md` and keep the license notices of copied code and fonts under `licenses/`.
 - Keep `README.md` and this file current when commands, controls, structure, or rules change.
 

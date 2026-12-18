@@ -5,6 +5,7 @@ mod cloud;
 mod companion;
 mod display;
 mod download;
+mod episode_cache;
 mod input;
 mod local;
 mod media_abi;
@@ -657,6 +658,7 @@ pub(crate) enum PlaybackSource {
 }
 
 pub(crate) struct Active {
+    discovery: Option<airplay::Discovery>,
     cast: Option<airplay::Cast>,
     pending: Option<prepare::Pending>,
     options: options::Options,
@@ -901,6 +903,7 @@ pub(crate) struct App {
     session_ui: session::Session,
     local: local::Browser,
     download: Option<download::Job>,
+    episode_cache: episode_cache::Cache,
     updates: updates::Updates,
     transfer: Option<sync::Transfer>,
     pub(crate) notice: Option<(Notice, Option<api::Error>)>,
@@ -936,10 +939,19 @@ pub(crate) enum Msg {
     LocalDetails(usize),
     FilterLocal,
     SaveOffline,
+    OpenCache,
+    CachePage(i8),
+    CacheSelect(usize),
+    CacheSubmit,
+    CacheLocation,
+    CacheDirectory(PathBuf),
+    CacheLibrary,
     CheckUpdates,
     HostSync,
     CancelSync,
-    StartCast,
+    SearchTvs,
+    CastTo(std::net::SocketAddr),
+    PlayerShortcut(i8),
     ReturnCast,
     PlayLocal(usize, bool),
     Tab(Tab),
@@ -1105,6 +1117,7 @@ impl App {
             session_ui: Default::default(),
             local: Default::default(),
             download: None,
+            episode_cache: Default::default(),
             notice,
             toast: None,
             toast_seq: 0,
@@ -3075,13 +3088,13 @@ impl App {
                 }
             }
             Purpose::Television => {
-                if airplay::address(&value).is_none() {
+                let Some(peer) = airplay::address(&value) else {
                     self.show_toast(if self.english { "Use LAN IP or IP:port" } else { "请输入局域网 IP 或 IP:端口" });
                     return false;
-                }
+                };
                 self.library.television = value.trim().to_owned();
                 self.save();
-                if self.route == Route::Playback { self.start_cast(); }
+                if self.route == Route::Playback { self.start_cast(peer); }
             }
             Purpose::Server => {
                 let trimmed = value.trim();
@@ -3326,6 +3339,7 @@ impl App {
         self.notice = None;
         self.active = None;
         self.active = Some(Active {
+            discovery: None,
             cast: None,
             pending: None,
             options: options::Options::new(request.url.to_file_path().ok().as_deref()),
@@ -3695,7 +3709,7 @@ impl rayui::App for App {
                 }
             }
             Msg::Browse(path, recursive) => {
-                if recursive {
+                if recursive && !(self.local.recursive && self.local.directory == path) {
                     self.library.local_root = path.clone();
                     self.save();
                 }
@@ -3727,6 +3741,18 @@ impl rayui::App for App {
                 self.local.regroup();
             }
             Msg::SaveOffline => self.save_offline(),
+            Msg::OpenCache => self.open_cache(),
+            Msg::CacheSelect(index) => self.toggle_cached_episode(index),
+            Msg::CachePage(delta) => {
+                if let Some(picker) = self.episode_cache.picker.as_mut() {
+                    let pages = picker.episodes.len().div_ceil(self.library.display.scale.results());
+                    picker.page = change_page(picker.page, delta, pages);
+                }
+            }
+            Msg::CacheSubmit => self.submit_episode_cache(),
+            Msg::CacheLocation => self.episode_cache.choose_folder(),
+            Msg::CacheDirectory(directory) => self.set_episode_folder(directory),
+            Msg::CacheLibrary => self.open_cache_library(),
             Msg::CheckUpdates => self.check_updates(true),
             Msg::CancelSync => self.transfer = None,
             Msg::HostSync => {
@@ -3734,7 +3760,20 @@ impl rayui::App for App {
                     self.show_toast(if self.english { "Connect to Wi-Fi first" } else { "请先连接局域网" });
                 }
             }
-            Msg::StartCast => self.start_cast(),
+            Msg::SearchTvs => self.discover_tvs(),
+            Msg::PlayerShortcut(delta) => {
+                if delta > 0 {
+                    self.discover_tvs();
+                } else if self.active.as_ref().is_some_and(Active::is_film) {
+                    self.open_cache();
+                }
+            }
+            Msg::CastTo(peer) => {
+                if self.active.as_ref().and_then(|active| active.discovery.as_ref())
+                    .is_some_and(|search| search.devices.iter().any(|tv| tv.peer == peer)) {
+                    self.start_cast(peer);
+                }
+            }
             Msg::ReturnCast => self.finish_cast(true),
             Msg::PlayLocal(index, resume) => {
                 if let Some(queue) = self.local.queue(index) {
@@ -3782,6 +3821,10 @@ impl rayui::App for App {
                         self.library.display = old;
                     }
                 }
+            }
+            Msg::Back if self.episode_cache.picker.is_some() => {
+                self.episode_cache.back();
+                if let Some(active) = self.active.as_mut() { active.show_hud(); }
             }
             Msg::Back => match self.route {
                 Route::Home => {
@@ -3833,6 +3876,10 @@ impl rayui::App for App {
                 }
                 Route::Playback => {
                     if let Some(active) = self.active.as_mut() {
+                        if active.discovery.take().is_some() {
+                            active.show_hud();
+                            return;
+                        }
                         if active.drawer_open {
                             active.drawer_open = false;
                             active.show_hud();
@@ -4619,6 +4666,11 @@ impl rayui::App for App {
             let foreground = !cfg!(feature = "gizlet-os") || !unsafe { rayui::ffi::IsWindowHidden() };
             let render = foreground && self.session_ui.dark.is_none() && self.session_ui.mode != session::Mode::Listen;
             changed |= active.media.tick(hud_visible, render, foreground && self.session_ui.dark.is_none());
+            if active.media.error.is_some() || active.media.ended() {
+                active.discovery = None;
+            } else if let Some(search) = active.discovery.as_mut() {
+                changed |= search.poll();
+            }
             if waiting && active.media.has_frame() && active.media.info.buffering == 100 {
                 active.show_hud();
             }
@@ -5023,6 +5075,7 @@ mod tests {
             session_ui: Default::default(),
             local: Default::default(),
             download: None,
+            episode_cache: Default::default(),
             updates: Default::default(),
             transfer: None,
             notice: None,

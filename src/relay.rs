@@ -1149,6 +1149,22 @@ fn handheld_hls_variants(text: &str) -> Option<String> {
     Some(output)
 }
 
+pub(crate) fn offline_variant(base: &Url, text: &str) -> Option<Url> {
+    if text.contains("#EXT-X-SESSION-KEY") || text.contains("#EXT-X-KEY") {
+        return None;
+    }
+    let filtered = handheld_hls_variants(text);
+    let mut expect_url = false;
+    for line in filtered.as_deref().unwrap_or(text).lines().map(str::trim) {
+        if let Some(attributes) = hls_variant_attributes(line) {
+            expect_url = !attributes.contains("AUDIO=");
+        } else if expect_url && !line.is_empty() && !line.starts_with('#') {
+            return resolve_hls_uri(base, line);
+        }
+    }
+    None
+}
+
 fn rewrite_manifest(
     text: &str,
     mut route: impl FnMut(&str, &mut String) -> Option<()>,

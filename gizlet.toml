@@ -53,23 +53,23 @@ actions = { zh-CN = "搜片、收藏或移除单集，或在网盘播放时切�
 
 [[controls]]
 button = "y"
-action = "Refresh list or open the playback panel"
-actions = { zh-CN = "刷新列表，播放时打开或关闭快捷面板" }
+action = "Refresh, choose episodes to cache or open player controls"
+actions = { zh-CN = "刷新列表，选集页缓存剧集，播放时打开快捷面板" }
 
 [[controls]]
 button = "l"
-action = "Previous tab or previous page"
-actions = { zh-CN = "切换到上一个标签页或上一页" }
+action = "Previous tab or page, or cache episodes during playback"
+actions = { zh-CN = "上个栏目或上一页，播放点播剧集时打开缓存" }
 
 [[controls]]
 button = "r"
-action = "Next tab or next page"
-actions = { zh-CN = "切换到下一个标签页或下一页" }
+action = "Next tab or page, or find AirPlay TVs during playback"
+actions = { zh-CN = "下个栏目或下一页，播放时搜索 AirPlay 电视" }
 
 [[controls]]
 button = "start"
-action = "Open phone QR setup, or toggle playback HUD"
-actions = { zh-CN = "打开手机扫码配置；播放时显隐控制栏" }
+action = "Phone setup, toggle player HUD or start episode downloads"
+actions = { zh-CN = "打开手机配置，显隐控制栏，或开始缓存所选剧集" }
 
 [[packages]]
 target = "aarch64-unknown-linux-gnu"
