@@ -4,7 +4,7 @@ use aws_lc_rs::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_128_GCM};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -295,6 +295,20 @@ fn exchange(
     }
 }
 
+fn pairing_address(value: &str) -> Option<SocketAddr> {
+    let input = value.trim();
+    let addr = input.parse::<SocketAddr>().ok().or_else(|| {
+        input
+            .parse::<Ipv4Addr>()
+            .ok()
+            .map(|ip| SocketAddr::new(ip.into(), 7000))
+    })?;
+    match addr.ip() {
+        IpAddr::V4(ip) if ip.is_private() && addr.port() != 0 => Some(addr),
+        _ => None,
+    }
+}
+
 fn pair_code(value: &str) -> Option<(SocketAddr, Key)> {
     let (prefix, secret) = value.trim().split_once('/')?;
     if !secret.is_ascii() || secret.len() != 32 {
@@ -304,7 +318,7 @@ fn pair_code(value: &str) -> Option<(SocketAddr, Key)> {
     for (index, byte) in key.iter_mut().enumerate() {
         *byte = u8::from_str_radix(&secret[index * 2..index * 2 + 2], 16).ok()?;
     }
-    Some((crate::airplay::address(prefix)?, key))
+    Some((pairing_address(prefix)?, key))
 }
 
 pub struct Transfer {
@@ -433,6 +447,15 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pairing_addresses_stay_on_the_lan() {
+        assert_eq!(pairing_address("192.168.1.9").unwrap().port(), 7000);
+        assert_eq!(pairing_address("192.168.1.9:9123").unwrap().port(), 9123);
+        assert!(pairing_address("example.com:7000").is_none());
+        assert!(pairing_address("127.0.0.1:7000").is_none());
+        assert!(pairing_address("192.168.1.9:0").is_none());
+    }
 
     #[test]
     fn offline_removal_wins_over_a_stale_favorite() {

@@ -3228,7 +3228,6 @@ fn edit(app: &App, editor: &Editor) -> Element<Msg> {
     let cancel_hint = tr(english, "取消输入", "Cancel");
     let title = match editor.purpose {
         Purpose::Server => tr(english, "LibreTV 服务地址", "LibreTV Server Address"),
-        Purpose::Television => tr(english, "AirPlay 电视地址", "AirPlay receiver"),
         Purpose::Pair => tr(english, "输入配对码", "Pairing code"),
         Purpose::Manifest => tr(english, "直连片源 JSON 地址", "Direct Source JSON URL"),
         Purpose::Password => tr(english, "登录 LibreTV", "Sign in to LibreTV"),
@@ -3239,7 +3238,6 @@ fn edit(app: &App, editor: &Editor) -> Element<Msg> {
     };
     let placeholder = match editor.purpose {
         Purpose::Server => "https://libretv.example.com",
-        Purpose::Television => "192.168.1.100:7000",
         Purpose::Pair => "IP:port/key",
         Purpose::Manifest => "https://example.com/sources.json",
         Purpose::Password => tr(english, "站点密码", "Server password"),
@@ -3354,7 +3352,6 @@ fn edit(app: &App, editor: &Editor) -> Element<Msg> {
                 Key::Backspace => tr(english, "删除", "Delete").into(),
                 Key::Done => match editor.purpose {
                     Purpose::Server => tr(english, "连接", "Connect"),
-                    Purpose::Television => tr(english, "确认", "Confirm"),
                     Purpose::Pair => tr(english, "同步", "Sync"),
                     Purpose::Manifest => tr(english, "保存", "Save"),
                     Purpose::Search | Purpose::BaiduSearch | Purpose::QuarkSearch => {
@@ -3416,30 +3413,26 @@ fn edit(app: &App, editor: &Editor) -> Element<Msg> {
 
 fn receiver_picker(search: &crate::airplay::Discovery, english: bool) -> Element<Msg> {
     let heading = tr(english, "AirPlay 投屏", "AirPlay");
-    let status = if search.failed {
-        tr(english, "无法搜索，请检查 Wi-Fi 连接", "Check your Wi-Fi connection")
+    let status = if !search.devices.is_empty() {
+        tr(english, "选择设备播放，列表会自动更新", "Choose a device. This list updates automatically.")
+    } else if search.failed {
+        tr(english, "请检查 Wi-Fi 连接，正在自动重试…", "Check Wi-Fi. Retrying automatically…")
     } else if search.searching() {
-        tr(english, "正在搜索同一网络中的电视…", "Searching for TVs on this network…")
-    } else if search.devices.is_empty() {
-        tr(english, "未发现设备，请检查电视的 AirPlay 和 Wi-Fi", "No devices found. Check AirPlay and Wi-Fi on your TV.")
+        tr(english, "正在查找同一网络的 AirPlay 设备…", "Looking for AirPlay devices on this network…")
     } else {
-        tr(english, "选择电视，继续播放当前视频", "Select a TV to continue playback")
+        tr(english, "仍在查找。请确认电视已开启 AirPlay，并连接同一 Wi-Fi。", "Still looking. Enable AirPlay on the TV and join the same Wi-Fi.")
     };
     let mut body = column([]).gap(8.0).pad(10.0).fill().scroll();
     for (index, device) in search.devices.iter().enumerate() {
         let entry = list_row(device.name.clone())
             .key(("airplay-tv", device.peer))
-            .detail(device.peer.to_string())
             .chevron()
             .on_press_hint(Msg::CastTo(device.peer), tr(english, "投屏", "Cast"));
         body = body.child(if index == 0 { entry.autofocus() } else { entry });
     }
     let again = button(tr(english, "重新搜索", "Search again"))
         .on_press(Msg::SearchTvs).fill_width();
-    body = body.child(if search.devices.is_empty() { again.autofocus() } else { again })
-        .child(button(tr(english, "手动输入地址", "Enter address"))
-            .button_style(ButtonStyle::Tonal)
-            .fill_width().on_press(Msg::Edit(Purpose::Television)));
+    body = body.child(if search.devices.is_empty() { again.autofocus() } else { again });
     let shade = custom(|painter, rect, _| {
         painter.rect(rect.x, rect.y, rect.w, rect.h, 0.0, rgba(0x050608, 135));
     }).fill();

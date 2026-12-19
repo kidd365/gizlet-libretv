@@ -84,7 +84,6 @@ impl Dictionary {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Purpose {
-    Television,
     Pair,
     Server,
     Password,
@@ -104,7 +103,7 @@ impl Purpose {
     }
 
     pub fn is_url(self) -> bool {
-        matches!(self, Purpose::Server | Purpose::Address | Purpose::Manifest | Purpose::Television | Purpose::Pair)
+        matches!(self, Purpose::Server | Purpose::Address | Purpose::Manifest | Purpose::Pair)
     }
 }
 

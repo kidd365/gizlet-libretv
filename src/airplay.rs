@@ -1,158 +1,13 @@
+mod discovery;
+
 use crate::{api, playback::Request, relay::Relay, session::Mode, App};
-use mdns_sd::{ResolvedService, ServiceDaemon, ServiceEvent};
+pub use discovery::Discovery;
 use std::io::{Read, Seek, SeekFrom};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tiny_http::{Header, Method, Response, StatusCode};
-
-const VIDEO_SERVICE: &str = "_airplay._tcp.local.";
-const SEARCH_TIME: Duration = Duration::from_secs(6);
-
-#[derive(PartialEq, Eq)]
-pub struct Television {
-    service: String,
-    pub name: String,
-    pub peer: SocketAddr,
-}
-
-impl Television {
-    fn resolve(info: &ResolvedService) -> Option<Self> {
-        if info.get_port() == 0 || !info.ty_domain.eq_ignore_ascii_case(VIDEO_SERVICE) {
-            return None;
-        }
-        let ip = info
-            .get_addresses_v4()
-            .into_iter()
-            .filter(|ip| ip.is_private() || ip.is_link_local())
-            .min_by_key(|ip| (ip.is_link_local(), *ip))?;
-        let service = info.get_fullname().to_owned();
-        let name = api::display_text(&mdns_sd::instance_name_unescaped(&service), 64);
-        Some(Self {
-            name: if name.is_empty() {
-                ip.to_string()
-            } else {
-                name
-            },
-            service,
-            peer: SocketAddr::new(ip.into(), info.get_port()),
-        })
-    }
-}
-
-struct Browser {
-    daemon: ServiceDaemon,
-    events: mdns_sd::Receiver<ServiceEvent>,
-    deadline: Instant,
-}
-
-impl Drop for Browser {
-    fn drop(&mut self) {
-        let _ = self.daemon.stop_browse(VIDEO_SERVICE);
-        let _ = self.daemon.shutdown();
-    }
-}
-
-#[derive(Default)]
-pub struct Discovery {
-    browser: Option<Browser>,
-    pub devices: Vec<Television>,
-    pub failed: bool,
-}
-
-impl Discovery {
-    pub fn start() -> Self {
-        let browser = ServiceDaemon::new().and_then(|daemon| match daemon.browse(VIDEO_SERVICE) {
-            Ok(events) => Ok(Browser {
-                daemon,
-                events,
-                deadline: Instant::now() + SEARCH_TIME,
-            }),
-            Err(error) => {
-                let _ = daemon.shutdown();
-                Err(error)
-            }
-        });
-        Self {
-            failed: browser.is_err(),
-            browser: browser.ok(),
-            devices: Vec::new(),
-        }
-    }
-
-    pub fn searching(&self) -> bool {
-        self.browser.is_some()
-    }
-
-    fn update(&mut self, event: ServiceEvent) -> bool {
-        match event {
-            ServiceEvent::ServiceResolved(info) => {
-                let Some(tv) = Television::resolve(&info) else {
-                    return false;
-                };
-                if let Some(current) = self
-                    .devices
-                    .iter_mut()
-                    .find(|item| item.peer == tv.peer || item.service == tv.service)
-                {
-                    if *current == tv {
-                        return false;
-                    }
-                    *current = tv;
-                } else if self.devices.len() < 64 {
-                    self.devices.push(tv);
-                } else {
-                    return false;
-                }
-                true
-            }
-            ServiceEvent::ServiceRemoved(_, service) => {
-                let count = self.devices.len();
-                self.devices.retain(|item| item.service != service);
-                self.devices.len() != count
-            }
-            _ => false,
-        }
-    }
-
-    pub fn poll(&mut self) -> bool {
-        let mut changed = false;
-        for _ in 0..32 {
-            let Some(browser) = self.browser.as_ref() else {
-                break;
-            };
-            if Instant::now() >= browser.deadline {
-                self.browser = None;
-                return true;
-            }
-            match browser.events.try_recv() {
-                Ok(event) => changed |= self.update(event),
-                Err(mdns_sd::TryRecvError::Empty) => break,
-                Err(mdns_sd::TryRecvError::Disconnected) => {
-                    self.browser = None;
-                    self.failed = true;
-                    return true;
-                }
-            }
-        }
-        changed
-    }
-}
-
-pub fn address(value: &str) -> Option<SocketAddr> {
-    let input = value.trim();
-    let addr = input.parse::<SocketAddr>().ok().or_else(|| {
-        input
-            .parse::<Ipv4Addr>()
-            .ok()
-            .map(|ip| SocketAddr::new(ip.into(), 7000))
-    })?;
-    match addr.ip() {
-        IpAddr::V4(ip) if ip.is_private() && addr.port() != 0 => Some(addr),
-        _ => None,
-    }
-}
 
 fn range(value: &str, size: u64) -> Option<(u64, u64)> {
     let (start, end) = value.strip_prefix("bytes=")?.split_once('-')?;
@@ -478,31 +333,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn discovery_uses_the_advertised_port_and_deduplicates_receivers() {
-        let mut search = Discovery::default();
-        let resolve = |name: &str, ip: &str, port| {
-            let info =
-                mdns_sd::ServiceInfo::new(VIDEO_SERVICE, name, "screen.local.", ip, port, None)
-                    .unwrap();
-            ServiceEvent::ServiceResolved(Box::new(info.as_resolved_service()))
-        };
-        assert!(!search.update(resolve("Outside", "203.0.113.2", 7000)));
-        assert!(!search.update(resolve("Loopback", "127.0.0.1", 7000)));
-        assert!(search.update(resolve("客厅电视", "192.168.2.9", 7102)));
-        assert!(!search.update(resolve("客厅电视", "192.168.2.9", 7102)));
-        assert_eq!(search.devices.len(), 1);
-        assert_eq!(search.devices[0].peer.port(), 7102);
-        assert_eq!(search.devices[0].name, "客厅电视");
-        let key = search.devices[0].service.clone();
-        assert!(search.update(ServiceEvent::ServiceRemoved(VIDEO_SERVICE.into(), key)));
-        assert!(search.devices.is_empty());
-    }
-
-    #[test]
-    fn validates_recipients_ranges_and_remote_time() {
-        assert_eq!(address("192.168.1.9").unwrap().port(), 7000);
-        assert!(address("example.com:7000").is_none());
-        assert!(address("127.0.0.1:7000").is_none());
+    fn validates_ranges_and_remote_time() {
         assert_eq!(range("bytes=5-14", 12), Some((5, 11)));
         assert_eq!(range("bytes=12-", 12), None);
         assert_eq!(range("bytes=-4", 12), Some((8, 11)));

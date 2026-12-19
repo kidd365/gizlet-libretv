@@ -3040,7 +3040,6 @@ impl App {
 
     fn edit(&mut self, purpose: Purpose) {
         let value = match purpose {
-            Purpose::Television => self.library.television.clone(),
             Purpose::Server => self.library.server.clone(),
             Purpose::Manifest => self.library.source_manifest.clone(),
             Purpose::Search => self.query.clone(),
@@ -3086,15 +3085,6 @@ impl App {
                     self.show_toast(if self.english { "Invalid pairing code" } else { "配对码无效" });
                     return false;
                 }
-            }
-            Purpose::Television => {
-                let Some(peer) = airplay::address(&value) else {
-                    self.show_toast(if self.english { "Use LAN IP or IP:port" } else { "请输入局域网 IP 或 IP:端口" });
-                    return false;
-                };
-                self.library.television = value.trim().to_owned();
-                self.save();
-                if self.route == Route::Playback { self.start_cast(peer); }
             }
             Purpose::Server => {
                 let trimmed = value.trim();
