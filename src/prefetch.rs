@@ -1,4 +1,5 @@
 use crate::api;
+use crate::relay::MediaSource;
 use std::collections::HashMap;
 use std::io::Read;
 use std::sync::{Arc, Condvar, Mutex};
@@ -10,6 +11,10 @@ const WORKERS: usize = 4;
 const WINDOW: usize = 8;
 const SEGMENT_LIMIT: u64 = 4 * 1024 * 1024;
 const MAX_CACHE_BYTES: usize = 12 * 1024 * 1024;
+const CLOUD_LOOKAHEAD: usize = 2;
+const CLOUD_SEGMENT_LIMIT: u64 = (MAX_CACHE_BYTES / CLOUD_LOOKAHEAD) as u64;
+const CLOUD_WAIT: Duration = Duration::from_secs(4);
+const CLOUD_BACKOFF: Duration = Duration::from_secs(30);
 const FETCH_TIMEOUT: Duration = Duration::from_secs(12);
 const WAIT_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -21,6 +26,7 @@ pub(crate) struct Prefetch {
 #[derive(Default)]
 struct Shared {
     traffic: crate::traffic::Traffic,
+    source: Option<Arc<MediaSource>>,
     state: Mutex<State>,
     changed: Condvar,
 }
@@ -32,6 +38,7 @@ struct State {
     playlist: Option<Playlist>,
     generation: u64,
     current: Option<usize>,
+    retry_after: Option<Instant>,
     entries: HashMap<usize, Segment>,
     served: u32,
     ready_hits: u32,
@@ -82,9 +89,13 @@ struct Job {
 }
 
 impl Prefetch {
-    pub(crate) fn new(traffic: crate::traffic::Traffic) -> Self {
+    pub(crate) fn new(traffic: crate::traffic::Traffic, source: Option<Arc<MediaSource>>) -> Self {
         Self {
-            shared: Arc::new(Shared { traffic, ..Default::default() }),
+            shared: Arc::new(Shared {
+                traffic,
+                source,
+                ..Default::default()
+            }),
         }
     }
 
@@ -106,10 +117,17 @@ impl Prefetch {
         state.playlist = Some(playlist);
         state.generation += 1;
         state.current = None;
+        state.retry_after = None;
         state.entries.clear();
         if state.workers == 0 {
-            let http = api::redirect_agent(FETCH_TIMEOUT, 5);
-            for index in 0..WORKERS {
+            let cloud = self.shared.source.is_some();
+            let (workers, redirects) = if cloud {
+                (CLOUD_LOOKAHEAD, 0)
+            } else {
+                (WORKERS, 5)
+            };
+            let http = api::redirect_agent(FETCH_TIMEOUT, redirects);
+            for index in 0..workers {
                 let shared = self.shared.clone();
                 let http = http.clone();
                 if thread::Builder::new()
@@ -130,24 +148,35 @@ impl Prefetch {
             return None;
         }
         let index = *state.playlist.as_ref()?.indices.get(url)?;
+        let cloud = self.shared.source.is_some();
+        let window = if cloud { CLOUD_LOOKAHEAD + 1 } else { WINDOW };
         let jumped = state
             .current
-            .is_some_and(|current| index < current || index >= current + WINDOW);
+            .is_some_and(|current| index < current || index >= current + window);
         if jumped {
             state.generation += 1;
             state.entries.clear();
             state.entries.insert(index, Segment::Unavailable);
         }
         state.current = Some(index);
-        state.entries.retain(|entry, _| *entry >= index && *entry < index + WINDOW);
+        state
+            .entries
+            .retain(|entry, _| *entry >= index && *entry < index + window);
         self.shared.changed.notify_all();
+        if cloud && !state.entries.contains_key(&index) {
+            return None;
+        }
         let generation = state.generation;
-        let deadline = Instant::now() + WAIT_TIMEOUT;
+        let deadline = Instant::now() + if cloud { CLOUD_WAIT } else { WAIT_TIMEOUT };
         let already_ready = matches!(state.entries.get(&index), Some(Segment::Ready(_)));
-        while !state.stopped && state.generation == generation {
+        while !state.stopped && state.generation == generation && state.current == Some(index) {
             match state.entries.get(&index) {
                 Some(Segment::Ready(bytes)) => {
                     let bytes = bytes.clone();
+                    if cloud {
+                        state.entries.remove(&index);
+                        self.shared.changed.notify_all();
+                    }
                     state.served = state.served.saturating_add(1);
                     if already_ready {
                         state.ready_hits = state.ready_hits.saturating_add(1);
@@ -158,6 +187,10 @@ impl Prefetch {
                 _ => {}
             }
             let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                if cloud {
+                    state.entries.remove(&index);
+                    state.retry_after = Some(Instant::now() + CLOUD_BACKOFF);
+                }
                 break;
             };
             let (next, _) = self.shared.changed.wait_timeout(state, remaining).ok()?;
@@ -234,12 +267,26 @@ impl State {
             .sum()
     }
 
-    fn next_job(&mut self) -> Option<Job> {
+    fn next_job(&mut self, cloud: bool) -> Option<Job> {
         let current = self.current?;
         let playlist = self.playlist.as_ref()?;
-        let last = (current + WINDOW).min(playlist.segments.len());
+        let (first, count) = if cloud {
+            let reserved = self
+                .entries
+                .values()
+                .filter(|entry| !matches!(entry, Segment::Unavailable))
+                .count();
+            if reserved >= CLOUD_LOOKAHEAD || self.retry_after.is_some_and(|at| Instant::now() < at)
+            {
+                return None;
+            }
+            (current + 1, CLOUD_LOOKAHEAD)
+        } else {
+            (current, WINDOW)
+        };
+        let last = (first + count).min(playlist.segments.len());
         let cached = self.cached_bytes();
-        let index = (current..last).find(|&index| {
+        let index = (first..last).find(|&index| {
             !self.entries.contains_key(&index) && (index == current || cached < MAX_CACHE_BYTES)
         })?;
         self.entries.insert(index, Segment::Downloading);
@@ -257,7 +304,7 @@ fn worker(shared: &Shared, http: &ureq::Agent) {
             if state.stopped {
                 return;
             }
-            if let Some(job) = state.next_job() {
+            if let Some(job) = state.next_job(shared.source.is_some()) {
                 break job;
             }
             let Ok(next) = shared.changed.wait(state) else {
@@ -266,7 +313,7 @@ fn worker(shared: &Shared, http: &ureq::Agent) {
             state = next;
         };
         drop(state);
-        let result = fetch(http, &job.url, &shared.traffic)
+        let result = fetch(http, &job, shared)
             .map(Segment::Ready)
             .unwrap_or(Segment::Unavailable);
         if let Ok(mut state) = shared.state.lock() {
@@ -276,7 +323,11 @@ fn worker(shared: &Shared, http: &ureq::Agent) {
                     value => value,
                 };
                 if let Some(entry) = state.entries.get_mut(&job.index) {
+                    let backoff = shared.source.is_some() && matches!(result, Segment::Unavailable);
                     *entry = result;
+                    if backoff {
+                        state.retry_after = Some(Instant::now() + CLOUD_BACKOFF);
+                    }
                 }
             }
             shared.changed.notify_all();
@@ -284,12 +335,18 @@ fn worker(shared: &Shared, http: &ureq::Agent) {
     }
 }
 
-fn fetch(http: &ureq::Agent, url: &Url, traffic: &crate::traffic::Traffic) -> Option<SharedBytes> {
-    let response = http
-        .get(url.as_str())
-        .header("Accept-Encoding", "identity")
-        .call()
-        .ok()?;
+fn fetch(http: &ureq::Agent, job: &Job, shared: &Shared) -> Option<SharedBytes> {
+    let (response, limit) = if let Some(source) = &shared.source {
+        let (_, response) = source.fetch(http, &job.url, None, false).ok()?;
+        (response, CLOUD_SEGMENT_LIMIT)
+    } else {
+        let response = http
+            .get(job.url.as_str())
+            .header("Accept-Encoding", "identity")
+            .call()
+            .ok()?;
+        (response, SEGMENT_LIMIT)
+    };
     if response.status().as_u16() != 200 {
         return None;
     }
@@ -298,10 +355,10 @@ fn fetch(http: &ureq::Agent, url: &Url, traffic: &crate::traffic::Traffic) -> Op
         .get("content-length")
         .and_then(|value| value.to_str().ok())
         .and_then(|length| length.parse::<u64>().ok());
-    if length.is_some_and(|length| length > SEGMENT_LIMIT) {
+    if length.is_some_and(|length| length > limit) {
         return None;
     }
-    let mut body = traffic.count(response.into_body().into_reader());
+    let mut body = shared.traffic.count(response.into_body().into_reader());
     let mut prefix = [0; 188 * 3];
     body.read_exact(&mut prefix).ok()?;
     if prefix.chunks_exact(188).any(|packet| packet[0] != 0x47) {
@@ -309,10 +366,36 @@ fn fetch(http: &ureq::Agent, url: &Url, traffic: &crate::traffic::Traffic) -> Op
     }
     let mut data = Vec::with_capacity(length.unwrap_or(128 * 1024) as usize);
     data.extend_from_slice(&prefix);
-    body.take(SEGMENT_LIMIT + 1 - prefix.len() as u64)
-        .read_to_end(&mut data)
-        .ok()?;
-    if data.len() as u64 > SEGMENT_LIMIT
+    if shared.source.is_some() {
+        let mut chunk = [0; 32 * 1024];
+        while (data.len() as u64) < length.unwrap_or(limit + 1) {
+            let state = shared.state.lock().ok()?;
+            if state.stopped
+                || state.generation != job.generation
+                || !state.entries.contains_key(&job.index)
+            {
+                return None;
+            }
+            drop(state);
+            let read = body.read(&mut chunk).ok()?;
+            if read == 0 {
+                break;
+            }
+            if data.len() + read > limit as usize {
+                return None;
+            }
+            if data.len() + read > data.capacity() {
+                let capacity = (data.capacity() * 2).min(limit as usize);
+                data.reserve_exact(capacity - data.len());
+            }
+            data.extend_from_slice(&chunk[..read]);
+        }
+    } else {
+        body.take(limit + 1 - prefix.len() as u64)
+            .read_to_end(&mut data)
+            .ok()?;
+    }
+    if data.len() as u64 > limit
         || length.is_some_and(|length| data.len() as u64 != length)
         || data.len() % 188 != 0
     {
@@ -326,6 +409,27 @@ mod tests {
     use super::*;
     use std::sync::mpsc;
     use tiny_http::{Response, Server};
+
+    #[test]
+    fn cloud_window_reserves_space_for_inflight_segments_and_backs_off() {
+        let base = Url::parse("https://example.test/video/").unwrap();
+        let manifest = "#EXTM3U\n#EXTINF:2,\na.ts\n#EXTINF:2,\nb.ts\n#EXTINF:2,\nc.ts\n#EXTINF:2,\nd.ts\n#EXT-X-ENDLIST";
+        let mut state = State {
+            current: Some(0),
+            playlist: Playlist::parse(manifest, |path| base.join(path).ok()),
+            ..State::default()
+        };
+        assert_eq!(state.next_job(true).unwrap().index, 1);
+        assert_eq!(state.next_job(true).unwrap().index, 2);
+        state.current = Some(1);
+        assert!(state.next_job(true).is_none());
+        state.entries.remove(&1);
+        state.retry_after = Some(Instant::now() + CLOUD_BACKOFF);
+        assert!(state.next_job(true).is_none());
+        state.retry_after = Some(Instant::now());
+        assert_eq!(state.next_job(true).unwrap().index, 3);
+        assert!(state.entries.len() * CLOUD_SEGMENT_LIMIT as usize <= MAX_CACHE_BYTES);
+    }
 
     #[test]
     fn prefetch_overlaps_downloads_and_discards_stale_work_after_a_seek() {
@@ -405,11 +509,11 @@ mod tests {
         }
         assert!(state.cached_bytes() >= MAX_CACHE_BYTES);
         // Lookahead segments pause while cached bytes exceed the budget.
-        assert!(state.next_job().is_none());
+        assert!(state.next_job(false).is_none());
         // Advancing past index 0..3 frees budget and resumes lookahead.
         state.current = Some(4);
         state.entries.retain(|entry, _| *entry >= 4);
-        let job = state.next_job().expect("lookahead resumes once cache drains");
+        let job = state.next_job(false).expect("lookahead resumes once cache drains");
         assert_eq!(job.index, 4);
     }
 

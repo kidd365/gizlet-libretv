@@ -133,7 +133,7 @@ enum Mode {
         session: Session,
     },
     Custom {
-        headers: Vec<(String, String)>,
+        source: Arc<MediaSource>,
         targets: Mutex<TargetStore>,
         inline_manifest: Mutex<Option<InlineManifest>>,
     },
@@ -177,7 +177,7 @@ impl Relay {
     ) -> Result<(Self, Url), Error> {
         Self::spawn(
             Mode::Custom {
-                headers,
+                source: MediaSource::new(target, headers),
                 targets: Mutex::new(TargetStore::new(MAX_TARGETS)),
                 inline_manifest: Mutex::new(None),
             },
@@ -196,7 +196,7 @@ impl Relay {
             Mode::File(path)
         } else if request.proxy.is_none() && api::is_valid_http_url(&request.url) {
             Mode::Custom {
-                headers: request.headers.clone(),
+                source: MediaSource::new(&request.url, request.headers.clone()),
                 targets: Mutex::new(TargetStore::new(MAX_TARGETS)),
                 inline_manifest: Mutex::new(None),
             }
@@ -246,9 +246,13 @@ impl Relay {
         let local = Url::parse(&format!("http://{}/", listener.server_addr()))
             .map_err(|_| Error::Network)?;
         let traffic = Traffic::default();
-        let prefetch = (handheld_quality
-            && matches!(&mode, Mode::Custom { headers, .. } if headers.is_empty()))
-            .then(|| Prefetch::new(traffic.clone()));
+        let prefetch = match &mode {
+            Mode::Custom { source, .. } if receiver.is_none() && !source.headers.is_empty() => {
+                Some(Prefetch::new(traffic.clone(), Some(source.clone())))
+            }
+            Mode::Custom { .. } if handheld_quality => Some(Prefetch::new(traffic.clone(), None)),
+            _ => None,
+        };
         let route = Arc::new(Route {
             peer: receiver.map(|address| address.ip()),
             traffic,
@@ -415,10 +419,10 @@ impl Route {
                 self.serve_libretv(request, is_head, server, session)
             }
             Mode::Custom {
-                headers,
+                source,
                 targets,
                 inline_manifest,
-            } => self.serve_custom(request, is_head, headers, targets, inline_manifest),
+            } => self.serve_custom(request, is_head, source, targets, inline_manifest),
         }
     }
 
@@ -566,7 +570,7 @@ impl Route {
         &self,
         request: Request,
         is_head: bool,
-        headers: &[(String, String)],
+        source: &MediaSource,
         targets: &Mutex<TargetStore>,
         inline_manifest: &Mutex<Option<InlineManifest>>,
     ) {
@@ -649,7 +653,7 @@ impl Route {
             return;
         }
         let (current, incoming) =
-            match self.fetch_custom(&target, headers, range.as_deref(), is_head) {
+            match source.fetch(&self.http, &target, range.as_deref(), is_head) {
                 Ok(pair) => pair,
                 Err(detail) => {
                     self.record_error(detail);
@@ -775,64 +779,71 @@ impl Route {
             }
         }
     }
+}
 
-    fn fetch_custom(
+pub(crate) struct MediaSource {
+    origin: Url,
+    headers: Vec<(String, String)>,
+}
+
+impl MediaSource {
+    fn new(origin: &Url, headers: Vec<(String, String)>) -> Arc<Self> {
+        Arc::new(Self {
+            origin: origin.clone(),
+            headers,
+        })
+    }
+
+    fn can_send(&self, name: &str, destination: &Url) -> bool {
+        if name.eq_ignore_ascii_case("authorization") {
+            return self.origin.origin() == destination.origin();
+        }
+        if name.eq_ignore_ascii_case("cookie") {
+            return (self.origin.scheme() != "https" || destination.scheme() == "https")
+                && cookie_allowed_for(&self.origin, destination);
+        }
+        true
+    }
+
+    pub(crate) fn fetch(
         &self,
+        http: &ureq::Agent,
         target: &Url,
-        headers: &[(String, String)],
         range: Option<&str>,
         is_head: bool,
     ) -> Result<(Url, ureq::http::Response<ureq::Body>), String> {
         if is_head {
-            let (url, response) = self.follow_custom(target, headers, range, true)?;
+            let (url, response) = self.follow(http, target, range, true)?;
             if !matches!(response.status().as_u16(), 400 | 403 | 405 | 501) {
                 return Ok((url, response));
             }
         }
-        self.follow_custom(target, headers, range, false)
+        self.follow(http, target, range, false)
     }
 
-    fn follow_custom(
+    fn follow(
         &self,
+        http: &ureq::Agent,
         target: &Url,
-        headers: &[(String, String)],
         range: Option<&str>,
         is_head: bool,
     ) -> Result<(Url, ureq::http::Response<ureq::Body>), String> {
         let mut current = target.clone();
         for _ in 0..6 {
-            let response = if is_head {
-                let mut call = self.http.head(current.as_str());
-                for (name, value) in headers {
-                    if name.eq_ignore_ascii_case("cookie")
-                        && !cookie_allowed_for(target, &current)
-                    {
-                        continue;
-                    }
-                    call = call.header(name.as_str(), value.as_str());
-                }
-                call = call.header("Accept-Encoding", "identity");
-                if let Some(range) = range {
-                    call = call.header("Range", range);
-                }
-                call.call()
+            let mut call = if is_head {
+                http.head(current.as_str())
             } else {
-                let mut call = self.http.get(current.as_str());
-                for (name, value) in headers {
-                    if name.eq_ignore_ascii_case("cookie")
-                        && !cookie_allowed_for(target, &current)
-                    {
-                        continue;
-                    }
+                http.get(current.as_str())
+            };
+            for (name, value) in &self.headers {
+                if self.can_send(name, &current) {
                     call = call.header(name.as_str(), value.as_str());
                 }
-                call = call.header("Accept-Encoding", "identity");
-                if let Some(range) = range {
-                    call = call.header("Range", range);
-                }
-                call.call()
-            };
-            let response = response.map_err(|err| {
+            }
+            if let Some(range) = range {
+                call = call.header("Range", range);
+            }
+            let response = call.header("Accept-Encoding", "identity").call().map_err(|err| {
                 let host = current.host_str().unwrap_or("upstream");
                 if matches!(err, ureq::Error::Timeout(_)) {
                     format!("Timeout connecting to {host}")
@@ -1204,6 +1215,75 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cloud_credentials_are_checked_for_every_segment_and_redirect() {
+        let base = Url::parse("https://pan.baidu.com/video").unwrap();
+        let source = MediaSource::new(&base, Vec::new());
+        let cdn = Url::parse("https://file.baidupcs.com/a.ts").unwrap();
+        assert!(source.can_send("Cookie", &cdn));
+        assert!(!source.can_send("Authorization", &cdn));
+        assert!(!source.can_send("cookie", &Url::parse("http://pan.baidu.com/a").unwrap()));
+        let other = Url::parse("https://pan.baidu.com.other.test/video").unwrap();
+        assert!(!source.can_send("COOKIE", &other));
+        assert!(source.can_send("User-Agent", &other));
+    }
+
+    #[test]
+    fn cloud_segments_overlap_preserve_headers_and_fall_back_after_rate_limit() {
+        let upstream = Server::http("127.0.0.1:0").unwrap();
+        let base = Url::parse(&format!("http://{}/vod.m3u8", upstream.server_addr())).unwrap();
+        let manifest = "#EXTM3U\n#EXTINF:2,\nfirst.ts\n#EXTINF:2,\nnext.ts\n#EXTINF:2,\nlast.ts\n#EXT-X-ENDLIST\n";
+        let headers = vec![
+            ("Cookie".into(), "fixture=yes".into()),
+            ("Referer".into(), "https://example.test/".into()),
+            ("User-Agent".into(), "CineBox-test".into()),
+        ];
+        let (relay, entry) = Relay::open_headers_with_manifest(
+            &base, headers, Some(manifest.into()), false,
+        ).unwrap();
+        let http = api::agent(Duration::from_secs(5));
+        let playlist = http.get(entry.as_str()).call().unwrap()
+            .into_body().read_to_string().unwrap();
+        let links: Vec<_> = playlist.lines().filter(|line| line.starts_with("http")).collect();
+        assert_eq!(links.len(), 3);
+        let receive = || {
+            let request = upstream.recv_timeout(Duration::from_secs(3)).unwrap().unwrap();
+            for (name, expected) in [
+                ("Cookie", "fixture=yes"),
+                ("Referer", "https://example.test/"),
+                ("User-Agent", "CineBox-test"),
+            ] {
+                assert!(request.headers().iter().any(|header| {
+                    header.field.equiv(name) && header.value.as_str() == expected
+                }));
+            }
+            request
+        };
+        let get = |url: &str| http.get(url).call().unwrap().into_body().read_to_vec().unwrap();
+        let bytes = vec![0x47; 188 * 3];
+        thread::scope(|scope| {
+            let first = scope.spawn(|| get(links[0]));
+            let mut requests = [receive(), receive(), receive()];
+            requests.sort_by(|left, right| left.url().cmp(right.url()));
+            let [current, last, next] = requests;
+            assert_eq!(current.url(), "/first.ts");
+            assert_eq!(next.url(), "/next.ts");
+            assert_eq!(last.url(), "/last.ts");
+            next.respond(Response::from_data(bytes.clone())).unwrap();
+            last.respond(Response::empty(429)).unwrap();
+            current.respond(Response::from_data(bytes.clone())).unwrap();
+            assert_eq!(first.join().unwrap(), bytes);
+            assert_eq!(get(links[1]), bytes);
+            let fallback = scope.spawn(|| get(links[2]));
+            let retry = receive();
+            assert_eq!(retry.url(), "/last.ts");
+            retry.respond(Response::from_data(bytes.clone())).unwrap();
+            assert_eq!(fallback.join().unwrap(), bytes);
+        });
+        assert_eq!(relay.prefetch_stats().unwrap().0, 1);
+        assert_eq!(relay.downloaded(), (bytes.len() * 3) as u64);
+    }
+
+    #[test]
     fn filters_high_hls_variants_before_gstreamer_sees_misleading_bitrates() {
         let base = Url::parse("https://example.test/master.m3u8").unwrap();
         let manifest = concat!(
@@ -1532,7 +1612,7 @@ mod tests {
             local: Url::parse("http://127.0.0.1:18080/r/").unwrap(),
             prefix: "/r".to_owned(),
             mode: Mode::Custom {
-                headers: Vec::new(),
+                source: MediaSource::new(&base, Vec::new()),
                 targets: Mutex::new(TargetStore::new(MAX_TARGETS)),
                 inline_manifest: Mutex::new(None),
             },

@@ -16,6 +16,7 @@ pub const OPEN_SOFTWARE_DECODE: u32 = 1 << 0;
 pub const OPEN_SMOOTH_VOD: u32 = 1 << 1;
 pub const OPEN_GPU_YUV: u32 = 1 << 2;
 pub const OPEN_DMABUF: u32 = 1 << 3;
+pub const OPEN_CLOUD: u32 = 1 << 4;
 
 pub const READY: u32 = 1;
 pub const SEEKABLE: u32 = 1 << 1;

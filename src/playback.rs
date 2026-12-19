@@ -496,6 +496,7 @@ impl Native {
             diag_log("warn previous pipeline close timed out after 6s");
         }
         let media = Media::get().map_err(|err| (err, None))?;
+        let cloud = !request.smooth_vod && request.proxy.is_none() && !request.headers.is_empty();
         let (relay, uri) = if let Some((server, session)) = request.proxy {
             let (relay, uri) = Relay::open(server, session, &request.url, request.smooth_vod)
                 .map_err(|error| {
@@ -535,6 +536,8 @@ impl Native {
         };
         if request.smooth_vod {
             open_flags |= abi::OPEN_SMOOTH_VOD;
+        } else if cloud {
+            open_flags |= abi::OPEN_CLOUD;
         }
         if video_caps.gpu_yuv {
             open_flags |= abi::OPEN_GPU_YUV;

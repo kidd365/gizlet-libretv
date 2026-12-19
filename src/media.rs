@@ -30,8 +30,9 @@ const VOD_HLS_READ_AHEAD_SECS: u64 = 28;
 const VOD_HLS_BUFFER_LIMIT_SECS: u64 = 30;
 const VOD_HTTP_BUFFER_SECS: u64 = 24;
 const VOD_HTTP_BUFFER_BYTES: i32 = 12 * 1024 * 1024;
-const CLOUD_HTTP_BUFFER_SECS: u64 = 4;
-const CLOUD_HTTP_BUFFER_BYTES: i32 = 6 * 1024 * 1024;
+const CLOUD_HTTP_BUFFER_SECS: u64 = 14;
+const CLOUD_HTTP_BUFFER_BYTES: i32 = 16 * 1024 * 1024;
+const CLOUD_HTTP_START_FRACTION: f64 = 0.35;
 const HANDHELD_H264_DECODER: &str = "v4l2slh264dec";
 
 struct DmaBufApi {
@@ -154,7 +155,7 @@ fn caps_has_dmabuf(caps: &gst::CapsRef) -> bool {
         .is_some_and(|features| features.contains("memory:DMABuf"))
 }
 
-fn configure_hls(element: &gst::Element, smooth_vod: bool) {
+fn configure_hls(element: &gst::Element, smooth_vod: bool, cloud: bool) {
     let (start, max, high, limit) = if smooth_vod {
         (
             VOD_START_BITRATE,
@@ -162,6 +163,8 @@ fn configure_hls(element: &gst::Element, smooth_vod: bool) {
             VOD_HLS_READ_AHEAD_SECS,
             VOD_HLS_BUFFER_LIMIT_SECS,
         )
+    } else if cloud {
+        (HLS_START_BITRATE, HLS_MAX_BITRATE, 16, 18)
     } else {
         (HLS_START_BITRATE, HLS_MAX_BITRATE, 10, 12)
     };
@@ -590,6 +593,7 @@ struct Player {
     pending_preroll: bool,
     prerolled: bool,
     wants_playback: bool,
+    cloud: bool,
     requested_state: gst::State,
     last_query: Option<Instant>,
     last_delivered_pts: Option<u64>,
@@ -611,6 +615,7 @@ impl Player {
             handheld,
         );
         let smooth_vod = open_flags & OPEN_SMOOTH_VOD != 0;
+        let cloud = open_flags & OPEN_CLOUD != 0;
         let gpu_yuv =
             (open_flags & OPEN_GPU_YUV != 0) && !env_flag_enabled("LIBRETV_DISABLE_GPU_YUV");
         let allow_dmabuf = gpu_yuv
@@ -641,19 +646,18 @@ impl Player {
             pipeline.set_property("audio-filter", filter);
         }
         configure_presentation_clock(&pipeline, handheld);
-        if smooth_vod {
-            pipeline.set_property(
-                "buffer-duration",
-                (VOD_HTTP_BUFFER_SECS * gst::ClockTime::SECOND.nseconds()) as i64,
-            );
-            pipeline.set_property("buffer-size", VOD_HTTP_BUFFER_BYTES);
+        let (seconds, bytes) = if smooth_vod {
+            (VOD_HTTP_BUFFER_SECS, VOD_HTTP_BUFFER_BYTES)
+        } else if cloud {
+            (CLOUD_HTTP_BUFFER_SECS, CLOUD_HTTP_BUFFER_BYTES)
         } else {
-            pipeline.set_property(
-                "buffer-duration",
-                (CLOUD_HTTP_BUFFER_SECS * gst::ClockTime::SECOND.nseconds()) as i64,
-            );
-            pipeline.set_property("buffer-size", CLOUD_HTTP_BUFFER_BYTES);
-        }
+            (4, 6 * 1024 * 1024)
+        };
+        pipeline.set_property(
+            "buffer-duration",
+            (seconds * gst::ClockTime::SECOND.nseconds()) as i64,
+        );
+        pipeline.set_property("buffer-size", bytes);
         if std::env::var_os("GIZLET_APP_DIR").is_some()
             || std::env::var_os("LIBRETV_TEST_AUDIO").is_some()
         {
@@ -680,7 +684,10 @@ impl Player {
                 if let Some(factory) = element.factory() {
                     let factory_name = factory.name();
                     match factory_name.as_str() {
-                        "hlsdemux2" => configure_hls(&element, smooth_vod),
+                        "hlsdemux2" => configure_hls(&element, smooth_vod, cloud),
+                        "urisourcebin" if cloud && element.has_property("high-watermark", None) => {
+                            element.set_property("high-watermark", CLOUD_HTTP_START_FRACTION);
+                        }
                         "avdec_h264" | "avdec_h265" => {
                             if element.has_property("max-threads", None) {
                                 element.set_property_from_str("max-threads", "3");
@@ -737,6 +744,7 @@ impl Player {
             pending_preroll: true,
             prerolled: false,
             wants_playback: true,
+            cloud,
             requested_state: gst::State::Paused,
             last_query: None,
             last_delivered_pts: None,
@@ -1220,8 +1228,18 @@ impl Player {
     }
 
     fn seek_to(&mut self, rate: f64, at: gst::ClockTime, flags: gst::SeekFlags) -> bool {
+        if self.cloud && !self.set_state(gst::State::Paused) {
+            return false;
+        }
         if self.pipeline.seek(rate, gst::SeekFlags::FLUSH | flags, gst::SeekType::Set, at,
-            gst::SeekType::None, gst::ClockTime::NONE).is_err() { return false; }
+            gst::SeekType::None, gst::ClockTime::NONE).is_err() {
+            self.apply_playback();
+            return false;
+        }
+        if self.cloud {
+            self.prerolled = self.pipeline.current_state() == gst::State::Paused
+                && self.pipeline.pending_state() == gst::State::VoidPending;
+        }
         self.info.flags &= !ENDED;
         self.info.buffering = 100;
         self.info.caption.fill(0);
@@ -1660,6 +1678,7 @@ mod tests {
             pending_preroll: true,
             prerolled: false,
             wants_playback: true,
+            cloud: false,
             requested_state: gst::State::Paused,
             last_query: None,
             last_delivered_pts: None,
