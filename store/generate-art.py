@@ -1,11 +1,9 @@
 #!/usr/bin/env python3
-"""Generate the PalmReel Store icon and cover with Pillow."""
+"""Regenerate the CineBox Store icon. The cover is separate artwork."""
 
-import argparse
-import os
 from pathlib import Path
 
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw
 
 STORE = Path(__file__).resolve().parent
 MIDNIGHT = "#17132B"
@@ -48,32 +46,5 @@ def build_icon():
     return icon.convert("RGB").resize((512, 512), Image.Resampling.LANCZOS)
 
 
-def build_cover(font_path):
-    cover = Image.new("RGBA", (1920, 1080), MIDNIGHT)
-    draw = ImageDraw.Draw(cover)
-    draw.polygon([(1260, 0), (1920, 0), (1920, 1080), (871, 1080)], fill=PLUM)
-    draw.line([(1105, 1015), (1450, 60)], fill="#42345D", width=3)
-    draw.line([(1580, 1050), (1924, 95)], fill="#42345D", width=3)
-    draw.ellipse((1010, 170, 1760, 920), fill="#362950")
-    cover.alpha_composite(film_mark(942), (920, 68))
-    title_font = ImageFont.truetype(str(font_path), 168)
-    latin_font = ImageFont.truetype(str(font_path), 65)
-    draw.text((190, 473), "掌帧", font=title_font, fill=CREAM, anchor="lm")
-    draw.text((196, 647), "PalmReel", font=latin_font, fill=VIOLET, anchor="lm")
-    return cover.convert("RGB")
-
-
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    runtime = os.getenv("GIZLET_RUNTIME_DIR")
-    default_font = Path(runtime) / "share/fonts/GizletSans-Bold.ttf" if runtime else None
-    parser.add_argument("--font", type=Path, default=default_font, help="GizletSans-Bold.ttf")
-    args = parser.parse_args()
-    if args.font is None or not args.font.is_file():
-        parser.error("set GIZLET_RUNTIME_DIR or pass --font with GizletSans-Bold.ttf")
-    build_icon().save(STORE / "icon.png", optimize=True)
-    build_cover(args.font).save(STORE / "cover.png", optimize=True)
-
-
 if __name__ == "__main__":
-    main()
+    build_icon().save(STORE / "icon.png", optimize=True)

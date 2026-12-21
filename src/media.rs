@@ -396,7 +396,7 @@ fn build_video_sink(sink: &gst_app::AppSink, queue_frames: bool, gpu_yuv: bool) 
     let render_queue = queue_frames
         .then(|| {
             gst::ElementFactory::make("queue")
-                .name("palmreel-render-queue")
+                .name("cinebox-render-queue")
                 .property("max-size-buffers", RENDER_QUEUE_FRAMES)
                 .property("max-size-bytes", 0u32)
                 .property("max-size-time", 0u64)
@@ -1800,7 +1800,7 @@ mod tests {
         assert!(sink.is_drop());
 
         let bin = video_sink.clone().downcast::<gst::Bin>().expect("video sink bin");
-        let queue = bin.by_name("palmreel-render-queue").expect("render queue");
+        let queue = bin.by_name("cinebox-render-queue").expect("render queue");
         assert_eq!(queue.property::<u32>("max-size-buffers"), 2);
         let source = queue.static_pad("sink").and_then(|pad| pad.peer()).unwrap();
         let target = queue.static_pad("src").and_then(|pad| pad.peer()).unwrap();

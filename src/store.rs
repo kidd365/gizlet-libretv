@@ -331,7 +331,7 @@ fn background_library_saver() -> &'static BackgroundLibrarySaver {
             ready: Condvar::new(),
         };
         let _ = thread::Builder::new()
-            .name("palmreel-save".into())
+            .name("cinebox-save".into())
             .spawn(|| {
                 let saver = background_library_saver();
                 let mut guard = saver
@@ -478,7 +478,7 @@ mod tests {
         let mut random = [0u8; 8];
         getrandom::fill(&mut random).expect("random suffix");
         let directory = std::env::temp_dir().join(format!(
-            "palmreel-favorites-test-{:016x}",
+            "cinebox-favorites-test-{:016x}",
             u64::from_ne_bytes(random)
         ));
         let store = Store {
@@ -533,7 +533,7 @@ mod tests {
         let mut random = [0u8; 8];
         getrandom::fill(&mut random).unwrap();
         let directory = std::env::temp_dir().join(format!(
-            "palmreel-async-save-{:016x}",
+            "cinebox-async-save-{:016x}",
             u64::from_ne_bytes(random)
         ));
         let store = Store {

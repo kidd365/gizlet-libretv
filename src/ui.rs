@@ -2749,8 +2749,8 @@ fn settings_tab(app: &App) -> Element<Msg> {
         .children(notice(app))
         .child(quiet(tr(
             english,
-            "随时按掌机 FN 键退出影盒。",
-            "Press the handheld FN key anytime to exit CineBox.",
+            "按 FN 打开系统菜单，旧版系统会保存进度并退出影盒。",
+            "Press FN for the system menu. On older systems, CineBox saves your place and exits.",
         )))
 }
 

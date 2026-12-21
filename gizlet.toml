@@ -1,7 +1,7 @@
 id = "io.github.kidd365.libretv"
 name = "影盒"
 version = "0.2.19"
-description = "Browse a live poster wall on launch and stream from your own Baidu Netdisk, Quark Drive, or LibreTV server on Gizlet OS. Sign in by phone QR code with Chinese Pinyin search, auto-next episodes, and automatic 480p or 720p playback based on your display."
+description = "影盒把存储卡、百度网盘、夸克网盘和个人点播源里的视频汇集到掌机上。按季选集、断点续播、离线缓存，还能通过 AirPlay 投到电视上。"
 runtime = 1
 background = ["audio"]
 color = "#FF9F7C"
@@ -12,10 +12,13 @@ license = "MIT"
 icon = "store/icon.png"
 cover = "store/cover.png"
 screenshots = [
-  "store/screenshots/01-discover.png",
+  "store/screenshots/06-navigation.png",
   "store/screenshots/02-detail.png",
-  "store/screenshots/03-baidu-qr.png",
-  "store/screenshots/04-quark-qr.png",
+  "store/screenshots/08-playback.png",
+  "store/screenshots/07-cache.png",
+  "store/screenshots/03-favorites.png",
+  "store/screenshots/04-recent.png",
+  "store/screenshots/01-discover.png",
   "store/screenshots/05-settings.png",
 ]
 
@@ -24,8 +27,8 @@ zh-CN = "影盒"
 en = "CineBox"
 
 [descriptions]
-zh-CN = "在掌机首页浏览已保存的点播源，收藏影片和单集，支持手机扫码测源、百度网盘、夸克网盘与自建 LibreTV 播放。"
-en = "Browse saved VOD sources on your handheld, save titles or episodes to Favorites, and play from Baidu, Quark, or your own LibreTV server."
+zh-CN = "影盒把存储卡、百度网盘、夸克网盘和个人点播源里的视频汇集到掌机上。按季选集、断点续播、离线缓存，还能通过 AirPlay 投到电视上。"
+en = "CineBox brings videos from your memory card, Baidu Netdisk, Quark Drive and personal streaming sources to your Gizlet handheld. Pick up an episode where you left off, save it for a trip or cast it to an AirPlay TV."
 
 [about]
 en = "store/about.en.md"

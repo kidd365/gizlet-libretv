@@ -397,7 +397,7 @@ mod tests {
         let mut random = [0u8; 8];
         let _ = getrandom::fill(&mut random);
         let dir = std::env::temp_dir().join(format!(
-            "palmreel-poster-dim-{}",
+            "cinebox-poster-dim-{}",
             u64::from_ne_bytes(random)
         ));
         fs::create_dir_all(&dir).unwrap();
@@ -422,7 +422,7 @@ mod tests {
             ]);
         }
         let dyn_img = image::DynamicImage::ImageRgba8(img);
-        let dir = std::env::temp_dir().join("palmreel-perf-posters");
+        let dir = std::env::temp_dir().join("cinebox-perf-posters");
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("bench.png");

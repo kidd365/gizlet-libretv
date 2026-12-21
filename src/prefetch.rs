@@ -131,7 +131,7 @@ impl Prefetch {
                 let shared = self.shared.clone();
                 let http = http.clone();
                 if thread::Builder::new()
-                    .name(format!("palmreel-prefetch-{index}"))
+                    .name(format!("cinebox-prefetch-{index}"))
                     .spawn(move || worker(&shared, &http))
                     .is_ok()
                 {

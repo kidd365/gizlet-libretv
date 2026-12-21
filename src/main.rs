@@ -5572,7 +5572,7 @@ mod tests {
         }
         let dict_elapsed = t0.elapsed();
 
-        let dir = std::env::temp_dir().join("palmreel-perf-store");
+        let dir = std::env::temp_dir().join("cinebox-perf-store");
         let _ = std::fs::remove_dir_all(&dir);
         let prev_save = std::env::var_os("GIZLET_SAVE_DIR");
         std::env::set_var("GIZLET_SAVE_DIR", &dir);
