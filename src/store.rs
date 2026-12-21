@@ -32,7 +32,6 @@ pub struct Library {
     pub custom_sources: Vec<Source>,
     pub home_source_key: Option<String>,
     pub proxy: bool,
-    pub quality: cloud::Quality,
     pub cloud_video_only: bool,
     pub cloud_grid: bool,
     pub history: Vec<Watch>,
@@ -52,7 +51,6 @@ impl Default for Library {
             custom_sources: Vec::new(),
             home_source_key: None,
             proxy: false,
-            quality: cloud::Quality::Smooth480,
             cloud_video_only: true,
             cloud_grid: true,
             history: Vec::new(),
@@ -419,7 +417,6 @@ impl Library {
 mod tests {
     use super::{Favorite, FavoriteSource, Library, SavedEpisode, Store, CUSTOM_SOURCE_LIMIT};
     use crate::api::{self, Episode, Film, Source};
-    use crate::cloud::Quality;
 
     #[test]
     fn deserializes_v012_library_with_handheld_defaults() {
@@ -427,13 +424,21 @@ mod tests {
         let lib: Library = serde_json::from_str(raw).expect("v0.1.2 library parses");
         assert_eq!(lib.server, "https://tv.example.com");
         assert!(lib.proxy);
-        assert_eq!(lib.quality, Quality::Smooth480);
         assert!(lib.cloud_video_only);
         assert!(lib.cloud_grid);
         assert!(lib.source_manifest.is_empty());
         assert!(lib.custom_sources.is_empty());
         assert!(lib.home_source_key.is_none());
         assert!(lib.cloud_history.is_empty());
+    }
+
+    #[test]
+    fn legacy_quality_does_not_override_the_display_or_reset_saved_settings() {
+        let raw = r#"{"quality":"Original","proxy":true,"cloud_grid":false}"#;
+        let library: Library = serde_json::from_str(raw).unwrap();
+        assert!(library.proxy);
+        assert!(!library.cloud_grid);
+        assert!(serde_json::to_value(library).unwrap().get("quality").is_none());
     }
 
     #[test]

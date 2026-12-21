@@ -1,6 +1,6 @@
 use crate::api::{self, Session};
 use crate::media_abi::{self as abi, Frame, Info};
-use crate::relay::{fits_handheld, Relay};
+use crate::relay::{fits_handheld, Profile, Relay};
 use crate::video_gl::{self, VideoCaps, VideoDraw, VideoSurface};
 use libloading::Library;
 use std::ffi::{c_char, c_void, CStr, CString};
@@ -30,6 +30,7 @@ pub enum Error {
     Session,
     Connection,
     Timeout,
+    QualityMismatch,
     Format,
 }
 
@@ -471,13 +472,14 @@ pub struct Request {
     pub proxy: Option<(Url, Session)>,
     pub headers: Vec<(String, String)>,
     pub manifest: Option<String>,
-    pub smooth_vod: bool,
+    pub profile: Profile,
 }
 
 struct Native {
     media: &'static Media,
     handle: NonNull<c_void>,
     relay: Option<Relay>,
+    profile: Profile,
 }
 
 unsafe impl Send for Native {}
@@ -496,9 +498,9 @@ impl Native {
             diag_log("warn previous pipeline close timed out after 6s");
         }
         let media = Media::get().map_err(|err| (err, None))?;
-        let cloud = !request.smooth_vod && request.proxy.is_none() && !request.headers.is_empty();
+        let cloud = matches!(request.profile, Profile::Cloud(_));
         let (relay, uri) = if let Some((server, session)) = request.proxy {
-            let (relay, uri) = Relay::open(server, session, &request.url, request.smooth_vod)
+            let (relay, uri) = Relay::open(server, session, &request.url, request.profile)
                 .map_err(|error| {
                     if error == api::Error::LoginRequired {
                         (Error::Session, Some("LibreTV session required".into()))
@@ -510,12 +512,15 @@ impl Native {
                     }
                 })?;
             (Some(relay), uri)
-        } else if request.smooth_vod || !request.headers.is_empty() || request.manifest.is_some() {
+        } else if request.profile != Profile::Direct
+            || !request.headers.is_empty()
+            || request.manifest.is_some()
+        {
             let (relay, uri) = Relay::open_headers_with_manifest(
                 &request.url,
                 request.headers,
                 request.manifest,
-                request.smooth_vod,
+                request.profile,
             )
             .map_err(|_| {
                 (
@@ -534,7 +539,7 @@ impl Native {
         } else {
             0
         };
-        if request.smooth_vod {
+        if matches!(request.profile, Profile::Vod(_)) {
             open_flags |= abi::OPEN_SMOOTH_VOD;
         } else if cloud {
             open_flags |= abi::OPEN_CLOUD;
@@ -557,6 +562,7 @@ impl Native {
             media,
             handle,
             relay,
+            profile: request.profile,
         })
     }
 
@@ -567,12 +573,26 @@ impl Native {
     fn poll(&mut self, info: &mut Info) -> Option<(Error, Option<String>)> {
         let mut code = [0 as c_char; 256];
         unsafe { (self.media.poll)(self.handle.as_ptr(), info, code.as_mut_ptr(), code.len()) };
-        (info.flags & abi::FAILED != 0).then(|| {
+        let failure = (info.flags & abi::FAILED != 0).then(|| {
             let (err, gst_detail) = parse_error_report(&read_code(&code));
             let relay_detail = self.relay_error();
             let final_err = classify_with_relay(err, relay_detail.as_deref());
             (final_err, combine_details(relay_detail, gst_detail))
-        })
+        });
+        if let Profile::Cloud(quality) = self.profile {
+            let (width, height) = (info.input_width, info.input_height);
+            let decode_error = matches!(failure, Some((Error::Format | Error::Codec, _)));
+            let unsupported_4k = cfg!(feature = "gizlet-os")
+                && width.max(height) >= 3840
+                && (decode_error || info.flags & abi::HW_DECODER == 0);
+            if (failure.is_none() || decode_error) && width != 0 && height != 0
+                && (!quality.allows_size(width, height) || unsupported_4k)
+            {
+                let detail = format!("{width}x{height} ({quality:?})");
+                return Some((Error::QualityMismatch, Some(detail)));
+            }
+        }
+        failure
     }
 
     fn relay_error(&self) -> Option<String> {
@@ -733,10 +753,10 @@ impl Playback {
         let force_sw = std::env::var_os("LIBRETV_SOFTWARE_DECODE").is_some();
         let video_caps = video_gl::probe_caps();
         diag_log(&format!(
-            "open host={} manifest={} smooth_vod={} sw={} gpu_yuv={} dmabuf={} resume_ms={} version={}",
+            "open host={} manifest={} profile={:?} sw={} gpu_yuv={} dmabuf={} resume_ms={} version={}",
             sanitize_url_for_log(&request.url),
             request.manifest.is_some(),
-            request.smooth_vod,
+            request.profile,
             force_sw,
             video_caps.gpu_yuv,
             video_caps.dmabuf,
@@ -1728,11 +1748,24 @@ mod tests {
             proxy: None,
             headers: vec![("User-Agent".into(), "pan.baidu.com".into())],
             manifest: Some(raw_manifest),
-            smooth_vod: false,
+            profile: super::Profile::Cloud(crate::cloud::Quality::Smooth480),
+        });
+        let master = concat!(
+            "#EXTM3U\n",
+            "#EXT-X-STREAM-INF:BANDWIDTH=400000,RESOLUTION=1920x1080\nmissing.m3u8\n",
+            "#EXT-X-STREAM-INF:BANDWIDTH=1200000,RESOLUTION=854x480\nindex.m3u8\n",
+        );
+        let multi_result = super::smoke(super::Request {
+            url: Url::parse(&format!("http://{addr}/master.m3u8")).unwrap(),
+            proxy: None,
+            headers: vec![("User-Agent".into(), "pan.baidu.com".into())],
+            manifest: Some(master.into()),
+            profile: super::Profile::Cloud(crate::cloud::Quality::Smooth480),
         });
         stop.store(true, Ordering::Relaxed);
         let _ = handle.join();
         assert_eq!(hls_result, Ok(()), "HLS via Relay failed: {hls_result:?}");
+        assert_eq!(multi_result, Ok(()), "Cloud master failed: {multi_result:?}");
 
         // 2. Direct MP4 with Range -> 206 Partial Content + HEAD -> 403 + custom UA (netdisk).
         let mp4_moov = media_root.join("480p_moov_end.mp4");
@@ -1816,7 +1849,7 @@ mod tests {
                 proxy: None,
                 headers: vec![("User-Agent".into(), "netdisk".into())],
                 manifest: None,
-                smooth_vod: false,
+                profile: super::Profile::Cloud(crate::cloud::Quality::Original),
             });
             stop.store(true, Ordering::Relaxed);
             let _ = handle.join();
@@ -1864,7 +1897,7 @@ mod tests {
                 proxy: None,
                 headers: vec![("User-Agent".into(), "netdisk".into())],
                 manifest: None,
-                smooth_vod: false,
+                profile: super::Profile::Cloud(crate::cloud::Quality::Original),
             })
             .expect("open non-seekable MP4 through Relay");
             let mut info = super::Info::default();

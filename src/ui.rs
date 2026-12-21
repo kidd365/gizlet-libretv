@@ -1576,13 +1576,9 @@ fn cloud_tab(app: &App, provider: Provider) -> Element<Msg> {
         &format!("{}  ·  {}", account.username, pane.breadcrumb(english)),
         40,
     );
-    let quality_badge = match (app.library.quality, english) {
-        (cloud::Quality::Smooth480, false) => "480p 流畅",
-        (cloud::Quality::Smooth480, true) => "480p",
-        (cloud::Quality::Hd720, false) => "720p 高清",
-        (cloud::Quality::Hd720, true) => "720p",
-        (cloud::Quality::Original, false) => "原画直连",
-        (cloud::Quality::Original, true) => "Original",
+    let quality_badge = match app.screen_quality {
+        cloud::Quality::Hd720 => tr(english, "自动 · 720p", "Auto · 720p"),
+        _ => tr(english, "自动 · 480p", "Auto · 480p"),
     };
 
     let mut actions = Vec::new();
@@ -1690,21 +1686,9 @@ fn cloud_tab(app: &App, provider: Provider) -> Element<Msg> {
             );
         } else if pane.last_failed_resolve.is_some() {
             body = body.child(
-                row([
-                    primary(
-                        tr(english, "重试播放", "Retry Playback"),
-                        Msg::CloudRetryResolve(provider),
-                    )
+                primary(tr(english, "重试播放", "Retry Playback"), Msg::CloudRetryResolve(provider))
                     .on_secondary(Msg::CloudEditSearch(provider), search_hint)
                     .autofocus(),
-                    button(tr(english, "切换画质重试", "Switch Quality"))
-                        .button_style(ButtonStyle::Tonal)
-                        .fill_width()
-                        .on_press(Msg::CloudSwitchQualityRetry(provider))
-                        .on_secondary(Msg::CloudEditSearch(provider), search_hint),
-                ])
-                .gap(10.0)
-                .fill_width(),
             );
         } else {
             body = body.child(
@@ -1908,12 +1892,12 @@ fn cloud_onboarding(provider: Provider, english: bool) -> Element<Msg> {
         (Provider::Baidu, false) => (
             "连接你的百度网盘",
             "用手机百度网盘 App 扫一扫二维码，即可浏览网盘目录封面并直接流畅播放视频。",
-            "默认启用 480p 流畅转码流，适合掌机屏幕和 Wi-Fi；可在设置中随时切换 720p 或原画。",
+            "根据屏幕分辨率自动选择 480p 或 720p，有更低清晰度时可自动回退。",
         ),
         (Provider::Baidu, true) => (
             "Connect Baidu Netdisk",
             "Scan a QR code with the Baidu Netdisk mobile app to browse covers and stream your videos.",
-            "Defaults to smooth 480p HLS for handheld screens; switch to 720p or Original in Settings.",
+            "Playback automatically matches the display, up to 720p.",
         ),
         (Provider::Quark, false) => (
             "连接你的夸克网盘",
@@ -2686,12 +2670,6 @@ fn settings_tab(app: &App) -> Element<Msg> {
 
     content = content
         .child(section(tr(english, "网盘浏览与播放", "Cloud Playback")))
-        .child(
-            list_row(tr(english, "网盘播放画质", "Cloud Stream Quality"))
-                .detail(app.library.quality.label(english))
-                .chevron()
-                .on_press(Msg::CycleQuality),
-        )
         .child(
             list_row(tr(english, "网盘默认封面墙视图", "Cloud Cover Grid"))
                 .with_switch(app.library.cloud_grid)
@@ -3522,14 +3500,7 @@ fn player(app: &App) -> Element<Msg> {
             Msg::RetryPlayback,
         )
         .autofocus()];
-        if active.is_cloud() {
-            buttons.push(
-                button(tr(english, "切换画质重试", "Switch Quality"))
-                    .button_style(ButtonStyle::Tonal)
-                    .fill_width()
-                    .on_press(Msg::SwitchQualityRetry),
-            );
-        } else if active.is_film()
+        if active.is_film()
             && !app.library.server.is_empty()
             && active.request.proxy.is_none()
             && matches!(
@@ -3673,11 +3644,7 @@ fn player(app: &App) -> Element<Msg> {
     if media.seekable() {
         controls = controls.on_adjust(Msg::Skip);
     }
-    if active.is_cloud() {
-        controls = controls.on_secondary(Msg::SwitchQualityRetry, tr(english, "切画质", "Quality"));
-    } else {
-        controls = controls.on_secondary(Msg::ToggleHud, tr(english, "信息栏", "HUD"));
-    }
+    controls = controls.on_secondary(Msg::ToggleHud, tr(english, "信息栏", "HUD"));
 
     let mut layers = vec![stage];
     if !active.drawer_open {
@@ -3721,9 +3688,7 @@ fn player(app: &App) -> Element<Msg> {
         if media.seekable() {
             hint_parts.push(&skip_hint);
         }
-        if active.is_cloud() {
-            hint_parts.push(tr(english, "X 切画质", "X Quality"));
-        }
+        hint_parts.push(tr(english, "X 信息栏", "X HUD"));
         hint_parts.push(if active.drawer_open {
             tr(english, "Y 收起面板", "Y Close")
         } else {
@@ -3851,17 +3816,18 @@ fn player(app: &App) -> Element<Msg> {
     root
 }
 
+pub(crate) const PLAYER_TAB_COUNT: u8 = 4;
+
 fn player_drawer(app: &App, active: &crate::Active, at: &str) -> Element<Msg> {
     let english = app.english;
     let tab = active.drawer_tab;
-    let tab_labels = [
+    let tab_labels: [&str; PLAYER_TAB_COUNT as usize] = [
         tr(english, "选集", "Eps"),
-        tr(english, "画质", "Video"),
         tr(english, "解码", "Info"),
         tr(english, "播放", "Play"),
         tr(english, "音画", "A/V"),
     ];
-    let tab_row = grid(3, tab_labels.into_iter().enumerate().map(|(idx, label)| {
+    let tab_row = grid(tab_labels.len(), tab_labels.into_iter().enumerate().map(|(idx, label)| {
         let selected = idx as u8 == tab;
         button(label)
             .key(("drawer-tab", idx))
@@ -3947,42 +3913,7 @@ fn player_drawer(app: &App, active: &crate::Active, at: &str) -> Element<Msg> {
                 quiet(tr(english, "直连视频无剧集列表。", "Direct stream has no episode list."))
             }
         },
-        1 => {
-            let qualities = [
-                cloud::Quality::Smooth480,
-                cloud::Quality::Hd720,
-                cloud::Quality::Original,
-            ];
-            let mut items: Vec<Element<Msg>> = qualities
-                .into_iter()
-                .map(|q| {
-                    let selected = app.library.quality == q;
-                    let mut b = button(q.label(english))
-                        .key(("drawer-q", q as u8))
-                        .height(Size::Fixed(48.0))
-                        .button_style(if selected {
-                            ButtonStyle::Filled
-                        } else {
-                            ButtonStyle::Tonal
-                        })
-                        .fill_width()
-                        .on_press(Msg::SetQuality(q));
-                    if selected {
-                        b = b.autofocus();
-                    }
-                    b
-                })
-                .collect();
-            if !active.is_cloud() {
-                items.push(wrap_note(tr(
-                    english,
-                    "点播 HLS 默认自动优先 480p/540p 流畅档；上方选项用于网盘播放画质。",
-                    "VOD HLS auto-picks 480p/540p when available; options above apply to cloud drives.",
-                )));
-            }
-            column(items).gap(10.0).fill()
-        }
-        4 => {
+        3 => {
             let fields = crate::options::KEYS.into_iter().enumerate().map(|(index, key)| {
                 let (title, value) = active.options.label(key, &active.media.info, english);
                 let entry = list_row(title).detail(value).key(("av", key))
@@ -3992,7 +3923,7 @@ fn player_drawer(app: &App, active: &crate::Active, at: &str) -> Element<Msg> {
             });
             column(fields).gap(6.0).pad(6.0).fill().scroll()
         }
-        3 => {
+        2 => {
             use crate::session::Mode;
             let timer = format!("{} · {}", tr(english, "定时停止", "Timer"), app.session_ui.timer.label(english));
             column([
@@ -4194,18 +4125,18 @@ fn cloud_error_text(english: bool, error: cloud::Error) -> &'static str {
         ),
         cloud::Error::RateLimited => tr(
             english,
-            "网盘接口触发风控或限流，请稍后再试或切换画质。",
-            "Rate limited by cloud drive. Wait a moment or try another quality.",
+            "网盘访问受限，请稍后重试。",
+            "Cloud drive rate limit reached. Try again later.",
         ),
         cloud::Error::Transcoding => tr(
             english,
-            "百度网盘正在转码该视频，请稍后重试或切换为「原画直连」。",
-            "Cloud drive is still transcoding this video. Retry later or switch to Original Direct.",
+            "百度网盘正在转码该视频，请稍后重试。",
+            "The cloud drive is still transcoding this video. Try again later.",
         ),
         cloud::Error::NotPlayable => tr(
             english,
-            "该文件暂无法获取播放地址，可尝试切换画质（480p / 原画）。",
-            "Could not obtain stream URL. Try switching quality (480p / Original).",
+            "网盘暂未提供适合此屏幕的播放版本，请稍后重试。",
+            "No compatible stream is available for this display. Try again later.",
         ),
         cloud::Error::InvalidResponse => tr(
             english,
@@ -4289,8 +4220,8 @@ fn play_error(english: bool, error: playback::Error) -> &'static str {
         ),
         playback::Error::Codec => tr(
             english,
-            "设备不支持该编码，可尝试切回 480p 流畅转码流。",
-            "Unsupported codec. Try switching to 480p smooth transcode.",
+            "设备暂不支持此视频编码。",
+            "This video codec is not supported.",
         ),
         playback::Error::Session => tr(
             english,
@@ -4299,13 +4230,18 @@ fn play_error(english: bool, error: playback::Error) -> &'static str {
         ),
         playback::Error::Connection | playback::Error::Timeout => tr(
             english,
-            "取流中断，请检查网络后重试或切换画质。",
-            "Stream interrupted. Retry or switch quality.",
+            "取流中断，请检查网络后重试。",
+            "Stream interrupted. Check your connection and retry.",
+        ),
+        playback::Error::QualityMismatch => tr(
+            english,
+            "网盘返回的视频分辨率过高，请稍后重试。",
+            "Stream resolution too high. Try again later.",
         ),
         playback::Error::Format => tr(
             english,
-            "无法播放该视频。可切换画质、检查链接或更换来源。",
-            "Could not play the video. Switch quality or try another source.",
+            "无法播放该视频，请检查链接或更换来源。",
+            "Could not play the video. Check the link or try another source.",
         ),
     }
 }

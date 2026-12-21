@@ -41,7 +41,7 @@ impl Provider {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Quality {
     #[default]
     Smooth480,
@@ -50,22 +50,49 @@ pub enum Quality {
 }
 
 impl Quality {
-    pub fn next(self) -> Self {
-        match self {
-            Quality::Smooth480 => Quality::Hd720,
-            Quality::Hd720 => Quality::Original,
-            Quality::Original => Quality::Smooth480,
+    pub(crate) fn for_screen(width: i32, height: i32) -> Self {
+        if width.min(height) >= 720 {
+            Self::Hd720
+        } else {
+            Self::Smooth480
         }
     }
 
-    pub fn label(self, english: bool) -> &'static str {
-        match (self, english) {
-            (Quality::Smooth480, false) => "480p 流畅 (推荐掌机)",
-            (Quality::Smooth480, true) => "480p Smooth (Handheld)",
-            (Quality::Hd720, false) => "720p 高清",
-            (Quality::Hd720, true) => "720p HD",
-            (Quality::Original, false) => "原画直连",
-            (Quality::Original, true) => "Original Direct",
+    pub(crate) fn allows_size(self, width: u32, height: u32) -> bool {
+        let (short, long) = (width.min(height), width.max(height));
+        match self {
+            Self::Smooth480 => short <= 480 && long <= 960,
+            Self::Hd720 => short <= 720 && long <= 1280,
+            Self::Original => true,
+        }
+    }
+
+    fn baidu_profiles(self) -> &'static [(&'static str, &'static str, Quality)] {
+        match self {
+            Self::Smooth480 => &[
+                ("M3U8_AUTO_480", "480p 流畅", Self::Smooth480),
+                ("M3U8_FLV_264_480", "480p 兼容", Self::Smooth480),
+                ("M3U8_AUTO_360", "360p 流畅", Self::Smooth480),
+            ],
+            Self::Hd720 => &[
+                ("M3U8_AUTO_720", "720p 高清", Self::Hd720),
+                ("M3U8_AUTO_480", "480p 流畅", Self::Smooth480),
+                ("M3U8_FLV_264_480", "480p 兼容", Self::Smooth480),
+                ("M3U8_AUTO_360", "360p 流畅", Self::Smooth480),
+            ],
+            Self::Original => &[
+                ("M3U8_AUTO_1080", "1080p 超清", Self::Original),
+                ("M3U8_AUTO_720", "720p 高清", Self::Hd720),
+                ("M3U8_AUTO_480", "480p 流畅", Self::Smooth480),
+            ],
+        }
+    }
+
+    fn quark_profiles(self) -> &'static [&'static str] {
+        match self {
+            Self::Smooth480 => &["normal", "low"],
+            Self::Hd720 => &["high", "normal", "low"],
+            Self::Original => &["super", "high", "normal", "low"],
         }
     }
 }
@@ -126,6 +153,7 @@ pub struct Stream {
     pub url: Url,
     pub headers: Vec<(String, String)>,
     pub manifest: Option<String>,
+    pub quality: Quality,
     pub quality_label: String,
     pub updated_cookie: Option<String>,
 }
@@ -742,29 +770,8 @@ fn baidu_stream(cookie: &str, item: &Item, quality: Quality) -> Result<Stream, E
         }
     }
 
-    let profiles: &[(&str, &str)] = match quality {
-        Quality::Smooth480 => &[
-            ("M3U8_AUTO_480", "480p 流畅"),
-            ("M3U8_AUTO_360", "360p 流畅"),
-            ("M3U8_AUTO_720", "720p 高清"),
-            ("M3U8_FLV_264_480", "480p 兼容"),
-        ],
-        Quality::Hd720 => &[
-            ("M3U8_AUTO_720", "720p 高清"),
-            ("M3U8_AUTO_480", "480p 流畅"),
-            ("M3U8_AUTO_1080", "1080p 超清"),
-            ("M3U8_FLV_264_480", "480p 兼容"),
-        ],
-        Quality::Original => &[
-            ("M3U8_AUTO_1080", "1080p 超清"),
-            ("M3U8_AUTO_720", "720p 高清"),
-            ("M3U8_AUTO_480", "480p 流畅"),
-        ],
-    };
-
     let mut waited_for_ad = false;
     let mut waited_for_transcode = false;
-    let mut hit_rate_limit = false;
     let primary_variants: &[(Option<&str>, &str)] = &[
         (Some("2"), "1"),
         (Some("2"), "0"),
@@ -777,7 +784,7 @@ fn baidu_stream(cookie: &str, item: &Item, quality: Quality) -> Result<Stream, E
         (Some("0"), "1"),
         (None, "1"),
     ];
-    'profiles: for (profile_idx, &(kind, label)) in profiles.iter().enumerate() {
+    for (profile_idx, &(kind, label, limit)) in quality.baidu_profiles().iter().enumerate() {
         let variants = if profile_idx == 0 {
             primary_variants
         } else {
@@ -804,7 +811,7 @@ fn baidu_stream(cookie: &str, item: &Item, quality: Quality) -> Result<Stream, E
             candidate_urls,
             &mut active_cookie,
             &mut cookie_changed,
-            label,
+            (label, limit),
             Duration::from_millis(2500),
             &mut waited_for_transcode,
             &mut waited_for_ad,
@@ -812,38 +819,8 @@ fn baidu_stream(cookie: &str, item: &Item, quality: Quality) -> Result<Stream, E
         ) {
             ProfileAttempt::Stream(stream) => return Ok(stream),
             ProfileAttempt::AuthExpired => return Err(Error::AuthExpired),
-            ProfileAttempt::RateLimited => {
-                hit_rate_limit = true;
-                break 'profiles;
-            }
+            ProfileAttempt::RateLimited => return Err(Error::RateLimited),
             ProfileAttempt::Continue => {}
-        }
-    }
-
-    if quality != Quality::Original && !hit_rate_limit {
-        match baidu_dlink(
-            &http,
-            &probe_http,
-            &mut active_cookie,
-            &mut cookie_changed,
-            &item_path,
-            &item.id,
-        ) {
-            Ok(stream) => return Ok(stream),
-            Err(Error::AuthExpired) => return Err(Error::AuthExpired),
-            Err(err) => return Err(prioritize_error(last_error, err)),
-        }
-    }
-    if quality != Quality::Original && hit_rate_limit {
-        if let Ok(stream) = baidu_dlink(
-            &http,
-            &probe_http,
-            &mut active_cookie,
-            &mut cookie_changed,
-            &item_path,
-            &item.id,
-        ) {
-            return Ok(stream);
         }
     }
 
@@ -864,7 +841,7 @@ fn resolve_baidu_profile_candidates(
     candidate_urls: Vec<Url>,
     active_cookie: &mut String,
     cookie_changed: &mut bool,
-    label: &str,
+    profile: (&str, Quality),
     transcode_wait: Duration,
     waited_for_transcode: &mut bool,
     waited_for_ad: &mut bool,
@@ -883,7 +860,7 @@ fn resolve_baidu_profile_candidates(
                     manifest,
                     active_cookie,
                     cookie_changed,
-                    label,
+                    profile,
                 ) {
                     return ProfileAttempt::Stream(stream);
                 }
@@ -942,7 +919,7 @@ fn resolve_baidu_profile_candidates(
                         manifest,
                         active_cookie,
                         cookie_changed,
-                        label,
+                        profile,
                     ) {
                         return ProfileAttempt::Stream(stream);
                     }
@@ -988,7 +965,7 @@ fn resolve_baidu_profile_candidates(
                         manifest,
                         active_cookie,
                         cookie_changed,
-                        label,
+                        profile,
                     ) {
                         return ProfileAttempt::Stream(stream);
                     }
@@ -1449,8 +1426,11 @@ fn finalize_baidu_hls_stream(
     manifest: String,
     active_cookie: &mut String,
     cookie_changed: &mut bool,
-    label: &str,
+    (label, quality): (&str, Quality),
 ) -> Option<Stream> {
+    let manifest = crate::relay::cloud_hls_variant(&manifest, quality)
+        .ok()?
+        .unwrap_or(manifest);
     let (media_url, media_manifest, first_segment, key_uri) =
         match inspect_hls_manifest(manifest_url, &manifest) {
             HlsManifestKind::Empty => return None,
@@ -1526,6 +1506,7 @@ fn finalize_baidu_hls_stream(
             url: media_url,
             headers,
             manifest: Some(media_manifest),
+            quality,
             quality_label: label.to_owned(),
             updated_cookie: (*cookie_changed).then(|| active_cookie.clone()),
         });
@@ -1878,7 +1859,7 @@ fn try_baidu_candidates(
                             manifest,
                             active_cookie,
                             cookie_changed,
-                            "原画直连",
+                            ("原画直连", Quality::Original),
                         ) {
                             return Some(stream);
                         }
@@ -1898,6 +1879,7 @@ fn try_baidu_candidates(
                     url: probe.resolved_url,
                     headers: final_headers,
                     manifest: None,
+                    quality: Quality::Original,
                     quality_label: "原画直连".to_owned(),
                     updated_cookie: (*cookie_changed).then(|| active_cookie.clone()),
                 });
@@ -2424,7 +2406,7 @@ fn quark_stream(cookie: &str, item: &Item, quality: Quality) -> Result<Stream, E
 
     let payload = serde_json::to_vec(&serde_json::json!({
         "fid": item.id,
-        "resolutions": "low,normal,high,super,2k,4k",
+        "resolutions": quality.quark_profiles().join(","),
         "supports": "fmp4,m3u8,fmp4_av"
     }))
     .map_err(|_| Error::InvalidResponse)?;
@@ -2433,11 +2415,6 @@ fn quark_stream(cookie: &str, item: &Item, quality: Quality) -> Result<Stream, E
         "https://drive-pc.quark.cn/1/clouddrive/file/v2/play?pr=ucpro&fr=pc&uc_param_str=",
         "https://drive.quark.cn/1/clouddrive/file/v2/play/project?pr=ucpro&fr=pc&uc_param_str=",
     ];
-    let preference: &[&str] = match quality {
-        Quality::Smooth480 => &["low", "normal", "high", "super"],
-        Quality::Hd720 => &["high", "normal", "low", "super"],
-        Quality::Original => &["super", "high", "normal", "low"],
-    };
 
     for endpoint in endpoints {
         let Ok(response) = http
@@ -2464,7 +2441,7 @@ fn quark_stream(cookie: &str, item: &Item, quality: Quality) -> Result<Stream, E
         let Ok(body) = read_body(response) else {
             continue;
         };
-        if let Some((url, resolution)) = pick_quark_video(&body, preference) {
+        if let Some((url, resolution)) = pick_quark_video(&body, quality) {
             let label = match resolution.as_str() {
                 "low" => "360p 流畅",
                 "normal" => "480p 流畅",
@@ -2481,13 +2458,22 @@ fn quark_stream(cookie: &str, item: &Item, quality: Quality) -> Result<Stream, E
                     ("Origin".into(), "https://pan.quark.cn".into()),
                 ],
                 manifest: None,
+                quality: match resolution.as_str() {
+                    "low" | "normal" => Quality::Smooth480,
+                    "high" => Quality::Hd720,
+                    _ => Quality::Original,
+                },
                 quality_label: label.to_owned(),
                 updated_cookie: cookie_changed.then_some(active_cookie),
             });
         }
     }
 
-    quark_download_stream(&http, &active_cookie, &item.id)
+    if quality == Quality::Original {
+        quark_download_stream(&http, &active_cookie, &item.id)
+    } else {
+        Err(Error::NotPlayable)
+    }
 }
 
 fn quark_download_stream(
@@ -2534,12 +2520,13 @@ fn quark_download_stream(
             ("Origin".into(), "https://pan.quark.cn".into()),
         ],
         manifest: None,
+        quality: Quality::Original,
         quality_label: "原画直连".to_owned(),
         updated_cookie: (!set.is_empty()).then_some(active_cookie),
     })
 }
 
-fn pick_quark_video(body: &[u8], preference: &[&str]) -> Option<(Url, String)> {
+fn pick_quark_video(body: &[u8], quality: Quality) -> Option<(Url, String)> {
     let value: serde_json::Value = serde_json::from_slice(body).ok()?;
     let list = value
         .pointer("/data/video_list")
@@ -2550,8 +2537,19 @@ fn pick_quark_video(body: &[u8], preference: &[&str]) -> Option<(Url, String)> {
             let resolution = entry
                 .get("resolution")
                 .and_then(serde_json::Value::as_str)
-                .unwrap_or("normal")
+                .unwrap_or("unknown")
                 .to_ascii_lowercase();
+            let dimensions = entry.get("video_info")?;
+            let dimension = |key: &str| {
+                let value = dimensions.get(key).or_else(|| entry.get(key))?;
+                value.as_u64().and_then(|number| u32::try_from(number).ok())
+                    .or_else(|| value.as_str()?.parse::<u32>().ok())
+            };
+            if let (Some(width), Some(height)) = (dimension("width"), dimension("height")) {
+                if !quality.allows_size(width, height) {
+                    return None;
+                }
+            }
             let url = entry
                 .pointer("/video_info/url")
                 .and_then(serde_json::Value::as_str)
@@ -2559,15 +2557,15 @@ fn pick_quark_video(body: &[u8], preference: &[&str]) -> Option<(Url, String)> {
             Some((resolution, url))
         })
         .collect();
-    for &wanted in preference {
+    for &wanted in quality.quark_profiles() {
         if let Some((resolution, url)) = candidates.iter().find(|(res, _)| res == wanted) {
             return Some((url.clone(), resolution.clone()));
         }
     }
-    candidates
-        .into_iter()
-        .next()
-        .map(|(resolution, url)| (url, resolution))
+    if quality != Quality::Original {
+        return None;
+    }
+    candidates.into_iter().next().map(|(resolution, url)| (url, resolution))
 }
 
 // ======================== HELPERS ========================
@@ -2738,6 +2736,50 @@ mod tests {
     use super::*;
 
     #[test]
+    fn display_short_edge_sets_the_stream_preference() {
+        for (width, height) in [(0, 0), (-1, 1080), (640, 480), (854, 480), (1280, 719)] {
+            assert_eq!(Quality::for_screen(width, height), Quality::Smooth480);
+            assert_eq!(Quality::for_screen(height, width), Quality::Smooth480);
+        }
+        for (width, height) in [(720, 720), (960, 720), (1280, 720), (1920, 1080)] {
+            assert_eq!(Quality::for_screen(width, height), Quality::Hd720);
+            assert_eq!(Quality::for_screen(height, width), Quality::Hd720);
+        }
+    }
+
+    #[test]
+    fn cloud_profiles_do_not_escalate_to_original_or_higher_resolutions() {
+        use Quality::{Hd720, Original, Smooth480};
+        for quality in [Smooth480, Hd720] {
+            let profiles = quality.baidu_profiles();
+            assert_eq!(profiles[0].2, quality);
+            assert!(profiles.iter().all(|(kind, _, limit)| {
+                *limit != Original && !kind.contains("1080")
+                    && (quality == Hd720 || !kind.contains("720"))
+            }));
+        }
+        let high_only = br#"{"data":{"video_list":[
+            {"resolution":"super","video_info":{"url":"https://example.test/1080.mp4"}},
+            {"video_info":{"url":"https://example.test/unknown.mp4"}},
+            {"resolution":"normal","video_info":{"width":3840,"height":"2160","url":"https://example.test/4k.mp4"}}
+        ]}}"#;
+        assert!(pick_quark_video(high_only, Smooth480).is_none());
+        assert!(pick_quark_video(high_only, Hd720).is_none());
+        assert_eq!(pick_quark_video(high_only, Original).unwrap().1, "super");
+    }
+
+    #[test]
+    fn quark_prefers_the_requested_rendition_even_if_low_is_first() {
+        let body = br#"{"data":{"video_list":[
+            {"resolution":"low","video_info":{"url":"https://example.test/360.mp4"}},
+            {"resolution":"normal","video_info":{"url":"https://example.test/480.mp4"}},
+            {"resolution":"high","video_info":{"url":"https://example.test/720.mp4"}}
+        ]}}"#;
+        assert_eq!(pick_quark_video(body, Quality::Smooth480).unwrap().1, "normal");
+        assert_eq!(pick_quark_video(body, Quality::Hd720).unwrap().1, "high");
+    }
+
+    #[test]
     fn merges_cookies_and_parses_quark_video_priority() {
         let merged = merge_cookies(
             "__pus=old; __uid=123",
@@ -2758,7 +2800,7 @@ mod tests {
                 ]
             }
         }"#;
-        let (url, res) = pick_quark_video(body, &["low", "normal", "high"]).unwrap();
+        let (url, res) = pick_quark_video(body, Quality::Smooth480).unwrap();
         assert_eq!(res, "normal");
         assert!(url.as_str().ends_with("480.m3u8"));
         assert_eq!(
@@ -2888,7 +2930,10 @@ mod tests {
                     .unwrap_or("");
                 if req.url() == "/master.m3u8" {
                     let body = format!(
-                        "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=800000\nhttp://{addr}/media.m3u8\n"
+                        "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=200000,RESOLUTION=3840x2160\n4k.m3u8\n\
+                         #EXT-X-STREAM-INF:BANDWIDTH=300000,RESOLUTION=1920x1080\n1080.m3u8\n\
+                         #EXT-X-STREAM-INF:BANDWIDTH=400000,RESOLUTION=1280x720\n720.m3u8\n\
+                         #EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=854x480\nhttp://{addr}/media.m3u8\n"
                     );
                     let _ = req.respond(tiny_http::Response::from_string(body));
                 } else if req.url() == "/media.m3u8" {
@@ -2922,7 +2967,7 @@ mod tests {
             manifest,
             &mut cookie,
             &mut changed,
-            "480p 流畅",
+            ("480p 流畅", Quality::Smooth480),
         )
         .unwrap();
         handle.join().unwrap();
@@ -3018,7 +3063,7 @@ mod tests {
             live_manifest,
             &mut cookie,
             &mut changed,
-            "720p 超清",
+            ("720p 超清", Quality::Hd720),
         )
         .unwrap();
         assert!(live_stream
@@ -3035,7 +3080,7 @@ mod tests {
             vod_manifest,
             &mut cookie,
             &mut changed,
-            "720p 超清",
+            ("720p 超清", Quality::Hd720),
         )
         .unwrap();
         assert!(!vod_stream.headers.iter().any(|(k, _)| k == "Cookie"));
@@ -3105,7 +3150,7 @@ mod tests {
             ],
             &mut cookie,
             &mut changed,
-            "720p 超清",
+            ("720p 超清", Quality::Hd720),
             Duration::from_millis(20),
             &mut waited_transcode,
             &mut waited_ad,
@@ -3120,7 +3165,7 @@ mod tests {
             vec![Url::parse(&format!("http://{addr}/slow-transcode")).unwrap()],
             &mut cookie,
             &mut changed,
-            "720p 超清",
+            ("720p 超清", Quality::Hd720),
             Duration::from_millis(20),
             &mut waited_transcode,
             &mut waited_ad,
