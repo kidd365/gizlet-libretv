@@ -32,6 +32,7 @@ use crate::cloud::{Account, Accounts, Item as CloudItem, Listing, Provider, QrSt
 use crate::companion::{Companion, ConfigUpdate};
 use crate::input::{CategoryTriggers, Dictionary, Editor, Purpose};
 use crate::playback::{Playback, Request};
+use crate::relay::Profile;
 use crate::posters::{CoverJob, Posters};
 use crate::store::{
     CloudWatch, Favorite, FavoriteSource, Library, SavedEpisode, Store, Watch, FAVORITES_LIMIT,
@@ -291,7 +292,7 @@ fn main() {
                 .and_then(|file| url::Url::from_file_path(file).ok())
                 .ok_or(playback::Error::Format)
                 .and_then(|url| playback::smoke(Request {
-                    url, proxy: None, headers: Vec::new(), manifest: None, smooth_vod: false,
+                    url, proxy: None, headers: Vec::new(), manifest: None, profile: Profile::Direct,
                 }))
         }
         Some("--smoke") => {
@@ -308,7 +309,7 @@ fn main() {
                         proxy: None,
                         headers: Vec::new(),
                         manifest: None,
-                        smooth_vod: true,
+                        profile: Profile::Vod(cloud::Quality::default()),
                     })
                 })
         }
@@ -828,6 +829,7 @@ fn sources_stamp(custom: &[Source], direct: &[Source]) -> u64 {
 pub(crate) struct App {
     store: Store,
     pub(crate) library: Library,
+    screen_quality: cloud::Quality,
     display_edit: Option<(display::Field, display::Display)>,
     pub(crate) favorites: Vec<Favorite>,
     pub(crate) cloud_accounts: Accounts,
@@ -975,13 +977,11 @@ pub(crate) enum Msg {
     CloudUp(Provider),
     CloudRefresh(Provider),
     CloudRetryResolve(Provider),
-    CloudSwitchQualityRetry(Provider),
     CloudNextPage(Provider),
     CloudEditSearch(Provider),
     CloudSignOut(Provider),
     ToggleCloudGrid,
     ToggleCloudVideoOnly,
-    CycleQuality,
     OpenCompanion,
     Edit(Purpose),
     Type(KeyboardMsg),
@@ -1008,12 +1008,10 @@ pub(crate) enum Msg {
     TogglePlayerDrawer,
     PlayerDrawerTab(i8),
     SetPlayerDrawerTab(u8),
-    SetQuality(cloud::Quality),
     PlayCloudSibling(usize),
     ReplayVideo,
     RetryPlayback,
     RetryWithProxy,
-    SwitchQualityRetry,
     NextVideo,
 }
 
@@ -1050,6 +1048,7 @@ impl App {
             transfer: None,
             store,
             library,
+            screen_quality: Default::default(),
             display_edit: None,
             swap_ab: std::env::var("GIZLET_SWAP_AB").is_ok_and(|value| value == "1"),
             favorites,
@@ -2240,7 +2239,7 @@ impl App {
             return;
         };
         let idx = provider_index(provider);
-        let quality = self.library.quality;
+        let quality = self.screen_quality;
         playback::diag_log(&format!(
             "cloud-resolve provider={provider:?} quality={quality:?} resume_ms={resume_ms}"
         ));
@@ -2414,7 +2413,7 @@ impl App {
                             proxy: None,
                             headers: stream.headers,
                             manifest: stream.manifest,
-                            smooth_vod: false,
+                            profile: Profile::Cloud(stream.quality),
                         };
                         let source = PlaybackSource::Cloud {
                             provider,
@@ -3199,7 +3198,7 @@ impl App {
                         proxy: None,
                         headers: Vec::new(),
                         manifest: None,
-                        smooth_vod: true,
+                        profile: Profile::Vod(self.screen_quality),
                     },
                     PlaybackSource::Direct,
                     label.to_owned(),
@@ -3296,7 +3295,7 @@ impl App {
                 proxy,
                 headers: Vec::new(),
                 manifest: None,
-                smooth_vod: true,
+                profile: Profile::Vod(self.screen_quality),
             },
             source,
             label,
@@ -3443,45 +3442,6 @@ impl App {
         }
     }
 
-    fn switch_quality_retry(&mut self) {
-        let cloud_info = self.active.as_ref().and_then(|active| match &active.source {
-            PlaybackSource::Cloud {
-                provider,
-                item,
-                folder_path,
-                folder_name,
-                siblings,
-                ..
-            } => Some((
-                *provider,
-                item.clone(),
-                folder_path.clone(),
-                folder_name.clone(),
-                siblings.clone(),
-                active.media.retry_position(),
-            )),
-            _ => None,
-        });
-        let Some((provider, item, folder_path, folder_name, siblings, position_ms)) = cloud_info
-        else {
-            return;
-        };
-        self.record_in_memory();
-        self.library.quality = self.library.quality.next();
-        self.save();
-        self.active = None;
-        self.route = Route::Home;
-        self.tab = Tab::for_provider(provider);
-        self.resolve_cloud_video(
-            provider,
-            item,
-            folder_path,
-            folder_name,
-            siblings,
-            position_ms,
-        );
-    }
-
     fn play_next_video(&mut self) {
         if let Some(index) = self.active.as_ref().and_then(|active| active.adjacent(1)) {
             self.change_item(index);
@@ -3498,7 +3458,7 @@ impl App {
         let Ok(url) = url::Url::from_file_path(&item.path) else { return };
         let position = if resume { self.library.local_progress.get(&item.id).copied().unwrap_or(0) } else { 0 };
         let label = item.name();
-        let request = Request { url, proxy: None, headers: vec![], manifest: None, smooth_vod: false };
+        let request = Request { url, proxy: None, headers: vec![], manifest: None, profile: Profile::Direct };
         self.open_media(request, PlaybackSource::Local(queue), label, position);
     }
 
@@ -3571,18 +3531,14 @@ impl App {
     }
 
     fn record(&mut self) {
-        self.record_inner(false, true);
+        self.record_inner(false);
     }
 
     fn record_async(&mut self) {
-        self.record_inner(true, true);
+        self.record_inner(true);
     }
 
-    fn record_in_memory(&mut self) {
-        self.record_inner(false, false);
-    }
-
-    fn record_inner(&mut self, async_save: bool, persist: bool) {
+    fn record_inner(&mut self, async_save: bool) {
         if self.session_ui.private {
             return;
         }
@@ -3642,7 +3598,7 @@ impl App {
             }
             PlaybackSource::Direct => false,
         };
-        if updated && persist {
+        if updated {
             if async_save {
                 self.store.save_async(self.library.clone());
             } else {
@@ -4105,26 +4061,6 @@ impl rayui::App for App {
                     self.load_cloud_dir(provider, false);
                 }
             }
-            Msg::CloudSwitchQualityRetry(provider) => {
-                self.library.quality = self.library.quality.next();
-                self.save();
-                let label = self.library.quality.label(self.english).to_owned();
-                self.show_toast(if self.english {
-                    format!("Switched quality: {label}")
-                } else {
-                    format!("已切换画质：{label}")
-                });
-                if let Some(failed) = self.cloud_pane_mut(provider).last_failed_resolve.take() {
-                    self.resolve_cloud_video(
-                        provider,
-                        failed.item,
-                        failed.folder_path,
-                        failed.folder_name,
-                        failed.siblings,
-                        failed.resume_ms,
-                    );
-                }
-            }
             Msg::CloudNextPage(provider) => {
                 if self.cloud_pane(provider).has_more && !self.cloud_pane(provider).loading {
                     self.load_cloud_dir(provider, true);
@@ -4156,10 +4092,6 @@ impl rayui::App for App {
                         self.load_cloud_dir(provider, false);
                     }
                 }
-            }
-            Msg::CycleQuality => {
-                self.library.quality = self.library.quality.next();
-                self.save();
             }
             Msg::OpenCompanion => self.open_companion(),
             Msg::Edit(purpose) => {
@@ -4327,59 +4259,14 @@ impl rayui::App for App {
             Msg::PlayerDrawerTab(delta) => {
                 if let Some(active) = self.active.as_mut() {
                     if active.drawer_open {
-                        active.drawer_tab = (active.drawer_tab as i8 + delta).rem_euclid(5) as u8;
+                        active.drawer_tab = (active.drawer_tab as i8 + delta)
+                            .rem_euclid(ui::PLAYER_TAB_COUNT as i8) as u8;
                     }
                 }
             }
             Msg::SetPlayerDrawerTab(tab) => {
                 if let Some(active) = self.active.as_mut() {
-                    active.drawer_tab = tab.min(4);
-                }
-            }
-            Msg::SetQuality(quality) => {
-                let changed = self.library.quality != quality;
-                self.library.quality = quality;
-                self.save();
-                let label = quality.label(self.english).to_owned();
-                self.show_toast(if self.english {
-                    format!("Quality: {label}")
-                } else {
-                    format!("画质：{label}")
-                });
-                if changed && self.active.as_ref().is_some_and(Active::is_cloud) {
-                    let cloud_info = self.active.as_ref().and_then(|active| match &active.source {
-                        PlaybackSource::Cloud {
-                            provider,
-                            item,
-                            folder_path,
-                            folder_name,
-                            siblings,
-                        } => Some((
-                            *provider,
-                            item.clone(),
-                            folder_path.clone(),
-                            folder_name.clone(),
-                            siblings.clone(),
-                            active.media.retry_position(),
-                        )),
-                        _ => None,
-                    });
-                    if let Some((provider, item, folder_path, folder_name, siblings, position_ms)) =
-                        cloud_info
-                    {
-                        self.record_in_memory();
-                        self.active = None;
-                        self.route = Route::Home;
-                        self.tab = Tab::for_provider(provider);
-                        self.resolve_cloud_video(
-                            provider,
-                            item,
-                            folder_path,
-                            folder_name,
-                            siblings,
-                            position_ms,
-                        );
-                    }
+                    active.drawer_tab = tab.min(ui::PLAYER_TAB_COUNT - 1);
                 }
             }
             Msg::PlayCloudSibling(index) => {
@@ -4419,7 +4306,6 @@ impl rayui::App for App {
             Msg::ReplayVideo => self.replay_video(),
             Msg::RetryPlayback => self.retry_playback(false),
             Msg::RetryWithProxy => self.retry_playback(true),
-            Msg::SwitchQualityRetry => self.switch_quality_retry(),
             Msg::NextVideo => self.play_next_video(),
         }
     }
@@ -4443,7 +4329,21 @@ impl rayui::App for App {
             cx.quit();
             return true;
         }
-        let mut changed = self.process_session(cx);
+        let (width, height) = unsafe {
+            (rayui::ffi::GetRenderWidth(), rayui::ffi::GetRenderHeight())
+        };
+        let quality = cloud::Quality::for_screen(width, height);
+        let screen_changed = self.screen_quality != quality;
+        if screen_changed || self.startup.is_some() {
+            playback::trace(format_args!("display={width}x{height} preferred={quality:?}"));
+        }
+        if screen_changed {
+            self.screen_quality = quality;
+            if let Some(active) = self.active.as_mut().filter(|active| active.is_cloud()) {
+                active.pending = None;
+            }
+        }
+        let mut changed = self.process_session(cx) || screen_changed;
         changed |= self.poll_cast();
         changed |= self.poll_download();
         changed |= self.updates.poll(&self.store);
@@ -4664,7 +4564,7 @@ impl rayui::App for App {
             if waiting && active.media.has_frame() && active.media.info.buffering == 100 {
                 active.show_hud();
             }
-            active.prepare(self.session_ui.timer, &self.cloud_accounts, self.library.quality);
+            active.prepare(self.session_ui.timer, &self.cloud_accounts, self.screen_quality);
             if !ended && active.media.ended() {
                 should_record = true;
                 if active.adjacent(1).is_some() && self.session_ui.timer != session::Timer::End {
@@ -4998,6 +4898,7 @@ mod tests {
         App {
             store,
             library: Library::default(),
+            screen_quality: Default::default(),
             display_edit: None,
             swap_ab: false,
             favorites: Vec::new(),

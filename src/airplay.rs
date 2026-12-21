@@ -353,7 +353,7 @@ mod tests {
             proxy: None,
             headers: vec![("Cookie".into(), "credential=secret".into())],
             manifest: None,
-            smooth_vod: false,
+            profile: crate::relay::Profile::Direct,
         };
         let (_stop, cancelled) = mpsc::channel();
         let (sender, _) = mpsc::channel();
@@ -390,7 +390,7 @@ mod tests {
             proxy: None,
             headers: vec![],
             manifest: None,
-            smooth_vod: true,
+            profile: crate::relay::Profile::Vod(crate::cloud::Quality::Smooth480),
         };
         let worker =
             std::thread::spawn(move || stream(peer, request, 10_000, 40_000, &sender, cancelled));

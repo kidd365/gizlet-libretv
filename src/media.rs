@@ -150,6 +150,24 @@ fn color_flags_from_string(colorimetry: Option<&str>, height: u32) -> u32 {
     }
 }
 
+fn displayable(flags: gst::BufferFlags) -> bool {
+    !flags.intersects(gst::BufferFlags::CORRUPTED | gst::BufferFlags::DECODE_ONLY)
+}
+
+fn nv12_plane_span(width: u32, height: u32, plane: usize, stride: u32) -> Option<usize> {
+    let (row_bytes, rows) = match plane {
+        0 => (width, height),
+        1 => (width.div_ceil(2).checked_mul(2)?, height.div_ceil(2)),
+        _ => return None,
+    };
+    if row_bytes == 0 || stride < row_bytes {
+        return None;
+    }
+    (stride as usize)
+        .checked_mul(rows.checked_sub(1)? as usize)?
+        .checked_add(row_bytes as usize)
+}
+
 fn caps_has_dmabuf(caps: &gst::CapsRef) -> bool {
     caps.features(0)
         .is_some_and(|features| features.contains("memory:DMABuf"))
@@ -472,6 +490,29 @@ struct DecoderTracker {
     audio_decoders: Vec<String>,
     used_hw_video: bool,
     video_output: Option<gst::glib::WeakRef<gst::Pad>>,
+    coded_size: Option<(u32, u32)>,
+}
+
+fn observe_decoder_size(element: &gst::Element, decoders: &Arc<Mutex<DecoderTracker>>) {
+    let Some(input) = element.static_pad("sink") else { return };
+    let tracker = Arc::downgrade(decoders);
+    input.add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, move |_, probe| {
+        if let Some(gst::EventView::Caps(event)) = probe.event().map(|event| event.view()) {
+            if let Some(tracker) = tracker.upgrade() {
+                if let Ok(mut state) = tracker.lock() {
+                    state.coded_size = video_size(event.caps());
+                }
+            }
+        }
+        gst::PadProbeReturn::Ok
+    });
+}
+
+fn video_size(caps: &gst::CapsRef) -> Option<(u32, u32)> {
+    let format = caps.structure(0)?;
+    let width = u32::try_from(format.get::<i32>("width").ok()?).ok()?;
+    let height = u32::try_from(format.get::<i32>("height").ok()?).ok()?;
+    (width > 0 && height > 0).then_some((width, height))
 }
 
 impl DecoderTracker {
@@ -705,6 +746,14 @@ impl Player {
                     }
                     if let Some(klass) = factory.metadata("klass") {
                         if klass.contains("Decoder") {
+                            if klass.contains("Video") {
+                                if element.has_property("discard-corrupted-frames", None) {
+                                    element.set_property("discard-corrupted-frames", true);
+                                }
+                                if cloud {
+                                    observe_decoder_size(&element, &decoders_cb);
+                                }
+                            }
                             if let Ok(mut tracker) = decoders_cb.lock() {
                                 tracker.record(factory_name.as_str(), klass);
                                 if tracker.used_hw_video {
@@ -871,9 +920,8 @@ impl Player {
             }
             self.apply_playback();
         }
-        if self
-            .last_query
-            .is_none_or(|last| last.elapsed() >= POLL_INFO_EVERY)
+        if self.info.flags & FAILED != 0
+            || self.last_query.is_none_or(|last| last.elapsed() >= POLL_INFO_EVERY)
         {
             self.last_query = Some(Instant::now());
             self.update_input_size();
@@ -899,17 +947,15 @@ impl Player {
     }
 
     fn update_input_size(&mut self) {
-        let decoder_pad = self.decoders.lock().ok().and_then(|tracker| {
-            tracker.video_output.as_ref().and_then(gst::glib::WeakRef::upgrade)
-        });
-        let size = decoder_pad.and_then(|pad| {
-            let caps = pad.current_caps()?;
-            let format = caps.structure(0)?;
-            let width = format.get::<i32>("width").ok()?;
-            let height = format.get::<i32>("height").ok()?;
-            Some((u32::try_from(width).ok()?, u32::try_from(height).ok()?))
-        });
-        let (width, height) = size.unwrap_or_default();
+        let (decoder_pad, coded_size) = self.decoders.lock().ok().map(|tracker| {
+            let pad = tracker.video_output.as_ref().and_then(gst::glib::WeakRef::upgrade);
+            (pad, tracker.coded_size)
+        }).unwrap_or_default();
+        let (width, height) = decoder_pad
+            .and_then(|pad| pad.current_caps())
+            .and_then(|caps| video_size(&caps))
+            .or(coded_size)
+            .unwrap_or_default();
         if (width, height) != (self.info.input_width, self.info.input_height) {
             self.info.input_width = width;
             self.info.input_height = height;
@@ -942,12 +988,12 @@ impl Player {
         } else {
             return None;
         };
-        if fourcc != DRM_FORMAT_NV12 {
+        if fourcc != DRM_FORMAT_NV12 || modifier != 0 {
             return None;
         }
         let meta = buffer.meta::<gst_video::VideoMeta>()?;
         let num_planes = meta.n_planes();
-        if num_planes == 0 || num_planes > 3 {
+        if num_planes != 2 {
             return None;
         }
         let mut fds = [-1i32; 3];
@@ -956,11 +1002,10 @@ impl Player {
         for plane in 0..num_planes as usize {
             let plane_offset = *meta.offset().get(plane)?;
             let stride = u32::try_from(*meta.stride().get(plane)?).ok()?;
-            if stride == 0 {
-                return None;
-            }
-            let (mem_range, skip) = buffer.find_memory(plane_offset..plane_offset + 1)?;
-            if mem_range.start >= buffer.n_memory() {
+            let span = nv12_plane_span(width, height, plane, stride)?;
+            let end = plane_offset.checked_add(span)?;
+            let (mem_range, skip) = buffer.find_memory(plane_offset..end)?;
+            if mem_range.len() != 1 || mem_range.start >= buffer.n_memory() {
                 return None;
             }
             let memory = buffer.peek_memory(mem_range.start);
@@ -1051,6 +1096,9 @@ impl Player {
         self.pending_preroll = false;
         let caps = sample.caps()?;
         let buffer = sample.buffer()?;
+        if !displayable(buffer.flags()) {
+            return None;
+        }
         let buffer_pts_ns = buffer.pts().map(gst::ClockTime::nseconds);
         if !was_pending_preroll
             && !buffer.flags().contains(gst::BufferFlags::DISCONT)
@@ -1077,10 +1125,10 @@ impl Player {
         }
 
         let structure = caps.structure(0)?;
-        let video_info = if let Ok(info) = gst_video::VideoInfo::from_caps(caps) {
-            info
-        } else {
-            // Fallback when a DMA_DRM NV12 sample was rejected by EGL import: map as NV12.
+        let video_info = if structure.get::<&str>("format").ok()? == "DMA_DRM" {
+            if parse_drm_format(structure.get::<&str>("drm-format").ok()?)? != (DRM_FORMAT_NV12, 0) {
+                return None;
+            }
             let width = u32::try_from(structure.get::<i32>("width").ok()?).ok()?;
             let height = u32::try_from(structure.get::<i32>("height").ok()?).ok()?;
             let par = structure
@@ -1094,6 +1142,8 @@ impl Player {
                 .par(par)
                 .build()
                 .ok()?
+        } else {
+            gst_video::VideoInfo::from_caps(caps).ok()?
         };
         let pixel_format = match video_info.format() {
             gst_video::VideoFormat::Rgba => PIXEL_RGBA,
@@ -1550,6 +1600,25 @@ mod tests {
         let hint = extract_debug_hint(url_debug, "Forbidden").expect("hint extracted");
         assert!(!hint.contains("SECRET"));
         assert!(hint.contains("https://d.pcs.baidu.com/file/abc?..."));
+    }
+
+    #[test]
+    fn suppresses_bad_frames_but_keeps_seek_and_keyframe_output() {
+        use gst::BufferFlags;
+        assert!(!super::displayable(BufferFlags::CORRUPTED | BufferFlags::DISCONT));
+        assert!(!super::displayable(BufferFlags::DECODE_ONLY));
+        assert!(super::displayable(BufferFlags::DISCONT));
+        assert!(super::displayable(BufferFlags::empty()));
+    }
+
+    #[test]
+    fn verifies_both_nv12_planes_with_padded_rows() {
+        use super::nv12_plane_span;
+        assert_eq!(nv12_plane_span(1920, 1080, 0, 1920), Some(1920 * 1080));
+        assert_eq!(nv12_plane_span(854, 480, 1, 864), Some(239 * 864 + 854));
+        assert_eq!(nv12_plane_span(853, 479, 1, 853), None);
+        assert_eq!(nv12_plane_span(1920, 1080, 0, 1280), None);
+        assert_eq!(nv12_plane_span(854, 0, 1, 864), None);
     }
 
     #[test]
