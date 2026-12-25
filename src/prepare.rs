@@ -21,7 +21,7 @@ fn near_end(position: u64, duration: u64, timer: Timer, now: Instant) -> bool {
 }
 
 impl Active {
-    pub fn prepare(&mut self, timer: Timer, accounts: &cloud::Accounts, quality: cloud::Quality) {
+    pub fn prepare(&mut self, timer: Timer, accounts: &cloud::Accounts, screen: cloud::Quality) {
         if self.media.ended() {
             return;
         }
@@ -46,16 +46,17 @@ impl Active {
         self.pending = Some(Pending { index, receiver });
         match &self.source {
             PlaybackSource::Cloud {
-                provider, siblings, ..
+                provider, siblings, preference, ..
             } => {
                 let Some(account) = accounts.get(*provider) else {
                     return;
                 };
                 let cookie = account.cookie.clone();
+                let preference = *preference;
                 let provider = *provider;
                 let item = siblings[index].clone();
                 std::thread::spawn(move || {
-                    if let Ok(stream) = cloud::resolve_stream(provider, &cookie, &item, quality) {
+                    if let Ok(stream) = cloud::resolve_stream(provider, &cookie, &item, preference, screen) {
                         let _ = sender.send(Prepared::Cloud(stream));
                     }
                 });

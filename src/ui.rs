@@ -565,6 +565,16 @@ fn browse(app: &App) -> Element<Msg> {
             (title, qr_login(app))
         }
         Route::Companion => (tr(english, "手机扫码配置", "Phone Setup"), companion(app)),
+        Route::Network => (tr(english, "网络视频 · M3U8", "Network videos · M3U8"), network_videos(app)),
+        Route::DeleteVideo(index) => {
+            let name = app.library.network_videos.get(index).map(|video| video.name.as_str()).unwrap_or("");
+            (tr(english, "删除网络视频", "Remove video"), column([
+                text(short(name, 42)).style(Type::Title).wrap(),
+                wrap_note(tr(english, "从列表移除此链接及其收藏和进度。", "Remove this link, its favorite and saved progress.")),
+                primary(tr(english, "取消", "Cancel"), Msg::Back).autofocus(),
+                button(tr(english, "确认删除", "Remove")).fill_width().on_press(Msg::ConfirmDeleteNetwork(index)),
+            ]).gap(14.0).pad(16.0).fill().center())
+        }
         Route::Results => (tr(english, "搜索结果", "Search Results"), results(app)),
         Route::Details => (tr(english, "选集播放", "Episodes"), details(app)),
         Route::Home | Route::Playback => unreachable!(),
@@ -1576,9 +1586,10 @@ fn cloud_tab(app: &App, provider: Provider) -> Element<Msg> {
         &format!("{}  ·  {}", account.username, pane.breadcrumb(english)),
         40,
     );
-    let quality_badge = match app.screen_quality {
-        cloud::Quality::Hd720 => tr(english, "自动 · 720p", "Auto · 720p"),
-        _ => tr(english, "自动 · 480p", "Auto · 480p"),
+    let quality_badge = match app.library.cloud_quality {
+        Some(quality) => cloud::Quality::label(Some(quality), english).to_owned(),
+        None => format!("{} · {}", cloud::Quality::label(None, english),
+            cloud::Quality::label(Some(app.screen_quality), english)),
     };
 
     let mut actions = Vec::new();
@@ -1685,6 +1696,15 @@ fn cloud_tab(app: &App, provider: Provider) -> Element<Msg> {
                 .fill_width(),
             );
         } else if pane.last_failed_resolve.is_some() {
+            let preference = pane.last_failed_resolve.as_ref().and_then(|failed| failed.preference);
+            let choice = if preference.is_some() { None } else { Some(cloud::Quality::Original) };
+            let action = if choice.is_none() {
+                tr(english, "改用自动画质", "Try Auto instead")
+            } else {
+                tr(english, "尝试原画直连", "Try Original instead")
+            };
+            body = body.child(button(format!("{} · {}", cloud::Quality::label(preference, english), action))
+                .fill_width().on_press(Msg::CloudFallback(provider, choice)));
             body = body.child(
                 primary(tr(english, "重试播放", "Retry Playback"), Msg::CloudRetryResolve(provider))
                     .on_secondary(Msg::CloudEditSearch(provider), search_hint)
@@ -1892,12 +1912,12 @@ fn cloud_onboarding(provider: Provider, english: bool) -> Element<Msg> {
         (Provider::Baidu, false) => (
             "连接你的百度网盘",
             "用手机百度网盘 App 扫一扫二维码，即可浏览网盘目录封面并直接流畅播放视频。",
-            "根据屏幕分辨率自动选择 480p 或 720p，有更低清晰度时可自动回退。",
+            "播放时按 Y 切换画质，也可在设置中选择默认画质或原画直连。",
         ),
         (Provider::Baidu, true) => (
             "Connect Baidu Netdisk",
             "Scan a QR code with the Baidu Netdisk mobile app to browse covers and stream your videos.",
-            "Playback automatically matches the display, up to 720p.",
+            "Press Y to change quality, or set a default including Original in Settings.",
         ),
         (Provider::Quark, false) => (
             "连接你的夸克网盘",
@@ -2175,6 +2195,37 @@ fn companion(app: &App) -> Element<Msg> {
         .fill()
 }
 
+fn network_videos(app: &App) -> Element<Msg> {
+    let english = app.english;
+    let items = &app.library.network_videos;
+    let mut content = column([row([
+        primary(tr(english, "手机批量添加", "Import by phone"), Msg::OpenCompanion),
+        button(tr(english, "添加链接", "Add URL")).fill_width().on_press(Msg::Edit(Purpose::NetworkAddress)),
+    ]).gap(10.0).fill_width()])
+        .gap(10.0).pad(SCROLL_CONTROL_PAD).fill().scroll().children(notice(app));
+    if items.is_empty() {
+        return content.child(wrap_note(tr(english,
+            "用手机扫码，粘贴 M3U8 地址，每行一条。也可直接在掌机添加。",
+            "Scan with your phone to paste one M3U8 URL per line, or enter a URL here.")));
+    }
+    content = content.child(quiet(format!("{} / {}", items.len(), crate::network::LIMIT)));
+    for (index, video) in items.iter().enumerate() {
+        let detail = if video.position_ms == 0 { tr(english, "播放", "Play").to_owned() }
+            else { format!("{} {}", tr(english, "继续", "Resume"), time(video.position_ms)) };
+        let play = list_row(short(&video.name, 25)).key(("network", index)).detail(detail)
+            .on_press(Msg::PlayNetwork(index)).fill_width();
+        content = content.child(row([
+            if index == 0 { play.autofocus() } else { play },
+            button(if video.starred { tr(english, "已收藏", "Saved") } else { tr(english, "收藏", "Star") })
+                .button_style(if video.starred { ButtonStyle::Filled } else { ButtonStyle::Tonal })
+                .on_press(Msg::StarNetwork(index)),
+            button(tr(english, "改名", "Edit")).on_press(Msg::Edit(Purpose::NetworkName(index))),
+            button(tr(english, "删除", "Remove")).on_press(Msg::DeleteNetwork(index)),
+        ]).gap(6.0).align(Align::Center).fill_width());
+    }
+    content
+}
+
 fn recent_tab(app: &App) -> Element<Msg> {
     let english = app.english;
     let quick = row([
@@ -2191,7 +2242,15 @@ fn recent_tab(app: &App) -> Element<Msg> {
     .gap(10.0)
     .fill_width();
 
-    let mut content = column([quick])
+    let network = list_row(tr(english, "网络视频 · M3U8", "Network videos · M3U8"))
+        .detail(format!("{} / {}", app.library.network_videos.len(), crate::network::LIMIT))
+        .chevron().on_press(Msg::NetworkVideos);
+    let network = if app.library.cloud_history.is_empty() && app.recent_films().is_empty() {
+        network.autofocus()
+    } else {
+        network
+    };
+    let mut content = column([quick, network])
         .gap(10.0)
         .pad(SCROLL_CONTROL_PAD)
         .fill()
@@ -2310,6 +2369,17 @@ fn favorites_tab(app: &App) -> Element<Msg> {
         .fill()
         .scroll()
         .children(notice(app));
+    let mut has_network = false;
+    for (index, video) in app.library.network_videos.iter().enumerate().filter(|(_, video)| video.starred) {
+        let row = list_row(short(&video.name, 34)).detail("M3U8")
+            .on_press(Msg::PlayNetwork(index))
+            .on_secondary(Msg::StarNetwork(index), tr(english, "移出收藏", "Remove"));
+        content = content.child(if !has_network && app.favorites.is_empty() { row.autofocus() } else { row });
+        has_network = true;
+    }
+    if app.favorites.is_empty() && has_network {
+        return content;
+    }
     if app.favorites.is_empty() {
         return content
             .child(section(tr(english, "还没有收藏", "No favorites yet")))
@@ -2617,6 +2687,10 @@ fn settings_tab(app: &App) -> Element<Msg> {
         .child(list_row(tr(english, "私密播放（本次运行）", "Private playback this session"))
             .with_switch(app.session_ui.private)
             .on_press(Msg::Private))
+        .child(list_row(tr(english, "网盘默认画质", "Cloud video quality"))
+            .detail(cloud::Quality::label(app.library.cloud_quality, english))
+            .on_adjust(Msg::DefaultQuality)
+            .on_press(Msg::DefaultQuality(1)))
         .child(section(tr(english, "多设备同步", "Device sync")))
         .child(list_row(tr(english, "生成一次性配对码", "Create pairing code"))
             .detail(tr(english, "局域网同步收藏和进度，较新的修改优先", "Sync favorites and progress on LAN, newer changes win"))
@@ -3213,6 +3287,8 @@ fn edit(app: &App, editor: &Editor) -> Element<Msg> {
         Purpose::BaiduSearch => tr(english, "搜索百度网盘", "Search Baidu Netdisk"),
         Purpose::QuarkSearch => tr(english, "搜索夸克网盘", "Search Quark Drive"),
         Purpose::Address => tr(english, "播放链接", "Open Video Link"),
+        Purpose::NetworkAddress => tr(english, "添加网络视频", "Add network video"),
+        Purpose::NetworkName(_) => tr(english, "修改视频名称", "Rename video"),
     };
     let placeholder = match editor.purpose {
         Purpose::Server => "https://libretv.example.com",
@@ -3222,7 +3298,8 @@ fn edit(app: &App, editor: &Editor) -> Element<Msg> {
         Purpose::Search | Purpose::BaiduSearch | Purpose::QuarkSearch => {
             tr(english, "片名或关键词", "Title or keyword")
         }
-        Purpose::Address => "https://…/video.m3u8",
+        Purpose::Address | Purpose::NetworkAddress => "https://…/video.m3u8",
+        Purpose::NetworkName(_) => tr(english, "视频名称", "Video name"),
     };
     let current = field(
         short_tail(&editor.keys.text, if editor.keys.masked { 24 } else { 58 }),
@@ -3331,7 +3408,7 @@ fn edit(app: &App, editor: &Editor) -> Element<Msg> {
                 Key::Done => match editor.purpose {
                     Purpose::Server => tr(english, "连接", "Connect"),
                     Purpose::Pair => tr(english, "同步", "Sync"),
-                    Purpose::Manifest => tr(english, "保存", "Save"),
+                    Purpose::Manifest | Purpose::NetworkName(_) | Purpose::NetworkAddress => tr(english, "保存", "Save"),
                     Purpose::Search | Purpose::BaiduSearch | Purpose::QuarkSearch => {
                         tr(english, "搜索", "Search")
                     }
@@ -3381,7 +3458,7 @@ fn edit(app: &App, editor: &Editor) -> Element<Msg> {
         .on_page(Msg::Candidates)
         .scroll();
     page(title)
-        .key(("keyboard", editor.purpose as u8))
+        .key(("keyboard", editor.purpose))
         .no_status()
         .body(content)
         .overlay(toast_overlay(app))
@@ -3494,12 +3571,16 @@ fn player(app: &App) -> Element<Msg> {
     .key("player-stage")
     .fill();
 
-    if let Some(error) = media.error {
+    if let Some(error) = media.error.filter(|_| !active.drawer_open || active.drawer_tab != 4) {
         let mut buttons = vec![primary(
             tr(english, "重试播放", "Retry Playback"),
             Msg::RetryPlayback,
         )
         .autofocus()];
+        if active.tab_count() == 5 {
+            buttons.push(button(tr(english, "切换画质", "Quality"))
+                .fill_width().on_press(Msg::SetPlayerDrawerTab(4)));
+        }
         if active.is_film()
             && !app.library.server.is_empty()
             && active.request.proxy.is_none()
@@ -3816,17 +3897,54 @@ fn player(app: &App) -> Element<Msg> {
     root
 }
 
-pub(crate) const PLAYER_TAB_COUNT: u8 = 4;
+fn quality_panel(active: &crate::Active, english: bool) -> Element<Msg> {
+    let mut rows = vec![quiet(active.media.video_format())];
+    let option = |label: String, selected: bool, message| {
+        let entry = button(label)
+            .button_style(if selected { ButtonStyle::Filled } else { ButtonStyle::Tonal })
+            .on_press(message).fill_width();
+        if selected { entry.autofocus() } else { entry }
+    };
+    if let PlaybackSource::Cloud { preference, .. } = &active.source {
+        if let Some(task) = &active.switching {
+            rows.push(quiet(format!("{} {}…", tr(english, "正在获取", "Loading"),
+                cloud::Quality::label(task.preference, english))));
+        } else if let Some(error) = &active.quality_error {
+            rows.push(text(error.clone()).role(Role::Error).wrap());
+        }
+        for choice in cloud::Quality::CHOICES {
+            let unavailable = choice.is_some_and(|value| active.unavailable.contains(&value));
+            let mut label = cloud::Quality::label(choice, english).to_owned();
+            if unavailable { label.push_str(tr(english, " · 不可用", " · unavailable")); }
+            rows.push(option(label, choice == *preference, Msg::SwitchQuality(choice))
+                .disabled(unavailable || active.switching.is_some()));
+        }
+        rows.push(wrap_note(tr(english, "按账号及文件权限取流。原画仅使用原文件。", "Availability varies. Original requires file access.")));
+    } else {
+        let selected = match active.request.profile {
+            crate::Profile::Variant(variant) => Some(variant),
+            _ => None,
+        };
+        rows.push(option(tr(english, "自动", "Auto").into(), selected.is_none(), Msg::SwitchVariant(None)));
+        for variant in active.media.variants() {
+            rows.push(option(variant.label(), Some(variant) == selected, Msg::SwitchVariant(Some(variant))));
+        }
+    }
+    column(rows).gap(6.0).pad(6.0).fill().scroll()
+}
 
 fn player_drawer(app: &App, active: &crate::Active, at: &str) -> Element<Msg> {
     let english = app.english;
     let tab = active.drawer_tab;
-    let tab_labels: [&str; PLAYER_TAB_COUNT as usize] = [
+    let mut tab_labels = vec![
         tr(english, "选集", "Eps"),
         tr(english, "解码", "Info"),
         tr(english, "播放", "Play"),
         tr(english, "音画", "A/V"),
     ];
+    if active.tab_count() == 5 {
+        tab_labels.push(tr(english, "画质", "Res"));
+    }
     let tab_row = grid(tab_labels.len(), tab_labels.into_iter().enumerate().map(|(idx, label)| {
         let selected = idx as u8 == tab;
         button(label)
@@ -3844,6 +3962,7 @@ fn player_drawer(app: &App, active: &crate::Active, at: &str) -> Element<Msg> {
     .fill_width();
 
     let body: Element<Msg> = match tab {
+        4 => quality_panel(active, english),
         0 => match &active.source {
             PlaybackSource::Local(queue) => {
                 column(queue.files.iter().enumerate().map(|(index, video)| {
@@ -3909,7 +4028,7 @@ fn player_drawer(app: &App, active: &crate::Active, at: &str) -> Element<Msg> {
                     column(rows).gap(8.0).fill().scroll()
                 }
             }
-            PlaybackSource::Direct => {
+            PlaybackSource::Direct | PlaybackSource::Network => {
                 quiet(tr(english, "直连视频无剧集列表。", "Direct stream has no episode list."))
             }
         },
@@ -3960,13 +4079,14 @@ fn player_drawer(app: &App, active: &crate::Active, at: &str) -> Element<Msg> {
             let src_kind = match &active.source {
                 PlaybackSource::Film { film, .. } => film.source_name.as_str(),
                 PlaybackSource::Cloud { provider, .. } => provider.label(english),
-                PlaybackSource::Direct => tr(english, "直连流", "Direct"),
+                PlaybackSource::Direct | PlaybackSource::Network => tr(english, "直连流", "Direct"),
                 PlaybackSource::Local(_) => tr(english, "本地", "Local"),
             };
             column([
                 text(format!("{}: {}", tr(english, "解码模式", "Decoder"), decoder))
                     .style(Type::BodyStrong)
                     .role(if hw { Role::Success } else { Role::Primary }),
+                text(active.media.video_format()).style(Type::Body),
                 text(format!("{}: {buf}%", tr(english, "前向缓冲", "Buffer")))
                     .style(Type::Body),
                 text(format!("{}: {at}", tr(english, "播放进度", "Time")))
@@ -4106,7 +4226,7 @@ fn notice(app: &App) -> Option<Element<Msg>> {
     Some(text(message).role(Role::Error).wrap())
 }
 
-fn cloud_error_text(english: bool, error: cloud::Error) -> &'static str {
+pub(crate) fn cloud_error_text(english: bool, error: cloud::Error) -> &'static str {
     match error {
         cloud::Error::AuthExpired => tr(
             english,
@@ -4135,8 +4255,8 @@ fn cloud_error_text(english: bool, error: cloud::Error) -> &'static str {
         ),
         cloud::Error::NotPlayable => tr(
             english,
-            "网盘暂未提供适合此屏幕的播放版本，请稍后重试。",
-            "No compatible stream is available for this display. Try again later.",
+            "当前画质不可用，请换一档或稍后重试。",
+            "Quality unavailable. Try another level or retry later.",
         ),
         cloud::Error::InvalidResponse => tr(
             english,
@@ -4235,8 +4355,8 @@ fn play_error(english: bool, error: playback::Error) -> &'static str {
         ),
         playback::Error::QualityMismatch => tr(
             english,
-            "网盘返回的视频分辨率过高，请稍后重试。",
-            "Stream resolution too high. Try again later.",
+            "设备无法播放当前分辨率，请切换画质。",
+            "Unsupported resolution. Choose another quality.",
         ),
         playback::Error::Format => tr(
             english,

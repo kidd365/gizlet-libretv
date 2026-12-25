@@ -30,8 +30,10 @@ pub struct Library {
     pub server: String,
     pub source_manifest: String,
     pub custom_sources: Vec<Source>,
+    pub network_videos: Vec<crate::network::Video>,
     pub home_source_key: Option<String>,
     pub proxy: bool,
+    pub cloud_quality: Option<cloud::Quality>,
     pub cloud_video_only: bool,
     pub cloud_grid: bool,
     pub history: Vec<Watch>,
@@ -49,8 +51,10 @@ impl Default for Library {
             server: String::new(),
             source_manifest: String::new(),
             custom_sources: Vec::new(),
+            network_videos: Vec::new(),
             home_source_key: None,
             proxy: false,
+            cloud_quality: None,
             cloud_video_only: true,
             cloud_grid: true,
             history: Vec::new(),
@@ -153,6 +157,12 @@ impl Store {
             library.home_source_key = None;
         }
         library.custom_sources.truncate(CUSTOM_SOURCE_LIMIT);
+        library.network_videos.retain(|video| {
+            crate::api::is_valid_http_url(&video.url)
+                && video.url.as_str().len() <= crate::network::URL_LIMIT
+                && crate::network::title(&video.name).is_some()
+        });
+        library.network_videos.truncate(crate::network::LIMIT);
         library.history.truncate(HISTORY_LIMIT);
         library.cloud_history.truncate(HISTORY_LIMIT);
         Ok(library)
@@ -438,7 +448,23 @@ mod tests {
         let library: Library = serde_json::from_str(raw).unwrap();
         assert!(library.proxy);
         assert!(!library.cloud_grid);
+        assert_eq!(library.cloud_quality, None);
         assert!(serde_json::to_value(library).unwrap().get("quality").is_none());
+    }
+
+    #[test]
+    fn persists_quality_and_network_video_without_changing_catalog_or_cloud_settings() {
+        for choice in crate::cloud::Quality::CHOICES {
+            let mut library = Library { cloud_quality: choice, ..Library::default() };
+            library.network_videos.push(crate::network::Video {
+                url: api::http_url("https://example.test/a.m3u8?auth=a%2B").unwrap(),
+                name: "Sample".to_owned(), position_ms: 3200, starred: true,
+            });
+            let copy: Library = serde_json::from_value(serde_json::to_value(library).unwrap()).unwrap();
+            assert_eq!(copy.cloud_quality, choice);
+            assert_eq!(copy.network_videos[0].position_ms, 3200);
+            assert!(copy.network_videos[0].starred && copy.custom_sources.is_empty());
+        }
     }
 
     #[test]

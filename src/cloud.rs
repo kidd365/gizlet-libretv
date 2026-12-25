@@ -41,15 +41,38 @@ impl Provider {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum Quality {
+    Low360,
     #[default]
     Smooth480,
     Hd720,
+    Full1080,
     Original,
 }
 
 impl Quality {
+    pub const CHOICES: [Option<Self>; 6] = [
+        None, Some(Self::Low360), Some(Self::Smooth480), Some(Self::Hd720),
+        Some(Self::Full1080), Some(Self::Original),
+    ];
+
+    pub fn cycle(current: Option<Self>, step: i8) -> Option<Self> {
+        let index = Self::CHOICES.iter().position(|value| *value == current).unwrap_or(0);
+        Self::CHOICES[(index as isize + step as isize).rem_euclid(Self::CHOICES.len() as isize) as usize]
+    }
+
+    pub fn label(choice: Option<Self>, english: bool) -> &'static str {
+        match choice {
+            None => if english { "Auto" } else { "自动" },
+            Some(Self::Low360) => "360p",
+            Some(Self::Smooth480) => "480p",
+            Some(Self::Hd720) => "720p",
+            Some(Self::Full1080) => "1080p",
+            Some(Self::Original) => if english { "Original" } else { "原画直连" },
+        }
+    }
+
     pub(crate) fn for_screen(width: i32, height: i32) -> Self {
         if width.min(height) >= 720 {
             Self::Hd720
@@ -61,38 +84,40 @@ impl Quality {
     pub(crate) fn allows_size(self, width: u32, height: u32) -> bool {
         let (short, long) = (width.min(height), width.max(height));
         match self {
+            Self::Low360 => short <= 360 && long <= 720,
             Self::Smooth480 => short <= 480 && long <= 960,
             Self::Hd720 => short <= 720 && long <= 1280,
+            Self::Full1080 => short <= 1080 && long <= 1920,
             Self::Original => true,
         }
     }
 
     fn baidu_profiles(self) -> &'static [(&'static str, &'static str, Quality)] {
         match self {
+            Self::Low360 => &[("M3U8_AUTO_360", "360p 流畅", Self::Low360)],
             Self::Smooth480 => &[
                 ("M3U8_AUTO_480", "480p 流畅", Self::Smooth480),
                 ("M3U8_FLV_264_480", "480p 兼容", Self::Smooth480),
-                ("M3U8_AUTO_360", "360p 流畅", Self::Smooth480),
+                ("M3U8_AUTO_360", "360p 流畅", Self::Low360),
             ],
             Self::Hd720 => &[
                 ("M3U8_AUTO_720", "720p 高清", Self::Hd720),
                 ("M3U8_AUTO_480", "480p 流畅", Self::Smooth480),
                 ("M3U8_FLV_264_480", "480p 兼容", Self::Smooth480),
-                ("M3U8_AUTO_360", "360p 流畅", Self::Smooth480),
+                ("M3U8_AUTO_360", "360p 流畅", Self::Low360),
             ],
-            Self::Original => &[
-                ("M3U8_AUTO_1080", "1080p 超清", Self::Original),
-                ("M3U8_AUTO_720", "720p 高清", Self::Hd720),
-                ("M3U8_AUTO_480", "480p 流畅", Self::Smooth480),
-            ],
+            Self::Full1080 => &[("M3U8_AUTO_1080", "1080p 超清", Self::Full1080)],
+            Self::Original => &[],
         }
     }
 
     fn quark_profiles(self) -> &'static [&'static str] {
         match self {
+            Self::Low360 => &["low"],
             Self::Smooth480 => &["normal", "low"],
             Self::Hd720 => &["high", "normal", "low"],
-            Self::Original => &["super", "high", "normal", "low"],
+            Self::Full1080 => &["super"],
+            Self::Original => &[],
         }
     }
 }
@@ -294,11 +319,13 @@ pub fn resolve_stream(
     provider: Provider,
     cookie: &str,
     item: &Item,
-    quality: Quality,
+    preference: Option<Quality>,
+    screen: Quality,
 ) -> Result<Stream, Error> {
+    let quality = preference.unwrap_or(screen);
     match provider {
-        Provider::Baidu => baidu_stream(cookie, item, quality),
-        Provider::Quark => quark_stream(cookie, item, quality),
+        Provider::Baidu => baidu_stream(cookie, item, quality, preference.is_some()),
+        Provider::Quark => quark_stream(cookie, item, quality, preference.is_some()),
     }
 }
 
@@ -736,7 +763,7 @@ fn parse_baidu_list(
     })
 }
 
-fn baidu_stream(cookie: &str, item: &Item, quality: Quality) -> Result<Stream, Error> {
+fn baidu_stream(cookie: &str, item: &Item, quality: Quality, manual: bool) -> Result<Stream, Error> {
     let http = api::agent(Duration::from_secs(14));
     let probe_http = api::agent(Duration::from_secs(5));
     let mut active_cookie = cookie.to_owned();
@@ -756,18 +783,14 @@ fn baidu_stream(cookie: &str, item: &Item, quality: Quality) -> Result<Stream, E
     let item_path = normalize_baidu_path(&item.path);
 
     if quality == Quality::Original {
-        match baidu_dlink(
+        return baidu_dlink(
             &http,
             &probe_http,
             &mut active_cookie,
             &mut cookie_changed,
             &item_path,
             &item.id,
-        ) {
-            Ok(stream) => return Ok(stream),
-            Err(Error::AuthExpired) => return Err(Error::AuthExpired),
-            Err(err) => last_error = Some(err),
-        }
+        );
     }
 
     let mut waited_for_ad = false;
@@ -785,6 +808,9 @@ fn baidu_stream(cookie: &str, item: &Item, quality: Quality) -> Result<Stream, E
         (None, "1"),
     ];
     for (profile_idx, &(kind, label, limit)) in quality.baidu_profiles().iter().enumerate() {
+        if manual && limit != quality {
+            continue;
+        }
         let variants = if profile_idx == 0 {
             primary_variants
         } else {
@@ -1567,7 +1593,6 @@ fn baidu_dlink(
                     match parse_baidu_mediainfo(&body) {
                         Ok(candidates) => {
                             if let Some(stream) = try_baidu_candidates(
-                                http,
                                 probe_http,
                                 &candidates,
                                 active_cookie,
@@ -1616,7 +1641,6 @@ fn baidu_dlink(
                     match parse_baidu_locatedownload(&body) {
                         Ok(candidates) => {
                             if let Some(stream) = try_baidu_candidates(
-                                http,
                                 probe_http,
                                 &candidates,
                                 active_cookie,
@@ -1682,7 +1706,6 @@ fn baidu_dlink(
                 match read_body(response).and_then(|body| parse_baidu_filemetas(&body)) {
                     Ok(candidates) => {
                         if let Some(stream) = try_baidu_candidates(
-                            http,
                             probe_http,
                             &candidates,
                             active_cookie,
@@ -1765,7 +1788,7 @@ fn parse_baidu_mediainfo(body: &[u8]) -> Result<Vec<Url>, Error> {
         return Err(map_baidu_errno(code));
     }
     let mut urls = Vec::new();
-    for ptr in ["/info/dlink", "/info/video_url", "/dlink", "/video_url"] {
+    for ptr in ["/info/dlink", "/dlink"] {
         if let Some(url) = value
             .pointer(ptr)
             .and_then(serde_json::Value::as_str)
@@ -1814,8 +1837,16 @@ fn map_baidu_errno(code: i64) -> Error {
     }
 }
 
+fn may_send_account_cookie(provider: Provider, url: &Url) -> bool {
+    if url.scheme() != "https" { return false; }
+    let origin = match provider {
+        Provider::Baidu => "https://pan.baidu.com/",
+        Provider::Quark => "https://pan.quark.cn/",
+    };
+    crate::relay::cookie_allowed_for(&Url::parse(origin).expect("cloud origin"), url)
+}
+
 fn try_baidu_candidates(
-    http: &ureq::Agent,
     probe_http: &ureq::Agent,
     candidates: &[Url],
     active_cookie: &mut String,
@@ -1832,6 +1863,7 @@ fn try_baidu_candidates(
     ];
     for candidate in candidates.iter().take(4) {
         for (ua, with_cookie) in profiles {
+            if with_cookie && !may_send_account_cookie(Provider::Baidu, candidate) { continue; }
             let mut headers = Vec::with_capacity(2);
             if with_cookie {
                 headers.push(("Cookie".into(), active_cookie.clone()));
@@ -1844,30 +1876,10 @@ fn try_baidu_candidates(
             };
             {
                 if probe.is_manifest {
-                    if let Ok((manifest_url, BaiduStreamReply::Manifest(manifest))) =
-                        fetch_baidu_streaming_once(
-                            http,
-                            &probe.resolved_url,
-                            active_cookie,
-                            cookie_changed,
-                        )
-                    {
-                        if let Some(stream) = finalize_baidu_hls_stream(
-                            http,
-                            probe_http,
-                            &manifest_url,
-                            manifest,
-                            active_cookie,
-                            cookie_changed,
-                            ("原画直连", Quality::Original),
-                        ) {
-                            return Some(stream);
-                        }
-                    }
-                    continue;
+                    break;
                 }
                 let mut final_headers = Vec::with_capacity(2);
-                if with_cookie && crate::relay::cookie_allowed_for(candidate, &probe.resolved_url) {
+                if with_cookie && may_send_account_cookie(Provider::Baidu, &probe.resolved_url) {
                     final_headers.push(("Cookie".into(), active_cookie.clone()));
                 }
                 final_headers.push(("User-Agent".into(), ua.to_owned()));
@@ -1941,7 +1953,8 @@ fn probe_baidu_once(
             .header("Accept-Encoding", "identity");
         for (name, value) in headers {
             if name.eq_ignore_ascii_case("cookie")
-                && !crate::relay::cookie_allowed_for(candidate, &current)
+                && ((candidate.scheme() == "https" && current.scheme() != "https")
+                    || !crate::relay::cookie_allowed_for(candidate, &current))
             {
                 continue;
             }
@@ -2393,20 +2406,32 @@ fn parse_quark_list(
     })
 }
 
-fn quark_stream(cookie: &str, item: &Item, quality: Quality) -> Result<Stream, Error> {
+fn quark_headers(url: &Url, cookie: &str) -> Vec<(String, String)> {
+    let mut headers = vec![
+        ("User-Agent".into(), QUARK_UA.into()),
+        ("Referer".into(), "https://pan.quark.cn/".into()),
+        ("Origin".into(), "https://pan.quark.cn".into()),
+    ];
+    if may_send_account_cookie(Provider::Quark, url) {
+        headers.push(("Cookie".into(), cookie.to_owned()));
+    }
+    headers
+}
+
+fn quark_stream(cookie: &str, item: &Item, quality: Quality, manual: bool) -> Result<Stream, Error> {
     let http = api::agent(Duration::from_secs(12));
     let mut active_cookie = cookie.to_owned();
     let mut cookie_changed = false;
 
     if quality == Quality::Original {
-        if let Ok(stream) = quark_download_stream(&http, &active_cookie, &item.id) {
-            return Ok(stream);
-        }
+        return quark_download_stream(&http, &active_cookie, &item.id);
     }
 
+    let profiles = quality.quark_profiles();
+    let requested = if manual { &profiles[..1] } else { profiles };
     let payload = serde_json::to_vec(&serde_json::json!({
         "fid": item.id,
-        "resolutions": quality.quark_profiles().join(","),
+        "resolutions": requested.join(","),
         "supports": "fmp4,m3u8,fmp4_av"
     }))
     .map_err(|_| Error::InvalidResponse)?;
@@ -2442,6 +2467,9 @@ fn quark_stream(cookie: &str, item: &Item, quality: Quality) -> Result<Stream, E
             continue;
         };
         if let Some((url, resolution)) = pick_quark_video(&body, quality) {
+            if !requested.contains(&resolution.as_str()) {
+                continue;
+            }
             let label = match resolution.as_str() {
                 "low" => "360p 流畅",
                 "normal" => "480p 流畅",
@@ -2450,18 +2478,14 @@ fn quark_stream(cookie: &str, item: &Item, quality: Quality) -> Result<Stream, E
                 other => other,
             };
             return Ok(Stream {
+                headers: quark_headers(&url, &active_cookie),
                 url,
-                headers: vec![
-                    ("Cookie".into(), active_cookie.clone()),
-                    ("User-Agent".into(), QUARK_UA.into()),
-                    ("Referer".into(), "https://pan.quark.cn/".into()),
-                    ("Origin".into(), "https://pan.quark.cn".into()),
-                ],
                 manifest: None,
                 quality: match resolution.as_str() {
-                    "low" | "normal" => Quality::Smooth480,
+                    "low" => Quality::Low360,
+                    "normal" => Quality::Smooth480,
                     "high" => Quality::Hd720,
-                    _ => Quality::Original,
+                    _ => Quality::Full1080,
                 },
                 quality_label: label.to_owned(),
                 updated_cookie: cookie_changed.then_some(active_cookie),
@@ -2469,11 +2493,7 @@ fn quark_stream(cookie: &str, item: &Item, quality: Quality) -> Result<Stream, E
         }
     }
 
-    if quality == Quality::Original {
-        quark_download_stream(&http, &active_cookie, &item.id)
-    } else {
-        Err(Error::NotPlayable)
-    }
+    Err(Error::NotPlayable)
 }
 
 fn quark_download_stream(
@@ -2510,15 +2530,11 @@ fn quark_download_stream(
         .pointer("/data/0/download_url")
         .and_then(serde_json::Value::as_str)
         .and_then(api::http_url)
+        .filter(|url| !url.path().to_ascii_lowercase().ends_with(".m3u8"))
         .ok_or(Error::NotPlayable)?;
     Ok(Stream {
+        headers: quark_headers(&download_url, &active_cookie),
         url: download_url,
-        headers: vec![
-            ("Cookie".into(), active_cookie.clone()),
-            ("User-Agent".into(), QUARK_UA.into()),
-            ("Referer".into(), "https://pan.quark.cn/".into()),
-            ("Origin".into(), "https://pan.quark.cn".into()),
-        ],
         manifest: None,
         quality: Quality::Original,
         quality_label: "原画直连".to_owned(),
@@ -2562,10 +2578,7 @@ fn pick_quark_video(body: &[u8], quality: Quality) -> Option<(Url, String)> {
             return Some((url.clone(), resolution.clone()));
         }
     }
-    if quality != Quality::Original {
-        return None;
-    }
-    candidates.into_iter().next().map(|(resolution, url)| (url, resolution))
+    None
 }
 
 // ======================== HELPERS ========================
@@ -2765,7 +2778,40 @@ mod tests {
         ]}}"#;
         assert!(pick_quark_video(high_only, Smooth480).is_none());
         assert!(pick_quark_video(high_only, Hd720).is_none());
-        assert_eq!(pick_quark_video(high_only, Original).unwrap().1, "super");
+        assert!(pick_quark_video(high_only, Original).is_none());
+        assert_eq!(pick_quark_video(high_only, Quality::Full1080).unwrap().1, "super");
+        assert!(Original.baidu_profiles().is_empty());
+        assert!(Original.quark_profiles().is_empty());
+        assert!(parse_baidu_mediainfo(br#"{"info":{"video_url":"https://example.test/video.m3u8"}}"#).is_err());
+        assert_eq!(Quality::cycle(None, -1), Some(Original));
+        assert_eq!(Quality::cycle(Some(Original), 1), None);
+    }
+
+    #[test]
+    fn original_candidates_reject_playlists_and_keep_credentials_at_the_drive() {
+        let upstream = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let url = Url::parse(&format!("http://{}/test", upstream.server_addr())).unwrap();
+        let worker = std::thread::spawn(move || {
+            for response in ["#EXTM3U\n#EXTINF:2,\nvideo.ts\n", "video data"] {
+                let request = upstream.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+                assert!(!request.headers().iter().any(|header| header.field.equiv("cookie")));
+                request.respond(tiny_http::Response::from_string(response)).unwrap();
+            }
+        });
+        let http = api::agent(Duration::from_secs(3));
+        let mut cookie = "test=private".to_string();
+        let mut changed = false;
+        let candidates = std::slice::from_ref(&url);
+        assert!(try_baidu_candidates(&http, candidates, &mut cookie, &mut changed).is_none());
+        let stream = try_baidu_candidates(&http, candidates, &mut cookie, &mut changed).unwrap();
+        assert_eq!(stream.quality, Quality::Original);
+        assert!(stream.manifest.is_none());
+        worker.join().unwrap();
+        for address in ["https://pan.quark.cn.example.test", "http://pan.quark.cn", "https://pan.baidu.com"] {
+            let headers = quark_headers(&Url::parse(address).unwrap(), &cookie);
+            assert!(!headers.iter().any(|(name, _)| name == "Cookie"));
+        }
+        assert!(may_send_account_cookie(Provider::Quark, &Url::parse("https://cdn.quark.cn/").unwrap()));
     }
 
     #[test]
