@@ -23,6 +23,7 @@ Provide a visual poster-first cinema experience on R36S with instant discovery, 
 - Open immediately to a visual 4-column poster wall cached on disk without requiring prior server setup.
 - Support phone QR login and LAN companion cookie setup for Baidu Netdisk and Quark Drive, with cover browsing, in-drive search, next-video folder playback, and resume progress.
 - Operate every essential screen using handheld controls, including Chinese Pinyin entry.
-- Select 720p for displays with a short edge of at least 720 pixels and 480p otherwise. Prefer lower cloud renditions when needed and keep pause and seek controls.
+- In Auto, prefer 720p for displays with a short edge of at least 720 pixels and 480p otherwise. Allow manual cloud quality selection including original file playback and manual HLS variant selection. Preserve position and pause on seekable streams.
+- Users can import M3U8 URLs by phone or handheld and manage saved network videos under Recent.
 - Store local preferences, progress, poster cache, and 0600-protected credentials under `$GIZLET_SAVE_DIR`.
 - Use the installation and verification targets in `../../docs/libretv-r36s-plan.md`. A working reference instance and actual board capabilities must be confirmed during testing.

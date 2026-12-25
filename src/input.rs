@@ -82,13 +82,15 @@ impl Dictionary {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Purpose {
     Pair,
     Server,
     Password,
     Search,
     Address,
+    NetworkAddress,
+    NetworkName(usize),
     Manifest,
     BaiduSearch,
     QuarkSearch,
@@ -98,12 +100,12 @@ impl Purpose {
     pub fn supports_pinyin(self) -> bool {
         matches!(
             self,
-            Purpose::Search | Purpose::BaiduSearch | Purpose::QuarkSearch
+            Purpose::Search | Purpose::BaiduSearch | Purpose::QuarkSearch | Purpose::NetworkName(_)
         )
     }
 
     pub fn is_url(self) -> bool {
-        matches!(self, Purpose::Server | Purpose::Address | Purpose::Manifest | Purpose::Pair)
+        matches!(self, Purpose::Server | Purpose::Address | Purpose::NetworkAddress | Purpose::Manifest | Purpose::Pair)
     }
 }
 
@@ -118,8 +120,9 @@ pub struct Editor {
 impl Editor {
     pub fn new(purpose: Purpose, text: String, chinese: bool) -> Self {
         let limit = match purpose {
-            Purpose::Search | Purpose::BaiduSearch | Purpose::QuarkSearch => 80,
-            Purpose::Address | Purpose::Manifest => 512,
+            Purpose::Search | Purpose::BaiduSearch | Purpose::QuarkSearch | Purpose::NetworkName(_) => 80,
+            Purpose::Address | Purpose::NetworkAddress => crate::network::URL_LIMIT,
+            Purpose::Manifest => 512,
             _ => 240,
         };
         Self {

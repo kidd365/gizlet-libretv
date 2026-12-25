@@ -16,7 +16,8 @@ Before a trip, press `Y` on the episode page, select episodes and press `START` 
 
 ## While watching
 
-- **Automatic quality.** For cloud video and multi-quality HLS, CineBox prefers 720p when the shorter edge of the display is at least 720 pixels and 480p on smaller screens. If the cloud drive lacks that version, CineBox tries lower resolutions.
+- **Video quality.** Press `Y` during playback to choose Auto or a specific cloud or HLS quality. Original requires access to the file and a compatible decoder.
+- **Network videos.** Paste M3U8 links from your phone. Manage, favorite and resume videos under Recent → Network videos.
 - **Quick Panel.** Press `Y` and use `L` and `R` to switch tabs. Choose an episode, check buffering and dropped frames, or change playback speed, aspect ratio, audio tracks and subtitles.
 - **Picture in picture and audio.** Keep watching while browsing, listen with the screen off or set a timer to stop at the end of the episode. System background audio and screen-off playback require device support.
 - **AirPlay.** Press `R` during full-screen playback to find compatible video receivers on the same network. Select a receiver and keep the handheld connected while casting.

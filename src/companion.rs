@@ -1,6 +1,7 @@
 use crate::api::Source;
 use crate::app_name;
 use crate::catalog::{self, SourceProbeResult};
+use crate::network;
 use serde::Serialize;
 use std::io::Read;
 use std::net::{IpAddr, UdpSocket};
@@ -15,13 +16,20 @@ use url::form_urlencoded;
 
 const MAX_FORM_BODY: u64 = 128 * 1024;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ConfigUpdate {
+    pub videos: Option<VideoImport>,
     pub server: Option<String>,
     pub source_manifest: Option<String>,
     pub custom_sources: Option<Vec<Source>>,
     pub baidu_cookie: Option<String>,
     pub quark_cookie: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct VideoImport {
+    pub entries: Vec<network::Input>,
+    pub reply: Sender<Result<usize, &'static str>>,
 }
 
 #[derive(Serialize)]
@@ -201,6 +209,11 @@ fn handle(
     let save_sources_path = format!("{base_path}/save-sources");
     let slash_path = format!("{base_path}/");
 
+    if request.method() == &Method::Post && path == format!("{base_path}/videos") {
+        handle_videos(request, sender, english);
+        return;
+    }
+
     if request.method() == &Method::Post && path == test_sources_path {
         let Some(raw) = read_request_body(&mut request) else {
             let _ = request
@@ -230,6 +243,7 @@ fn handle(
         let sources = catalog::parse_custom_sources_input(&raw_sources);
         *current_custom_sources = sources.clone();
         let _ = sender.send(ConfigUpdate {
+            videos: None,
             server: None,
             source_manifest: None,
             custom_sources: Some(sources.clone()),
@@ -283,6 +297,7 @@ fn handle(
             }
         }
         let _ = sender.send(ConfigUpdate {
+            videos: None,
             server,
             source_manifest: manifest,
             custom_sources,
@@ -334,6 +349,54 @@ fn handle(
         &diag_log,
     );
     respond_html(request, html);
+}
+
+fn handle_videos(mut request: Request, sender: &Sender<ConfigUpdate>, english: bool) {
+    let Some(raw) = read_request_body(&mut request) else {
+        let _ = request.respond(Response::empty(413));
+        return;
+    };
+    let query = form_urlencoded::parse(&raw).collect::<std::collections::HashMap<_, _>>();
+    let Some(raw) = query.get("videos") else {
+        let _ = request.respond(Response::empty(400));
+        return;
+    };
+    let entries = match network::parse(raw) {
+        Ok(entries) => entries,
+        Err(row) => {
+            let error = if english { format!("Check line {row}. Limit 64 HTTP(S) links.") }
+                else { format!("请检查第 {row} 行，最多 64 条 HTTP(S) 地址。") };
+            respond_json(request, &serde_json::json!({"error": error}));
+            return;
+        }
+    };
+    match query.get("action").map(|action| action.as_ref()) {
+        Some("test") => {
+            let mut results = Vec::new();
+            for chunk in entries.chunks(4) {
+                thread::scope(|scope| {
+                    let workers: Vec<_> = chunk.iter().map(|entry| {
+                        scope.spawn(|| network::probe(&entry.url))
+                    }).collect();
+                    for worker in workers {
+                        results.push(worker.join().unwrap_or(None));
+                    }
+                });
+            }
+            respond_json(request, &serde_json::json!({"results":results}));
+        }
+        Some("save") => {
+            let (reply, ack) = mpsc::channel();
+            let update = ConfigUpdate { videos: Some(VideoImport { entries, reply }), ..Default::default() };
+            let _ = sender.send(update);
+            match ack.recv_timeout(Duration::from_secs(5)) {
+                Ok(Ok(count)) => respond_json(request, &serde_json::json!({"saved":count})),
+                Ok(Err(error)) => respond_json(request, &serde_json::json!({"error":error})),
+                Err(_) => { let _ = request.respond(Response::empty(503)); }
+            }
+        }
+        _ => { let _ = request.respond(Response::empty(400)); }
+    }
 }
 
 fn read_request_body(request: &mut Request) -> Option<Vec<u8>> {
@@ -536,6 +599,13 @@ fn render_page(
         )
     };
     let title = format!("{} · {title}", app_name(english));
+    let (video_title, video_help, video_test, video_save) = if english {
+        ("Network videos · M3U8", "Paste one URL or name,URL per line. Add up to 64 links in Recent. Matching URLs keep favorites and progress. Testing checks playlists only.",
+            "Test playlists", "Add to handheld")
+    } else {
+        ("网络视频 · M3U8", "每行一个地址，或填写「名称,地址」。最多保存 64 条，重复链接保留收藏和进度。在掌机「最近」中管理。检测仅检查清单。",
+            "检测清单", "添加到掌机")
+    };
     format!(
         r#"<!doctype html>
 <html lang="{lang}">
@@ -593,6 +663,16 @@ pre.diag{{margin:0;background:#0b1018;color:#b8c7dc;border:1px solid #243144;bor
 <h1>{title}</h1>
 <div class="sub">{subtitle}</div>
 {banner}
+<div class="card">
+  <label for="videos">{video_title}</label>
+  <textarea id="videos" class="sources-box" placeholder="https://example.com/video.m3u8" spellcheck="false"></textarea>
+  <div class="tip">{video_help}</div>
+  <div class="btn-row">
+    <button type="button" id="video-test" class="secondary">{video_test}</button>
+    <button type="button" id="video-save">{video_save}</button>
+  </div>
+  <div id="video-status" class="probe-status" role="status" style="white-space:pre-line"></div>
+</div>
 <form method="post" action="{save_action}">
   <div class="card">
     <label for="custom_sources">{custom_title} · <span id="custom-count">{custom_count_suffix}</span></label>
@@ -638,6 +718,49 @@ pre.diag{{margin:0;background:#0b1018;color:#b8c7dc;border:1px solid #243144;bor
 </div>
 <script>
 (function(){{
+  const videos = document.getElementById("videos");
+  const videoTest = document.getElementById("video-test");
+  const videoSave = document.getElementById("video-save");
+  const videoStatus = document.getElementById("video-status");
+  const english = {english};
+  async function sendVideos(action) {{
+    if (!videos.value.trim()) {{ videos.focus(); return; }}
+    videos.disabled = videoTest.disabled = videoSave.disabled = true;
+    videoStatus.className = "probe-status show info";
+    videoStatus.textContent = english ? "Working…" : "正在处理…";
+    try {{
+      const response = await fetch("{refresh_href}/videos", {{
+        method: "POST", body: new URLSearchParams({{videos: videos.value, action}})
+      }});
+      if (!response.ok) throw new Error();
+      const data = await response.json();
+      if (data.error) {{
+        videoStatus.className = "probe-status show err";
+        videoStatus.textContent = data.error;
+      }}
+      else if (data.results) {{
+        const lines = videos.value.split(/\r?\n/).filter(line => line.trim());
+        videoStatus.textContent = data.results.map((count, index) => {{
+          const state = count ? (english ? count + " stream(s)" : count + " 档") :
+            (english ? "Unavailable" : "清单不可用");
+          const name = /^https?:/i.test(lines[index].trim()) ? "" : lines[index].split(/[,，]/)[0];
+          return (index + 1) + ". " + name + "  " + state;
+        }}).join("\n");
+      }} else {{
+        videoStatus.className = "probe-status show ok";
+        videoStatus.textContent = english ? "New or updated videos: " + data.saved :
+          "已保存，新增或更新 " + data.saved + " 条";
+        videos.value = "";
+      }}
+    }} catch {{
+      videoStatus.className = "probe-status show err";
+      videoStatus.textContent = english ? "Check the handheld and retry." : "请检查掌机连接后重试。";
+    }} finally {{
+      videos.disabled = videoTest.disabled = videoSave.disabled = false;
+    }}
+  }}
+  videoTest.onclick = () => sendVideos("test");
+  videoSave.onclick = () => sendVideos("save");
   const testPath = {test_path_js};
   const saveSourcesPath = {save_sources_path_js};
   const i18n = {js_i18n};
@@ -888,6 +1011,52 @@ mod tests {
         assert!(html.contains("测试&lt;源&gt;,https://vod.example.test/api.php/provide/vod"));
         assert!(html.contains("/s/deadbeef/test-sources"));
         assert!(html.contains("/s/deadbeef/save-sources"));
+        assert!(html.contains("/s/deadbeef/videos"));
+        assert!(html.contains("网络视频 · M3U8"));
+        assert!(html.contains("probe-status show info"));
+    }
+
+    #[test]
+    fn network_playlist_test_and_import_are_separate_from_catalog_sources() {
+        let upstream = Server::http("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", upstream.server_addr());
+        let mock = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let request = upstream.recv_timeout(Duration::from_secs(6)).unwrap().unwrap();
+                let body = match request.url() {
+                    "/video?sig=a%2Bb&key=2" => "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nlow.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=2\nhd.m3u8\n",
+                    "/bad" => "<html>Not video</html>",
+                    _ => panic!("unexpected URL"),
+                };
+                request.respond(Response::from_string(body)).unwrap();
+            }
+        });
+        let companion = Companion::start_on(
+            Some("127.0.0.1:0"), String::new(), String::new(), Vec::new(), false,
+            false, true, PathBuf::from("/nonexistent-playback.log"),
+        ).unwrap();
+        let path = format!("{}/videos", companion.url);
+        let url = format!("{base}/video?sig=a%2Bb&key=2");
+        let batch = format!("Sample,{url}\n{base}/bad");
+        let send = |action: &str, raw: &str| -> serde_json::Value {
+            let response = crate::api::agent(Duration::from_secs(10)).post(&path)
+                .send_form([("action", action), ("videos", raw)]).unwrap();
+            serde_json::from_reader(response.into_body().into_reader()).unwrap()
+        };
+        assert_eq!(send("test", &batch)["results"], serde_json::json!([2, null]));
+        mock.join().unwrap();
+        assert!(send("save", "file:///secret")["error"].is_string());
+        assert!(companion.poll().is_none());
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| send("save", &url));
+            let update = companion.updates.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(update.custom_sources.is_none() && update.server.is_none());
+            let import = update.videos.unwrap();
+            assert_eq!(import.entries.len(), 1);
+            assert_eq!(import.entries[0].url.as_str(), url);
+            import.reply.send(Ok(1)).unwrap();
+            assert_eq!(worker.join().unwrap()["saved"], 1);
+        });
     }
 
     #[test]

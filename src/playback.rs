@@ -539,7 +539,7 @@ impl Native {
         } else {
             0
         };
-        if matches!(request.profile, Profile::Vod(_)) {
+        if matches!(request.profile, Profile::Vod(_) | Profile::Variant(_)) {
             open_flags |= abi::OPEN_SMOOTH_VOD;
         } else if cloud {
             open_flags |= abi::OPEN_CLOUD;
@@ -729,6 +729,8 @@ pub struct Playback {
     hold: PowerHold,
     pub info: Info,
     pub paused: bool,
+    pause_after_seek: bool,
+    volume: u64,
     pub error: Option<Error>,
     pub error_detail: Option<String>,
     pub seek_failed: bool,
@@ -776,6 +778,8 @@ impl Playback {
             hold: PowerHold::default(),
             info: Info::default(),
             paused: false,
+            pause_after_seek: false,
+            volume: 1000,
             error: None,
             error_detail: None,
             seek_failed: false,
@@ -906,8 +910,12 @@ impl Playback {
                 match result {
                     Ok(mut native) => {
                         self.rate = crate::traffic::Rate::new(self.elapsed);
-                        if self.paused {
+                        if self.pause_after_seek {
+                            native.control(abi::VOLUME, 0);
+                        } else if self.paused {
                             native.control(abi::PAUSE, 0);
+                        } else if self.volume != 1000 {
+                            native.control(abi::VOLUME, self.volume);
                         }
                         self.native = Some(native);
                     }
@@ -1034,6 +1042,13 @@ impl Playback {
                 self.seek_failed = true;
             }
         }
+        if self.pause_after_seek && self.decoder_ready && self.pending_resume.is_none() && self.seeking.is_none() {
+            if let Some(native) = self.native.as_mut() {
+                native.control(abi::PAUSE, 0);
+                native.control(abi::VOLUME, self.volume);
+                self.pause_after_seek = false;
+            }
+        }
         let position = (self.info.position_ms != abi::NO_TIME).then_some(self.info.position_ms);
         if drew_frame
             || position.is_some_and(|current| self.last_position != Some(current))
@@ -1132,6 +1147,12 @@ impl Playback {
         if self.error.is_some() || self.ended() {
             return;
         }
+        if self.pause_after_seek {
+            self.pause_after_seek = false;
+            if let Some(native) = self.native.as_mut() {
+                native.control(abi::VOLUME, self.volume);
+            }
+        }
         let command = if self.paused { abi::PLAY } else { abi::PAUSE };
         if self
             .native
@@ -1146,8 +1167,14 @@ impl Playback {
         }
     }
 
+    pub fn restore_pause(&mut self) {
+        self.paused = true;
+        self.pause_after_seek = true;
+    }
+
     pub fn set_volume(&mut self, volume: u64) -> bool {
-        self.native.as_mut().is_some_and(|native| native.control(abi::VOLUME, volume))
+        self.volume = volume;
+        self.pause_after_seek || self.native.as_mut().is_some_and(|native| native.control(abi::VOLUME, volume))
     }
 
     pub fn configure(&mut self, command: u32, value: u64) -> bool {
@@ -1195,6 +1222,22 @@ impl Playback {
             self.decode_rate.sample = None;
         }
         self.last_motion = Instant::now();
+    }
+
+    pub fn variants(&self) -> Vec<crate::relay::Variant> {
+        self.native.as_ref().and_then(|native| native.relay.as_ref())
+            .map(Relay::variants).unwrap_or_default()
+    }
+
+    pub fn video_format(&self) -> String {
+        let name = self.native.as_ref().map(Native::decoder_name).unwrap_or_default();
+        let codec = if name.contains("264") { "H.264" }
+            else if name.contains("265") || name.contains("hevc") { "H.265" }
+            else if name.contains("vp9") { "VP9" }
+            else if name.contains("av1") { "AV1" }
+            else { name.split([',', '+', ' ']).next().unwrap_or("") };
+        if self.info.input_width == 0 { return "—".into(); }
+        format!("{}×{}  {codec}", self.info.input_width, self.info.input_height)
     }
 
     pub fn retry_position(&self) -> u64 {

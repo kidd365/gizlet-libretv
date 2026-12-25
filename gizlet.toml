@@ -1,6 +1,6 @@
 id = "io.github.kidd365.libretv"
 name = "影盒"
-version = "0.2.19"
+version = "0.2.20"
 description = "影盒把存储卡、百度网盘、夸克网盘和个人点播源里的视频汇集到掌机上。按季选集、断点续播、离线缓存，还能通过 AirPlay 投到电视上。"
 runtime = 1
 background = ["audio"]

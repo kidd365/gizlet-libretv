@@ -9,6 +9,7 @@ mod episode_cache;
 mod input;
 mod local;
 mod media_abi;
+mod network;
 mod options;
 mod playback;
 mod posters;
@@ -383,6 +384,8 @@ impl Tab {
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Route {
     Home,
+    Network,
+    DeleteVideo(usize),
     PosterDetail,
     QrLogin,
     Companion,
@@ -399,6 +402,7 @@ pub(crate) struct CloudFolder {
 
 #[derive(Clone)]
 pub(crate) struct FailedResolve {
+    pub preference: Option<cloud::Quality>,
     pub item: CloudItem,
     pub folder_path: String,
     pub folder_name: String,
@@ -587,6 +591,7 @@ enum CloudIntent {
     },
     Search,
     Resolve {
+        preference: Option<cloud::Quality>,
         item: CloudItem,
         folder_path: String,
         folder_name: String,
@@ -642,6 +647,7 @@ pub(crate) enum Notice {
 
 pub(crate) enum PlaybackSource {
     Direct,
+    Network,
     Local(local::Queue),
     Film {
         server_key: String,
@@ -651,6 +657,7 @@ pub(crate) enum PlaybackSource {
     },
     Cloud {
         provider: Provider,
+        preference: Option<cloud::Quality>,
         item: CloudItem,
         folder_path: String,
         folder_name: String,
@@ -658,7 +665,19 @@ pub(crate) enum PlaybackSource {
     },
 }
 
+struct QualitySwitch {
+    preference: Option<cloud::Quality>,
+    receiver: Receiver<Result<Stream, cloud::Error>>,
+}
+
+fn cloud_label(provider: Provider, quality: cloud::Quality, english: bool) -> String {
+    format!("{} · {}", provider.label(english), cloud::Quality::label(Some(quality), english))
+}
+
 pub(crate) struct Active {
+    switching: Option<QualitySwitch>,
+    unavailable: Vec<cloud::Quality>,
+    quality_error: Option<String>,
     discovery: Option<airplay::Discovery>,
     cast: Option<airplay::Cast>,
     pending: Option<prepare::Pending>,
@@ -678,6 +697,31 @@ pub(crate) struct Active {
 }
 
 impl Active {
+    fn change_stream(&mut self, request: Request) {
+        let position = self.media.retry_position();
+        let paused = self.media.paused;
+        self.media.stop();
+        self.pending = None;
+        self.options = options::Options::new(None);
+        self.request = request;
+        self.media = Playback::open(self.request.clone(), position);
+        if paused {
+            self.media.restore_pause();
+        }
+        self.drawer_open = false;
+        self.quality_error = None;
+        self.show_hud();
+    }
+
+    fn tab_count(&self) -> u8 {
+        if self.is_cloud() || (!matches!(self.source, PlaybackSource::Local(_))
+            && (self.media.variants().len() > 1 || matches!(self.request.profile, Profile::Variant(_)))) {
+            5
+        } else {
+            4
+        }
+    }
+
     pub(crate) fn hud_shown(&self) -> bool {
         if self.media.error.is_some() || self.media.ended() || self.drawer_open {
             return true;
@@ -727,7 +771,7 @@ impl Active {
         match &self.source {
             PlaybackSource::Film { film, .. } => film.name.clone(),
             PlaybackSource::Cloud { item, .. } => item.name.clone(),
-            PlaybackSource::Direct => self.label.clone(),
+            PlaybackSource::Direct | PlaybackSource::Network => self.label.clone(),
             PlaybackSource::Local(queue) => queue.files[queue.index].title.clone(),
         }
     }
@@ -738,7 +782,7 @@ impl Active {
                 (queue.iter().position(|entry| entry.key == *episode)?, queue.len()),
             PlaybackSource::Cloud { item, siblings, .. } =>
                 (siblings.iter().position(|entry| entry.id == item.id)?, siblings.len()),
-            PlaybackSource::Direct => return None,
+            PlaybackSource::Direct | PlaybackSource::Network => return None,
             PlaybackSource::Local(queue) => (queue.index, queue.files.len()),
         };
         index.checked_add_signed(offset).filter(|next| *next < count)
@@ -921,6 +965,11 @@ pub(crate) struct App {
 
 #[derive(Clone)]
 pub(crate) enum Msg {
+    NetworkVideos,
+    PlayNetwork(usize),
+    StarNetwork(usize),
+    DeleteNetwork(usize),
+    ConfirmDeleteNetwork(usize),
     Back,
     EditDisplay(display::Field),
     AdjustDisplay(i8),
@@ -977,6 +1026,10 @@ pub(crate) enum Msg {
     CloudUp(Provider),
     CloudRefresh(Provider),
     CloudRetryResolve(Provider),
+    CloudFallback(Provider, Option<cloud::Quality>),
+    DefaultQuality(i8),
+    SwitchQuality(Option<cloud::Quality>),
+    SwitchVariant(Option<relay::Variant>),
     CloudNextPage(Provider),
     CloudEditSearch(Provider),
     CloudSignOut(Provider),
@@ -2233,6 +2286,7 @@ impl App {
         folder_name: String,
         siblings: Vec<CloudItem>,
         resume_ms: u64,
+        preference: Option<cloud::Quality>,
     ) {
         let Some(cookie) = self.cloud_accounts.get(provider).map(|acc| acc.cookie.clone()) else {
             self.start_qr_login(provider);
@@ -2241,7 +2295,7 @@ impl App {
         let idx = provider_index(provider);
         let quality = self.screen_quality;
         playback::diag_log(&format!(
-            "cloud-resolve provider={provider:?} quality={quality:?} resume_ms={resume_ms}"
+            "cloud-resolve provider={provider:?} preference={preference:?} screen={quality:?} resume_ms={resume_ms}"
         ));
         self.cloud_gen[idx] += 1;
         let generation = self.cloud_gen[idx];
@@ -2255,7 +2309,7 @@ impl App {
         let spawn = std::thread::Builder::new()
             .name(format!("libretv-cloud-play-{idx}"))
             .spawn(move || {
-                let result = cloud::resolve_stream(provider, &cookie, &item_for_thread, quality);
+                let result = cloud::resolve_stream(provider, &cookie, &item_for_thread, preference, quality);
                 let fetched_siblings = if result.is_ok() && need_siblings {
                     let list_cookie = result
                         .as_ref()
@@ -2282,6 +2336,7 @@ impl App {
             self.cloud_tasks[idx] = Some(CloudTask {
                 generation,
                 intent: CloudIntent::Resolve {
+                    preference,
                     item,
                     folder_path,
                     folder_name,
@@ -2384,6 +2439,7 @@ impl App {
             }
             (
                 CloudIntent::Resolve {
+                    preference,
                     item,
                     folder_path,
                     folder_name,
@@ -2403,11 +2459,7 @@ impl App {
                             playback::sanitize_url_for_log(&stream.url),
                             stream.manifest.is_some()
                         ));
-                        let label = format!(
-                            "{} · {}",
-                            provider.label(self.english),
-                            stream.quality_label
-                        );
+                        let label = cloud_label(provider, stream.quality, self.english);
                         let request = Request {
                             url: stream.url,
                             proxy: None,
@@ -2417,6 +2469,7 @@ impl App {
                         };
                         let source = PlaybackSource::Cloud {
                             provider,
+                            preference,
                             item,
                             folder_path,
                             folder_name,
@@ -2434,6 +2487,7 @@ impl App {
                         ));
                         self.cloud_panes[idx].error = Some(error);
                         self.cloud_panes[idx].last_failed_resolve = Some(FailedResolve {
+                            preference,
                             item,
                             folder_path,
                             folder_name,
@@ -2696,6 +2750,15 @@ impl App {
 
     fn apply_companion_update(&mut self, update: ConfigUpdate) {
         let mut notes: Vec<(bool, String)> = Vec::new();
+        if let Some(import) = update.videos {
+            let result = self.import_videos(import.entries);
+            let _ = import.reply.send(result);
+            match result {
+                Ok(count) => notes.push((false, if self.english { format!("Network videos updated: {count}") }
+                    else { format!("新增或更新 {count} 条网络视频") })),
+                Err(error) => notes.push((true, error.to_owned())),
+            }
+        }
         if let Some(server) = update.server {
             if server.is_empty() {
                 self.library.server.clear();
@@ -3039,6 +3102,8 @@ impl App {
 
     fn edit(&mut self, purpose: Purpose) {
         let value = match purpose {
+            Purpose::NetworkName(index) => self.library.network_videos.get(index)
+                .map(|video| video.name.clone()).unwrap_or_default(),
             Purpose::Server => self.library.server.clone(),
             Purpose::Manifest => self.library.source_manifest.clone(),
             Purpose::Search => self.query.clone(),
@@ -3079,6 +3144,29 @@ impl App {
 
     fn submit(&mut self, purpose: Purpose, value: String) -> bool {
         match purpose {
+            Purpose::NetworkName(index) => {
+                let Some(name) = network::title(&value) else { return false };
+                let Some(item) = self.library.network_videos.get_mut(index) else { return false };
+                let previous = std::mem::replace(&mut item.name, name);
+                if !self.save() {
+                    self.library.network_videos[index].name = previous;
+                    return false;
+                }
+            }
+            Purpose::NetworkAddress => {
+                let Ok(entries) = network::parse(&value) else {
+                    self.notice = Some((Notice::BadUrl, None));
+                    return false;
+                };
+                match self.import_videos(entries) {
+                    Ok(0) => self.show_toast(if self.english { "Already saved" } else { "此链接已保存" }),
+                    Ok(_) => self.show_toast(if self.english { "Video saved" } else { "已添加网络视频" }),
+                    Err(message) => {
+                        self.show_toast(message);
+                        return false;
+                    }
+                }
+            }
             Purpose::Pair => {
                 if !self.pair(Some(&value)) {
                     self.show_toast(if self.english { "Invalid pairing code" } else { "配对码无效" });
@@ -3328,6 +3416,9 @@ impl App {
         self.notice = None;
         self.active = None;
         self.active = Some(Active {
+            switching: None,
+            unavailable: Vec::new(),
+            quality_error: None,
             discovery: None,
             cast: None,
             pending: None,
@@ -3347,6 +3438,63 @@ impl App {
         });
     }
 
+    fn switch_quality(&mut self, choice: Option<cloud::Quality>) {
+        let Some(active) = self.active.as_mut() else { return };
+        let PlaybackSource::Cloud { provider, item, preference, .. } = &active.source else { return };
+        if active.switching.is_some() || active.cast.is_some() { return; }
+        if choice == *preference && active.media.error.is_none() {
+            active.drawer_open = false;
+            return;
+        }
+        let Some(account) = self.cloud_accounts.get(*provider) else { return };
+        let cookie = account.cookie.clone();
+        let provider = *provider;
+        let item = item.clone();
+        let screen = self.screen_quality;
+        let (sender, receiver) = mpsc::channel();
+        active.switching = Some(QualitySwitch { preference: choice, receiver });
+        active.quality_error = None;
+        std::thread::spawn(move || {
+            let _ = sender.send(cloud::resolve_stream(provider, &cookie, &item, choice, screen));
+        });
+    }
+
+    fn poll_quality(&mut self) -> bool {
+        let Some(active) = self.active.as_mut() else { return false };
+        let Some(task) = &active.switching else { return false };
+        let choice = task.preference;
+        let result = match task.receiver.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Disconnected) => Err(cloud::Error::Network),
+            Err(mpsc::TryRecvError::Empty) => return false,
+        };
+        active.switching = None;
+        let PlaybackSource::Cloud { provider, preference, .. } = &mut active.source else { return false };
+        if active.cast.is_some() || active.media.ended() { return true; }
+        let provider = *provider;
+        match result {
+            Ok(stream) => {
+                *preference = choice;
+                active.label = cloud_label(provider, stream.quality, self.english);
+                self.session_ui.end_item();
+                active.change_stream(Request {
+                    url: stream.url, headers: stream.headers, manifest: stream.manifest,
+                    proxy: None, profile: Profile::Cloud(stream.quality),
+                });
+                self.update_cloud_cookie(provider, stream.updated_cookie);
+            }
+            Err(error) => {
+                if let (Some(quality), cloud::Error::NotPlayable) = (choice, error) {
+                    active.unavailable.push(quality);
+                }
+                active.quality_error = Some(format!("{} · {}",
+                    cloud::Quality::label(choice, self.english),
+                    ui::cloud_error_text(self.english, error)));
+            }
+        }
+        true
+    }
+
     fn retry_playback(&mut self, with_proxy: bool) {
         let Some(active) = self.active.as_ref() else {
             return;
@@ -3354,6 +3502,7 @@ impl App {
         if !with_proxy {
             if let PlaybackSource::Cloud {
                 provider,
+                preference,
                 item,
                 folder_path,
                 folder_name,
@@ -3366,6 +3515,7 @@ impl App {
                 let folder_name = folder_name.clone();
                 let siblings = siblings.clone();
                 let position_ms = active.media.retry_position();
+                let preference = *preference;
                 self.active = None;
                 self.route = Route::Home;
                 self.tab = Tab::for_provider(provider);
@@ -3376,6 +3526,7 @@ impl App {
                     folder_name,
                     siblings,
                     position_ms,
+                    preference,
                 );
                 return;
             }
@@ -3412,6 +3563,7 @@ impl App {
         };
         if let PlaybackSource::Cloud {
             provider,
+            preference,
             item,
             folder_path,
             folder_name,
@@ -3423,10 +3575,11 @@ impl App {
             let folder_path = folder_path.clone();
             let folder_name = folder_name.clone();
             let siblings = siblings.clone();
+            let preference = *preference;
             self.active = None;
             self.route = Route::Home;
             self.tab = Tab::for_provider(provider);
-            self.resolve_cloud_video(provider, item, folder_path, folder_name, siblings, 0);
+            self.resolve_cloud_video(provider, item, folder_path, folder_name, siblings, 0, preference);
             return;
         }
         let request = active.request.clone();
@@ -3482,6 +3635,7 @@ impl App {
                 };
                 let mut request = active.request.clone();
                 request.url = episode.url.clone();
+                request.profile = Profile::Vod(self.screen_quality);
                 request.manifest = match active.prepared(index) {
                     Some(prepare::Prepared::Manifest(text)) => Some(text),
                     _ => None,
@@ -3492,6 +3646,7 @@ impl App {
             }
             PlaybackSource::Cloud {
                 provider,
+                preference,
                 folder_path,
                 folder_name,
                 siblings,
@@ -3500,12 +3655,14 @@ impl App {
                 let next = siblings.get(index).cloned();
                 if let Some(next_item) = next {
                     let provider = *provider;
+                    let preference = *preference;
                     let folder_path = folder_path.clone();
                     let folder_name = folder_name.clone();
                     let siblings = siblings.clone();
                     if let Some(prepare::Prepared::Cloud(stream)) = active.prepared(index) {
                         self.session_ui.advancing = true;
                         self.finish_cloud(provider, CloudIntent::Resolve {
+                            preference,
                             item: next_item, folder_path, folder_name, siblings, resume_ms: 0,
                         }, CloudOutcome::Stream(Ok(stream), None));
                         return;
@@ -3523,10 +3680,11 @@ impl App {
                         folder_name,
                         siblings,
                         0,
+                        preference,
                     );
                 }
             }
-            PlaybackSource::Direct => {}
+            PlaybackSource::Direct | PlaybackSource::Network => {}
         }
     }
 
@@ -3594,6 +3752,13 @@ impl App {
                     position_ms,
                     duration_ms,
                 });
+                true
+            }
+            PlaybackSource::Network => {
+                if duration_ms == 0 || !active.media.seekable() { return; }
+                let Some(video) = self.library.network_videos.iter_mut()
+                    .find(|item| item.url == active.request.url) else { return };
+                video.position_ms = position_ms;
                 true
             }
             PlaybackSource::Direct => false,
@@ -3772,7 +3937,14 @@ impl rayui::App for App {
                 self.episode_cache.back();
                 if let Some(active) = self.active.as_mut() { active.show_hud(); }
             }
+            Msg::NetworkVideos => self.route = Route::Network,
+            Msg::PlayNetwork(index) => self.play_network(index),
+            Msg::StarNetwork(index) => self.edit_network(index, false),
+            Msg::DeleteNetwork(index) => self.route = Route::DeleteVideo(index),
+            Msg::ConfirmDeleteNetwork(index) => self.edit_network(index, true),
             Msg::Back => match self.route {
+                Route::Network => self.route = Route::Home,
+                Route::DeleteVideo(_) => self.route = Route::Network,
                 Route::Home => {
                     if self.home_source_picker_open {
                         self.home_source_picker_open = false;
@@ -3827,6 +3999,7 @@ impl rayui::App for App {
                             return;
                         }
                         if active.drawer_open {
+                            active.switching = None;
                             active.drawer_open = false;
                             active.show_hud();
                             return;
@@ -4034,6 +4207,7 @@ impl rayui::App for App {
                         folder.label,
                         siblings,
                         resume_ms,
+                        self.library.cloud_quality,
                     );
                 }
             }
@@ -4047,7 +4221,25 @@ impl rayui::App for App {
                     self.load_cloud_dir(provider, false);
                 }
             }
-            Msg::CloudRetryResolve(provider) => {
+            Msg::DefaultQuality(step) => {
+                let previous = self.library.cloud_quality;
+                self.library.cloud_quality = cloud::Quality::cycle(previous, step);
+                if !self.save() { self.library.cloud_quality = previous; }
+            }
+            Msg::SwitchQuality(preference) => self.switch_quality(preference),
+            Msg::SwitchVariant(variant) => {
+                if let Some(active) = self.active.as_mut().filter(|active| !active.is_cloud() && active.cast.is_none()) {
+                    let mut request = active.request.clone();
+                    request.profile = variant.map(Profile::Variant).unwrap_or(Profile::Vod(self.screen_quality));
+                    if active.request.profile != request.profile || active.media.error.is_some() {
+                        self.session_ui.end_item();
+                        active.change_stream(request);
+                    } else {
+                        active.drawer_open = false;
+                    }
+                }
+            }
+            Msg::CloudRetryResolve(provider) | Msg::CloudFallback(provider, _) => {
                 if let Some(failed) = self.cloud_pane_mut(provider).last_failed_resolve.take() {
                     self.resolve_cloud_video(
                         provider,
@@ -4056,6 +4248,10 @@ impl rayui::App for App {
                         failed.folder_name,
                         failed.siblings,
                         failed.resume_ms,
+                        match message {
+                            Msg::CloudFallback(_, choice) => choice,
+                            _ => failed.preference,
+                        },
                     );
                 } else {
                     self.load_cloud_dir(provider, false);
@@ -4225,6 +4421,7 @@ impl rayui::App for App {
                         watch.folder_name,
                         existing_siblings,
                         watch.position_ms,
+                        self.library.cloud_quality,
                     );
                 }
             }
@@ -4245,6 +4442,7 @@ impl rayui::App for App {
             Msg::ToggleHud => {
                 if let Some(active) = self.active.as_mut() {
                     if active.drawer_open {
+                        active.switching = None;
                         active.drawer_open = false;
                     }
                     active.toggle_hud();
@@ -4253,26 +4451,32 @@ impl rayui::App for App {
             Msg::TogglePlayerDrawer => {
                 if let Some(active) = self.active.as_mut() {
                     active.drawer_open = !active.drawer_open;
+                    if !active.drawer_open { active.switching = None; }
+                    if active.drawer_tab >= active.tab_count() { active.drawer_tab = 0; }
                     active.show_hud();
                 }
             }
             Msg::PlayerDrawerTab(delta) => {
                 if let Some(active) = self.active.as_mut() {
                     if active.drawer_open {
+                        active.switching = None;
                         active.drawer_tab = (active.drawer_tab as i8 + delta)
-                            .rem_euclid(ui::PLAYER_TAB_COUNT as i8) as u8;
+                            .rem_euclid(active.tab_count() as i8) as u8;
                     }
                 }
             }
             Msg::SetPlayerDrawerTab(tab) => {
                 if let Some(active) = self.active.as_mut() {
-                    active.drawer_tab = tab.min(ui::PLAYER_TAB_COUNT - 1);
+                    if tab != active.drawer_tab { active.switching = None; }
+                    active.drawer_tab = tab.min(active.tab_count() - 1);
+                    active.drawer_open = true;
                 }
             }
             Msg::PlayCloudSibling(index) => {
                 let sibling_info = self.active.as_ref().and_then(|active| match &active.source {
                     PlaybackSource::Cloud {
                         provider,
+                        preference,
                         folder_path,
                         folder_name,
                         siblings,
@@ -4280,6 +4484,7 @@ impl rayui::App for App {
                     } => siblings.get(index).cloned().map(|item| {
                         (
                             *provider,
+                            *preference,
                             item,
                             folder_path.clone(),
                             folder_name.clone(),
@@ -4288,7 +4493,7 @@ impl rayui::App for App {
                     }),
                     _ => None,
                 });
-                if let Some((provider, item, folder_path, folder_name, siblings)) = sibling_info {
+                if let Some((provider, preference, item, folder_path, folder_name, siblings)) = sibling_info {
                     self.record();
                     self.active = None;
                     self.route = Route::Home;
@@ -4300,6 +4505,7 @@ impl rayui::App for App {
                         folder_name,
                         siblings,
                         0,
+                        preference,
                     );
                 }
             }
@@ -4344,6 +4550,7 @@ impl rayui::App for App {
             }
         }
         let mut changed = self.process_session(cx) || screen_changed;
+        changed |= self.poll_quality();
         changed |= self.poll_cast();
         changed |= self.poll_download();
         changed |= self.updates.poll(&self.store);

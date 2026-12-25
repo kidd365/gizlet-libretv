@@ -124,6 +124,26 @@ def exercise(binary, sample, output, save, media):
     assert state()["display"]["scale"] == "Large"
     run("preview-restart", "l")
     assert state()["display"]["scale"] == "Large"
+    configure({
+        "local_root": str(media),
+        "quality": "Original",
+        "network_videos": [
+            {"name": "Studio", "url": "https://example.test/one.m3u8?sig=a%2Bb", "position_ms": 2500},
+            {"name": "Other", "url": "https://example.test/two.m3u8"},
+        ],
+    })
+    run("cloud-original", "l,down,down,down,down,down,left")
+    assert state()["cloud_quality"] == "Original"
+    network = "l,l,l,a"
+    run("network-favorite", network + ",right,a")
+    assert state()["network_videos"][0]["starred"]
+    remove = network + ",right,right,right,a"
+    run("network-delete-cancel", remove + ",b", "en", True)
+    assert state()["network_videos"][0]["position_ms"] == 2500
+    run("network-delete-confirm", remove + ",down,a")
+    assert [item["name"] for item in state()["network_videos"]] == ["Other"]
+    assert state()["cloud_quality"] == "Original"
+    configure({"local_root": str(media), "display": {"scale": "Large"}})
     enter = "l,l,a,wait:90"
     run("library", enter)
     index = json.loads((save / "local-index.json").read_text())

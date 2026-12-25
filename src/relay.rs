@@ -26,7 +26,32 @@ pub(crate) fn fits_handheld(width: u32, height: u32) -> bool {
 pub enum Profile {
     Direct,
     Vod(Quality),
+    Variant(Variant),
     Cloud(Quality),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Variant {
+    pub width: u32,
+    pub height: u32,
+    bitrate: u64,
+}
+
+impl Variant {
+    fn parse(attributes: &str) -> Self {
+        let (width, height) = hls_resolution(attributes).unwrap_or_default();
+        let bitrate = hls_attribute(attributes, "BANDWIDTH=")
+            .and_then(|value| value.parse().ok()).unwrap_or(0);
+        Self { width, height, bitrate }
+    }
+
+    pub fn label(self) -> String {
+        if self.width == 0 {
+            format!("{} kbps", self.bitrate / 1000)
+        } else {
+            format!("{}×{} · {} kbps", self.width, self.height, self.bitrate / 1000)
+        }
+    }
 }
 
 pub struct Relay {
@@ -155,6 +180,7 @@ struct Route {
     mode: Mode,
     http: ureq::Agent,
     profile: Profile,
+    variants: Mutex<Vec<Variant>>,
     prefetch: Option<Prefetch>,
     stop: AtomicBool,
     last_error: Mutex<Option<String>>,
@@ -214,6 +240,10 @@ impl Relay {
         Self::spawn(mode, &request.url, request.manifest.clone(), Profile::Direct, Some(receiver))
     }
 
+    pub fn variants(&self) -> Vec<Variant> {
+        self.route.variants.lock().map(|items| items.clone()).unwrap_or_default()
+    }
+
     pub fn last_error(&self) -> Option<String> {
         self.route.last_error.lock().ok().and_then(|guard| guard.clone())
     }
@@ -258,7 +288,7 @@ impl Relay {
             Mode::Custom { source, .. } if receiver.is_none() && !source.headers.is_empty() => {
                 Some(Prefetch::new(traffic.clone(), Some(source.clone())))
             }
-            Mode::Custom { .. } if matches!(profile, Profile::Vod(_)) => {
+            Mode::Custom { .. } if matches!(profile, Profile::Vod(_) | Profile::Variant(_)) => {
                 Some(Prefetch::new(traffic.clone(), None))
             }
             _ => None,
@@ -271,6 +301,7 @@ impl Relay {
             mode,
             http: api::stream_agent(),
             profile,
+            variants: Mutex::new(Vec::new()),
             prefetch,
             stop: AtomicBool::new(false),
             last_error: Mutex::new(None),
@@ -336,8 +367,16 @@ impl Route {
         text: &str,
         forward: impl FnMut(&str, &mut String) -> Option<()>,
     ) -> Option<String> {
+        if matches!(self.profile, Profile::Vod(_) | Profile::Variant(_)) && text.contains("#EXT-X-STREAM-INF:") {
+            let mut variants = text.lines().filter_map(hls_variant_attributes)
+                .map(Variant::parse).take(64).collect::<Vec<_>>();
+            variants.sort_by_key(|item| (item.height, item.width, item.bitrate));
+            variants.dedup();
+            *self.variants.lock().ok()? = variants;
+        }
         let filtered = match self.profile {
             Profile::Cloud(quality) => cloud_hls_variant(text, quality).ok()?,
+            Profile::Variant(wanted) => pin_variant(text, wanted).ok()?,
             Profile::Vod(quality) => cloud_hls_variant(text, quality)
                 .unwrap_or_else(|_| handheld_hls_variants(text)),
             Profile::Direct => None,
@@ -1141,7 +1180,18 @@ fn hls_variant_attributes(line: &str) -> Option<&str> {
     line.trim().strip_prefix("#EXT-X-STREAM-INF:")
 }
 
+fn pin_variant(text: &str, wanted: Variant) -> Result<Option<String>, Error> {
+    let mut entries = text.lines().filter_map(hls_variant_attributes).peekable();
+    if entries.peek().is_none() {
+        return Ok(None);
+    }
+    let chosen = entries.position(|attributes| Variant::parse(attributes) == wanted)
+        .ok_or(Error::InvalidResponse)?;
+    Ok(Some(filter_hls_variants(text, |index, _| index == chosen)))
+}
+
 pub(crate) fn cloud_hls_variant(text: &str, quality: Quality) -> Result<Option<String>, Error> {
+    if quality == Quality::Original { return Err(Error::InvalidResponse); }
     let mut variants = 0;
     let selected = text
         .lines()
@@ -1345,6 +1395,21 @@ mod tests {
     }
 
     #[test]
+    fn manual_variant_survives_reordering_and_rejects_a_missing_track() {
+        let audio = "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",URI=\"audio.m3u8\"\n";
+        let high = "#EXT-X-STREAM-INF:BANDWIDTH=1000,RESOLUTION=1280x720,AUDIO=\"a\"\nhd.m3u8\n";
+        let low = "#EXT-X-STREAM-INF:BANDWIDTH=900,RESOLUTION=854x480\nlow.m3u8\n";
+        let choice = Variant::parse("BANDWIDTH=1000,RESOLUTION=1280x720");
+        for master in [format!("#EXTM3U\n{audio}{high}{low}"), format!("#EXTM3U\n{audio}{low}{high}")] {
+            let filtered = pin_variant(&master, choice).unwrap().unwrap();
+            assert!(filtered.contains("hd.m3u8") && filtered.contains("audio.m3u8"));
+            assert!(!filtered.contains("low.m3u8"));
+        }
+        assert!(pin_variant(low, choice).is_err());
+        assert!(pin_variant("#EXTM3U\n#EXTINF:1,\nclip.ts\n", choice).unwrap().is_none());
+    }
+
+    #[test]
     fn cloud_master_pins_one_compatible_track_and_retains_audio() {
         let master = concat!(
             "#EXTM3U\n",
@@ -1363,8 +1428,9 @@ mod tests {
             assert_eq!(filtered.lines().last(), Some(expected));
             assert!(cloud_hls_variant(&filtered, quality).unwrap().is_none());
         }
-        let original = cloud_hls_variant(master, Quality::Original).unwrap().unwrap();
-        assert!(original.contains("1080.m3u8") && !original.contains("4k.m3u8"));
+        let full_hd = cloud_hls_variant(master, Quality::Full1080).unwrap().unwrap();
+        assert!(full_hd.contains("1080.m3u8") && !full_hd.contains("4k.m3u8"));
+        assert!(cloud_hls_variant(master, Quality::Original).is_err());
     }
 
     #[test]
@@ -1713,6 +1779,7 @@ mod tests {
             },
             http: api::stream_agent(),
             profile: Profile::Vod(Quality::Smooth480),
+            variants: Mutex::new(Vec::new()),
             prefetch: None,
             stop: AtomicBool::new(false),
             last_error: Mutex::new(None),
